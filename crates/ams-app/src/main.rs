@@ -4,6 +4,7 @@ mod actions;
 mod app;
 mod fonts;
 mod modals;
+#[allow(dead_code)] mod pixel_icons;
 mod sidebar;
 mod split_pane;
 mod terminal_widget;
