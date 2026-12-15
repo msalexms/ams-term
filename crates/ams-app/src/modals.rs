@@ -1,11 +1,15 @@
 use std::sync::Arc;
 
 use ams_core::{
-    AuthMethod, DetectedShell, SavedProtocol, SearchMatch, SessionManager, ThemeName,
+    AuthMethod, DetectedShell, SavedProtocol, SearchMatch, SessionManager, ShellType, ThemeName,
 };
-use egui::{Align2, Context, RichText, Vec2};
+use egui::{Align2, Context, CornerRadius, RichText, Stroke, Vec2};
 
-use crate::actions::{AppAction, SessionEditorState, SftpPreviewState};
+use crate::actions::{
+    AppAction, SessionEditorState, SftpPreviewState, SnippetEditorState, WizardProtocol,
+};
+use crate::home::icon_for_shell_type;
+use crate::pixel_icons::{PixelIcon, PixelIconAtlas, toolbar_button};
 use crate::split_pane::SplitDir;
 use crate::theme::AppTheme;
 
@@ -34,7 +38,9 @@ pub struct SearchOverlayState {
 
 pub fn render_session_editor_modal(
     ctx: &Context,
+    atlas: &PixelIconAtlas,
     editor_opt: &mut Option<SessionEditorState>,
+    shells: &[DetectedShell],
     theme: &AppTheme,
     actions: &mut Vec<AppAction>,
 ) {
@@ -43,9 +49,9 @@ pub fn render_session_editor_modal(
     };
 
     let title = if ed.is_new {
-        "New Session"
+        "Session Settings — New Session"
     } else {
-        "Edit Session"
+        "Session Settings — Edit Session"
     };
 
     let mut close_clicked = false;
@@ -53,24 +59,62 @@ pub fn render_session_editor_modal(
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-        .fixed_size(Vec2::new(420.0, 380.0))
+        .fixed_size(Vec2::new(470.0, 420.0))
         .show(ctx, |ui| {
+            // MobaXterm-style protocol cards bar
+            ui.horizontal(|ui| {
+                for (proto, icon, label) in [
+                    (WizardProtocol::Ssh, PixelIcon::SshServer, "SSH"),
+                    (WizardProtocol::LocalShell, PixelIcon::ShellPowerShell, "Local Shell"),
+                    (WizardProtocol::Wsl, PixelIcon::ShellWsl, "WSL"),
+                ] {
+                    let active = ed.wizard_proto == proto;
+                    if toolbar_button(
+                        ui,
+                        atlas,
+                        icon,
+                        label,
+                        active,
+                        false,
+                        theme.accent,
+                        theme.fg_primary,
+                        theme.fg_muted,
+                        theme.bg_surface,
+                        theme.bg_hover,
+                        theme.border,
+                    )
+                    .clicked()
+                    {
+                        ed.wizard_proto = proto;
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let star_icon = if ed.favorite {
+                        PixelIcon::StarFilled
+                    } else {
+                        PixelIcon::StarOutline
+                    };
+                    if ui
+                        .button(if ed.favorite { "Starred" } else { "Favorite" })
+                        .clicked()
+                    {
+                        ed.favorite = !ed.favorite;
+                    }
+                    atlas.image(ui, star_icon, 16.0);
+                });
+            });
+            ui.separator();
+            ui.add_space(4.0);
+
             egui::Grid::new("ams_session_editor_grid")
                 .num_columns(2)
-                .spacing([12.0, 8.0])
+                .spacing([12.0, 7.0])
                 .show(ui, |ui| {
-                    ui.label("Protocol");
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut ed.protocol, SavedProtocol::Ssh, "SSH");
-                        ui.selectable_value(&mut ed.protocol, SavedProtocol::Local, "Local Shell");
-                    });
-                    ui.end_row();
-
-                    ui.label("Name");
+                    ui.label("Session Name");
                     ui.add(
                         egui::TextEdit::singleline(&mut ed.name)
-                            .hint_text("e.g. Prod API")
-                            .desired_width(260.0),
+                            .hint_text("e.g. Prod API Server")
+                            .desired_width(290.0),
                     );
                     ui.end_row();
 
@@ -78,87 +122,138 @@ pub fn render_session_editor_modal(
                     ui.add(
                         egui::TextEdit::singleline(&mut ed.folder)
                             .hint_text("e.g. Production")
-                            .desired_width(260.0),
+                            .desired_width(290.0),
                     );
                     ui.end_row();
 
-                    if ed.protocol == SavedProtocol::Ssh {
-                        ui.label("Host");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut ed.host)
-                                .hint_text("192.168.1.10 or server.example.com")
-                                .desired_width(260.0),
-                        );
-                        ui.end_row();
-
-                        ui.label("Port");
-                        ui.add(egui::TextEdit::singleline(&mut ed.port_str).desired_width(90.0));
-                        ui.end_row();
-
-                        ui.label("Username");
-                        ui.add(egui::TextEdit::singleline(&mut ed.username).desired_width(260.0));
-                        ui.end_row();
-
-                        ui.label("Auth Method");
-                        ui.horizontal(|ui| {
-                            ui.selectable_value(&mut ed.auth_method, AuthMethod::Auto, "Auto");
-                            ui.selectable_value(
-                                &mut ed.auth_method,
-                                AuthMethod::Password,
-                                "Password",
-                            );
-                            ui.selectable_value(&mut ed.auth_method, AuthMethod::KeyFile, "Key");
-                        });
-                        ui.end_row();
-
-                        if ed.auth_method != AuthMethod::KeyFile {
-                            ui.label("Password");
+                    match ed.wizard_proto {
+                        WizardProtocol::Ssh => {
+                            ui.label("Remote Host");
                             ui.add(
-                                egui::TextEdit::singleline(&mut ed.password)
-                                    .password(true)
-                                    .hint_text("Stored in Windows Credential Manager")
-                                    .desired_width(260.0),
+                                egui::TextEdit::singleline(&mut ed.host)
+                                    .hint_text("192.168.1.10 or server.example.com")
+                                    .desired_width(290.0),
+                            );
+                            ui.end_row();
+
+                            ui.label("Port");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut ed.port_str).desired_width(90.0),
+                            );
+                            ui.end_row();
+
+                            ui.label("Username");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut ed.username).desired_width(290.0),
+                            );
+                            ui.end_row();
+
+                            ui.label("Auth Method");
+                            ui.horizontal(|ui| {
+                                ui.selectable_value(&mut ed.auth_method, AuthMethod::Auto, "Auto");
+                                ui.selectable_value(
+                                    &mut ed.auth_method,
+                                    AuthMethod::Password,
+                                    "Password",
+                                );
+                                ui.selectable_value(
+                                    &mut ed.auth_method,
+                                    AuthMethod::KeyFile,
+                                    "Private Key",
+                                );
+                            });
+                            ui.end_row();
+
+                            if ed.auth_method != AuthMethod::KeyFile {
+                                ui.label("Password");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut ed.password)
+                                        .password(true)
+                                        .hint_text("Stored in Windows Credential Manager")
+                                        .desired_width(290.0),
+                                );
+                                ui.end_row();
+                            }
+
+                            ui.label("Private Key");
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut ed.key_path)
+                                        .hint_text("~/.ssh/id_ed25519")
+                                        .desired_width(220.0),
+                                );
+                                if ui.button("Browse").clicked()
+                                    && let Some(path) = rfd::FileDialog::new().pick_file()
+                                {
+                                    ed.key_path = path.to_string_lossy().into_owned();
+                                }
+                            });
+                            ui.end_row();
+                        }
+                        WizardProtocol::LocalShell => {
+                            ui.label("Shell");
+                            ui.horizontal(|ui| {
+                                for (id, lbl) in [
+                                    ("powershell", "PowerShell"),
+                                    ("pwsh", "PS 7"),
+                                    ("cmd", "CMD"),
+                                    ("bash", "Git Bash"),
+                                ] {
+                                    ui.selectable_value(&mut ed.shell, id.to_string(), lbl);
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label("Working Dir");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut ed.cwd)
+                                    .hint_text("Optional folder path")
+                                    .desired_width(290.0),
                             );
                             ui.end_row();
                         }
+                        WizardProtocol::Wsl => {
+                            ui.label("Distribution");
+                            ui.horizontal_wrapped(|ui| {
+                                let wsl_shells: Vec<_> = shells
+                                    .iter()
+                                    .filter(|s| matches!(s.shell_type, ShellType::Wsl(_)))
+                                    .collect();
+                                if wsl_shells.is_empty() {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut ed.wsl_distro)
+                                            .hint_text("default or Ubuntu")
+                                            .desired_width(200.0),
+                                    );
+                                } else {
+                                    for sh in wsl_shells {
+                                        if let ShellType::Wsl(ref d) = sh.shell_type {
+                                            ui.selectable_value(
+                                                &mut ed.wsl_distro,
+                                                d.clone(),
+                                                d,
+                                            );
+                                        }
+                                    }
+                                }
+                            });
+                            ui.end_row();
 
-                        ui.label("Private Key");
-                        ui.horizontal(|ui| {
+                            ui.label("Starting Dir");
                             ui.add(
-                                egui::TextEdit::singleline(&mut ed.key_path)
-                                    .hint_text("~/.ssh/id_ed25519")
-                                    .desired_width(200.0),
+                                egui::TextEdit::singleline(&mut ed.cwd)
+                                    .hint_text("Optional path")
+                                    .desired_width(290.0),
                             );
-                            if ui.button("Browse").clicked()
-                                && let Some(path) = rfd::FileDialog::new().pick_file()
-                            {
-                                ed.key_path = path.to_string_lossy().into_owned();
-                            }
-                        });
-                        ui.end_row();
-                    } else {
-                        ui.label("Shell");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut ed.shell)
-                                .hint_text("powershell | pwsh | cmd | bash | wsl:Ubuntu")
-                                .desired_width(260.0),
-                        );
-                        ui.end_row();
-
-                        ui.label("Working Dir");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut ed.cwd)
-                                .hint_text("Optional folder path")
-                                .desired_width(260.0),
-                        );
-                        ui.end_row();
+                            ui.end_row();
+                        }
                     }
 
                     ui.label("Startup Cmd");
                     ui.add(
                         egui::TextEdit::singleline(&mut ed.startup_command)
-                            .hint_text("Optional command on connect")
-                            .desired_width(260.0),
+                            .hint_text("Optional command executed on connect")
+                            .desired_width(290.0),
                     );
                     ui.end_row();
                 });
@@ -170,8 +265,11 @@ pub fn render_session_editor_modal(
 
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                if ui.button("Save Session").clicked() {
-                    actions.push(AppAction::SaveSessionEditor);
+                if ui.button("Save & Connect").clicked() {
+                    actions.push(AppAction::SaveSessionEditor { and_connect: true });
+                }
+                if ui.button("Save").clicked() {
+                    actions.push(AppAction::SaveSessionEditor { and_connect: false });
                 }
                 if ui.button("Cancel").clicked() {
                     close_clicked = true;
@@ -184,8 +282,77 @@ pub fn render_session_editor_modal(
     }
 }
 
+pub fn render_snippet_editor_modal(
+    ctx: &Context,
+    editor_opt: &mut Option<SnippetEditorState>,
+    theme: &AppTheme,
+    actions: &mut Vec<AppAction>,
+) {
+    let Some(ed) = editor_opt.as_mut() else {
+        return;
+    };
+    let title = if ed.is_new {
+        "New Snippet / Macro"
+    } else {
+        "Edit Snippet / Macro"
+    };
+
+    let mut close_clicked = false;
+    egui::Window::new(title)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .fixed_size(Vec2::new(430.0, 310.0))
+        .show(ctx, |ui| {
+            egui::Grid::new("ams_snippet_editor_grid")
+                .num_columns(2)
+                .spacing([12.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label("Name");
+                    ui.add(egui::TextEdit::singleline(&mut ed.name).desired_width(290.0));
+                    ui.end_row();
+
+                    ui.label("Category");
+                    ui.add(egui::TextEdit::singleline(&mut ed.category).desired_width(290.0));
+                    ui.end_row();
+
+                    ui.label("Command");
+                    ui.add(
+                        egui::TextEdit::multiline(&mut ed.command)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_rows(4)
+                            .desired_width(290.0),
+                    );
+                    ui.end_row();
+
+                    ui.label("Description");
+                    ui.add(egui::TextEdit::singleline(&mut ed.description).desired_width(290.0));
+                    ui.end_row();
+                });
+
+            ui.checkbox(&mut ed.send_enter, "Execute immediately (append Enter)");
+            if let Some(ref err) = ed.error {
+                ui.colored_label(theme.status_err, err);
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.button("Save Snippet").clicked() {
+                    actions.push(AppAction::SaveSnippetEditor);
+                }
+                if ui.button("Cancel").clicked() {
+                    close_clicked = true;
+                }
+            });
+        });
+
+    if close_clicked {
+        actions.push(AppAction::CloseSnippetEditor);
+    }
+}
+
 pub fn render_command_palette(
     ctx: &Context,
+    atlas: &PixelIconAtlas,
     palette: &mut CommandPaletteState,
     manager: &Arc<SessionManager>,
     shells: &[DetectedShell],
@@ -206,11 +373,11 @@ pub fn render_command_palette(
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 64.0))
-        .fixed_size(Vec2::new(480.0, 340.0))
+        .fixed_size(Vec2::new(500.0, 360.0))
         .show(ctx, |ui| {
             let edit = ui.add(
                 egui::TextEdit::singleline(&mut palette.query)
-                    .hint_text("Type a session, shell, theme, or action...")
+                    .hint_text("Type a session, shell, snippet, theme, or action...")
                     .desired_width(ui.available_width()),
             );
             if palette.just_opened {
@@ -220,10 +387,11 @@ pub fn render_command_palette(
             ui.separator();
 
             let q = palette.query.trim().to_lowercase();
-            let mut items: Vec<(String, String, AppAction)> = Vec::new();
+            let mut items: Vec<(PixelIcon, String, String, AppAction)> = Vec::new();
 
             for sh in shells {
                 items.push((
+                    icon_for_shell_type(&sh.shell_type),
                     format!("Open {}", sh.label),
                     "Local Shell".to_string(),
                     AppAction::OpenLocalShell {
@@ -233,7 +401,13 @@ pub fn render_command_palette(
                 ));
             }
             for s in manager.saved_sessions() {
+                let icon = if s.protocol == SavedProtocol::Ssh {
+                    PixelIcon::SshServer
+                } else {
+                    icon_for_shell_type(&ShellType::from_shell_hint(s.shell.as_deref()))
+                };
                 items.push((
+                    icon,
                     format!("Connect {}", s.name),
                     format!("{}@{}:{}", s.username, s.host, s.port),
                     AppAction::LaunchSavedSession(s.id.clone()),
@@ -241,43 +415,63 @@ pub fn render_command_palette(
             }
             for sess in manager.list_sessions() {
                 items.push((
+                    icon_for_shell_type(&sess.shell_type),
                     format!("Focus Tab: {}", sess.title),
                     sess.id.clone(),
                     AppAction::FocusSession(sess.id.clone()),
                 ));
             }
+            for sn in manager.snippets() {
+                items.push((
+                    PixelIcon::Snippets,
+                    format!("Run Snippet: {}", sn.name),
+                    sn.category.clone(),
+                    AppAction::RunSnippet {
+                        command: sn.command,
+                        send_enter: sn.send_enter,
+                        broadcast: false,
+                    },
+                ));
+            }
             items.push((
+                PixelIcon::SplitH,
                 "Split Pane Horizontally (Left | Right)".to_string(),
                 "Layout".to_string(),
                 AppAction::SplitActivePane(SplitDir::Horizontal),
             ));
             items.push((
+                PixelIcon::SplitV,
                 "Split Pane Vertically (Top / Bottom)".to_string(),
                 "Layout".to_string(),
                 AppAction::SplitActivePane(SplitDir::Vertical),
             ));
             items.push((
+                PixelIcon::MultiExec,
                 "Toggle MultiExec Broadcast".to_string(),
                 "Terminal".to_string(),
                 AppAction::ToggleMultiExec,
             ));
             items.push((
+                PixelIcon::SidebarDock,
                 "Toggle Sidebar (Ctrl+B)".to_string(),
                 "View".to_string(),
                 AppAction::ToggleSidebar,
             ));
             items.push((
+                PixelIcon::Search,
                 "Search Scrollback (Ctrl+F)".to_string(),
                 "Terminal".to_string(),
                 AppAction::OpenSearchOverlay,
             ));
             items.push((
+                PixelIcon::Settings,
                 "Open Settings".to_string(),
                 "Preferences".to_string(),
                 AppAction::OpenSettingsModal,
             ));
             for th in ThemeName::ALL {
                 items.push((
+                    PixelIcon::Settings,
                     format!("Theme: {}", th.label()),
                     "Appearance".to_string(),
                     AppAction::SwitchTheme(th),
@@ -286,7 +480,7 @@ pub fn render_command_palette(
 
             let filtered: Vec<_> = items
                 .into_iter()
-                .filter(|(label, cat, _)| {
+                .filter(|(_, label, cat, _)| {
                     q.is_empty()
                         || label.to_lowercase().contains(&q)
                         || cat.to_lowercase().contains(&q)
@@ -294,7 +488,7 @@ pub fn render_command_palette(
                 .collect();
 
             if ui.input(|i| i.key_pressed(egui::Key::Enter))
-                && let Some((_, _, act)) = filtered.first()
+                && let Some((_, _, _, act)) = filtered.first()
             {
                 actions.push(act.clone());
                 palette.open = false;
@@ -302,11 +496,14 @@ pub fn render_command_palette(
             }
 
             egui::ScrollArea::vertical()
-                .max_height(270.0)
+                .max_height(290.0)
                 .show(ui, |ui| {
-                    for (label, cat, act) in filtered {
+                    for (icon, label, cat, act) in filtered {
                         ui.horizontal(|ui| {
-                            if ui.selectable_label(false, RichText::new(&label).size(13.0)).clicked()
+                            atlas.image(ui, icon, 15.0);
+                            if ui
+                                .selectable_label(false, RichText::new(&label).size(12.5))
+                                .clicked()
                             {
                                 actions.push(act);
                                 palette.open = false;
@@ -342,10 +539,10 @@ pub fn render_settings_modal(
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-        .fixed_size(Vec2::new(380.0, 320.0))
+        .fixed_size(Vec2::new(420.0, 340.0))
         .show(ctx, |ui| {
             ui.heading("Appearance");
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Theme:");
                 for th in ThemeName::ALL {
                     if ui
@@ -367,9 +564,20 @@ pub fn render_settings_modal(
                 }
             });
 
+            let mut compact = settings.compact_toolbar;
+            if ui
+                .checkbox(&mut compact, "Compact toolbar (single-row icon + label)")
+                .changed()
+            {
+                actions.push(AppAction::SetCompactToolbar(compact));
+            }
+
             let mut right_paste = settings.right_click_paste;
             if ui
-                .checkbox(&mut right_paste, "Right-click pastes clipboard")
+                .checkbox(
+                    &mut right_paste,
+                    "Right-click pastes clipboard (use Shift+Right-click for menu)",
+                )
                 .changed()
             {
                 manager.update_settings(|s| s.right_click_paste = right_paste);
@@ -488,7 +696,8 @@ pub fn render_search_overlay(
     ui.scope_builder(egui::UiBuilder::new().max_rect(box_rect), |ui| {
         egui::Frame::window(ui.style())
             .fill(theme.bg_panel)
-            .stroke(egui::Stroke::new(1.0, theme.accent))
+            .stroke(Stroke::new(1.0, theme.accent))
+            .corner_radius(CornerRadius::same(2))
             .inner_margin(egui::Margin::symmetric(8, 5))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {

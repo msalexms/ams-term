@@ -10,8 +10,14 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::CursorShape;
 use ams_core::{SearchMatch, SessionHandle, ThemeName};
 use egui::text::LayoutJob;
-use egui::{Color32, FontId, Galley, Key, Modifiers, Pos2, Rect, Sense, Stroke, TextFormat, Vec2};
+use egui::{
+    Color32, FontId, Galley, Key, Modifiers, Pos2, Rect, RichText, Sense, Stroke, TextFormat, Vec2,
+};
 
+use crate::actions::AppAction;
+use crate::home::icon_for_shell_type;
+use crate::pixel_icons::{PixelIcon, PixelIconAtlas, icon_button};
+use crate::split_pane::{PaneId, SplitDir};
 use crate::theme::AppTheme;
 
 #[derive(Default)]
@@ -27,6 +33,19 @@ pub struct TerminalViewState {
     click_streak: u8,
 }
 
+pub struct TerminalPaneOpts<'a> {
+    pub pane_id: PaneId,
+    pub is_split: bool,
+    pub font_size: f32,
+    pub is_focused: bool,
+    pub multi_exec_active: bool,
+    pub search_matches: &'a [SearchMatch],
+    pub active_search_idx: Option<usize>,
+    pub copy_on_select: bool,
+    pub right_click_paste: bool,
+    pub allow_keyboard_capture: bool,
+}
+
 pub struct TerminalWidgetResult {
     pub clicked: bool,
     pub resized_to: Option<(u16, u16)>,
@@ -39,17 +58,12 @@ pub struct TerminalWidgetResult {
 pub fn render_terminal_pane(
     ui: &mut egui::Ui,
     rect: Rect,
+    atlas: &PixelIconAtlas,
     session: &Arc<SessionHandle>,
     view_state: &mut TerminalViewState,
     theme: &AppTheme,
-    font_size: f32,
-    is_focused: bool,
-    multi_exec_active: bool,
-    search_matches: &[SearchMatch],
-    active_search_idx: Option<usize>,
-    copy_on_select: bool,
-    right_click_paste: bool,
-    allow_keyboard_capture: bool,
+    opts: TerminalPaneOpts<'_>,
+    actions: &mut Vec<AppAction>,
 ) -> TerminalWidgetResult {
     let mut result = TerminalWidgetResult {
         clicked: false,
@@ -63,28 +77,95 @@ pub fn render_terminal_pane(
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, theme.bg_terminal);
 
-    // Subtle focus/multi-exec border inside pane
-    let border_color = if multi_exec_active {
+    // Subtle crisp pane border
+    let border_color = if opts.multi_exec_active {
         theme.status_warn
-    } else if is_focused {
-        theme.accent.gamma_multiply(0.55)
+    } else if opts.is_focused && opts.is_split {
+        theme.accent.gamma_multiply(0.8)
     } else {
-        theme.border.gamma_multiply(0.45)
+        theme.border
     };
     painter.rect_stroke(
         rect.shrink(0.5),
         0.0,
-        Stroke::new(if is_focused || multi_exec_active { 1.5 } else { 1.0 }, border_color),
+        Stroke::new(
+            if (opts.is_focused && opts.is_split) || opts.multi_exec_active {
+                1.5
+            } else {
+                1.0
+            },
+            border_color,
+        ),
         egui::StrokeKind::Inside,
     );
 
+    // Mini header strip when multiple split panes exist in this tab
+    let mut term_rect = rect;
+    if opts.is_split && rect.height() > 64.0 {
+        let header_h = 22.0;
+        let header_rect =
+            Rect::from_min_size(rect.min, Vec2::new(rect.width(), header_h));
+        painter.rect_filled(
+            header_rect,
+            0.0,
+            if opts.is_focused {
+                theme.bg_ribbon
+            } else {
+                theme.bg_panel
+            },
+        );
+        painter.line_segment(
+            [
+                Pos2::new(header_rect.left(), header_rect.bottom()),
+                Pos2::new(header_rect.right(), header_rect.bottom()),
+            ],
+            Stroke::new(1.0, theme.border),
+        );
+
+        ui.scope_builder(egui::UiBuilder::new().max_rect(header_rect), |ui| {
+            ui.horizontal(|ui| {
+                ui.add_space(6.0);
+                atlas.image(ui, icon_for_shell_type(&session.shell_type), 13.0);
+                ui.label(
+                    RichText::new(session.display_title())
+                        .size(11.0)
+                        .color(if opts.is_focused {
+                            theme.fg_primary
+                        } else {
+                            theme.fg_muted
+                        }),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(4.0);
+                    if icon_button(ui, atlas, PixelIcon::Close, 11.0, "Close pane").clicked() {
+                        actions.push(AppAction::ClosePane(opts.pane_id));
+                    }
+                    if icon_button(ui, atlas, PixelIcon::SplitV, 11.0, "Split Vertical").clicked()
+                    {
+                        actions.push(AppAction::SplitActivePane(SplitDir::Vertical));
+                    }
+                    if icon_button(ui, atlas, PixelIcon::SplitH, 11.0, "Split Horizontal")
+                        .clicked()
+                    {
+                        actions.push(AppAction::SplitActivePane(SplitDir::Horizontal));
+                    }
+                });
+            });
+        });
+
+        term_rect = Rect::from_min_max(
+            Pos2::new(rect.min.x, rect.min.y + header_h),
+            rect.max,
+        );
+    }
+
     let pad = Vec2::new(8.0, 6.0);
-    let inner = rect.shrink2(pad);
+    let inner = term_rect.shrink2(pad);
     if inner.width() <= 16.0 || inner.height() <= 16.0 {
         return result;
     }
 
-    let font_id = FontId::monospace(font_size);
+    let font_id = FontId::monospace(opts.font_size);
     let (cell_w, cell_h) = ui.fonts_mut(|f| {
         let w = f.glyph_width(&font_id, 'M').max(4.0);
         let h = f.row_height(&font_id).max(8.0);
@@ -94,7 +175,6 @@ pub fn render_terminal_pane(
     let target_cols = ((inner.width() / cell_w).floor() as usize).clamp(10, 500) as u16;
     let target_rows = ((inner.height() / cell_h).floor() as usize).clamp(4, 200) as u16;
 
-    // Debounced resize notification so splitter dragging stays ultra-smooth
     let cur_dims = session.terminal.dimensions();
     if (target_cols, target_rows) != cur_dims {
         let should_resize = view_state.last_resize_dims != (target_cols, target_rows)
@@ -116,27 +196,71 @@ pub fn render_terminal_pane(
 
     if response.clicked() || response.drag_started() || response.secondary_clicked() {
         result.clicked = true;
-        if allow_keyboard_capture {
+        if opts.allow_keyboard_capture {
             ui.memory_mut(|m| m.request_focus(pane_id));
         }
     }
 
-    // Drain OSC 52 clipboard stores from terminal if any
     for clip in session.terminal.take_clipboard_requests() {
         result.copied_text = Some(clip);
     }
 
-    // Snapshot search highlights for fast O(1) line lookup
     let mut line_highlights: HashMap<i32, Vec<(usize, usize, bool)>> = HashMap::new();
-    for (idx, m) in search_matches.iter().enumerate() {
-        let is_active = active_search_idx == Some(idx);
+    for (idx, m) in opts.search_matches.iter().enumerate() {
+        let is_active = opts.active_search_idx == Some(idx);
         line_highlights
             .entry(m.grid_line)
             .or_default()
             .push((m.col_start, m.col_end, is_active));
     }
 
-    // Lock terminal only for brief cell/grid interaction & layout
+    let shift_held = ui.input(|i| i.modifiers.shift);
+    let show_context_menu = !opts.right_click_paste || shift_held;
+
+    if show_context_menu {
+        response.context_menu(|ui| {
+            if ui.button("Copy Selection").clicked() {
+                let term = session.terminal.term.lock();
+                if let Some(txt) = term.selection_to_string()
+                    && !txt.is_empty()
+                {
+                    result.copied_text = Some(txt);
+                }
+                ui.close();
+            }
+            if ui.button("Paste").clicked() {
+                result.paste_requested = true;
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Clear Screen").clicked() {
+                actions.push(AppAction::ClearTerminal(session.id.clone()));
+                ui.close();
+            }
+            if ui.button("Search Scrollback (Ctrl+F)").clicked() {
+                actions.push(AppAction::OpenSearchOverlay);
+                ui.close();
+            }
+            if ui.button("Export Terminal Log...").clicked() {
+                actions.push(AppAction::ExportTerminalLog(session.id.clone()));
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Split Horizontal").clicked() {
+                actions.push(AppAction::SplitActivePane(SplitDir::Horizontal));
+                ui.close();
+            }
+            if ui.button("Split Vertical").clicked() {
+                actions.push(AppAction::SplitActivePane(SplitDir::Vertical));
+                ui.close();
+            }
+            if ui.button("Toggle MultiExec").clicked() {
+                actions.push(AppAction::ToggleMultiExec);
+                ui.close();
+            }
+        });
+    }
+
     let (term_mode, display_offset, cols, rows) = {
         let mut term = session.terminal.term.lock();
         let grid = term.grid();
@@ -145,13 +269,12 @@ pub fn render_terminal_pane(
         let display_offset = grid.display_offset();
         let mode = *term.mode();
 
-        // Invalidate row cache if font, theme, or cols changed
-        if (view_state.cached_font_size - font_size).abs() > f32::EPSILON
+        if (view_state.cached_font_size - opts.font_size).abs() > f32::EPSILON
             || view_state.cached_theme != Some(theme.kind)
             || view_state.cached_cols != cols
         {
             view_state.cached_rows.clear();
-            view_state.cached_font_size = font_size;
+            view_state.cached_font_size = opts.font_size;
             view_state.cached_theme = Some(theme.kind);
             view_state.cached_cols = cols;
         }
@@ -159,7 +282,6 @@ pub fn render_terminal_pane(
             view_state.cached_rows.resize_with(rows, || (0, empty_galley(ui)));
         }
 
-        // Mouse interactions: Ctrl+Click URL, selection, right-click copy/paste
         let pointer_pos = ui.input(|i| i.pointer.interact_pos());
         let mods = ui.input(|i| i.modifiers);
 
@@ -230,7 +352,7 @@ pub fn render_terminal_pane(
 
         if view_state.selecting && response.drag_stopped() {
             view_state.selecting = false;
-            if copy_on_select
+            if opts.copy_on_select
                 && let Some(txt) = term.selection_to_string()
                 && !txt.is_empty()
             {
@@ -238,7 +360,8 @@ pub fn render_terminal_pane(
             }
         }
 
-        if response.clicked_by(egui::PointerButton::Primary) && !mods.ctrl && !view_state.selecting {
+        if response.clicked_by(egui::PointerButton::Primary) && !mods.ctrl && !view_state.selecting
+        {
             let now = Instant::now();
             if view_state
                 .last_click_at
@@ -264,7 +387,7 @@ pub fn render_terminal_pane(
                     SelectionType::Lines
                 };
                 term.selection = Some(Selection::new(ty, pt, side));
-                if copy_on_select
+                if opts.copy_on_select
                     && let Some(txt) = term.selection_to_string()
                     && !txt.is_empty()
                 {
@@ -275,34 +398,31 @@ pub fn render_terminal_pane(
             }
         }
 
-        if response.secondary_clicked() {
+        if !show_context_menu && response.secondary_clicked() {
             if let Some(txt) = term.selection_to_string()
                 && !txt.is_empty()
             {
                 result.copied_text = Some(txt);
                 term.selection = None;
-            } else if right_click_paste {
+            } else if opts.right_click_paste {
                 result.paste_requested = true;
             }
         }
 
-        // Render visible grid
         let content = term.renderable_content();
         let selection = content.selection;
         let cursor = content.cursor;
         let show_cursor = mode.contains(TermMode::SHOW_CURSOR);
 
-        // First collect row backgrounds & build/fetch dirty-cached row galleys
         let mut row_cells: Vec<(char, Color32, Option<Color32>, Flags)> = Vec::with_capacity(cols);
         let grid = term.grid();
 
-        for vis_row in 0..rows {
+        for (vis_row, cache_slot) in view_state.cached_rows.iter_mut().enumerate().take(rows) {
             let line_i32 = vis_row as i32 - display_offset as i32;
             let grid_line = Line(line_i32);
             let row = &grid[grid_line];
             row_cells.clear();
 
-            // FNV-1a hash of row foreground visual content
             let mut hash: u64 = 14695981039346656037;
             let mut has_non_space = false;
 
@@ -310,7 +430,6 @@ pub fn render_terminal_pane(
                 let cell = &row[Column(c)];
                 let (fg_c, mut bg_opt) = theme.resolve_cell_colors(cell.fg, cell.bg, cell.flags);
 
-                // Selection highlight
                 let pt = Point::new(grid_line, Column(c));
                 if let Some(sel_range) = selection
                     && sel_range.contains(pt)
@@ -318,14 +437,13 @@ pub fn render_terminal_pane(
                     bg_opt = Some(theme.selection_bg);
                 }
 
-                // Search highlight
                 if let Some(highlights) = line_highlights.get(&line_i32) {
                     for &(s, e, active_hit) in highlights {
                         if c >= s && c < e {
                             bg_opt = Some(if active_hit {
                                 theme.status_warn.gamma_multiply(0.7)
                             } else {
-                                theme.accent_secondary.gamma_multiply(0.38)
+                                theme.accent.gamma_multiply(0.35)
                             });
                         }
                     }
@@ -354,7 +472,6 @@ pub fn render_terminal_pane(
                 row_cells.push((ch, fg_c, bg_opt, cell.flags));
             }
 
-            // Coalesce adjacent background rectangles on this row
             let y = inner.min.y + vis_row as f32 * cell_h;
             let mut col_idx = 0;
             while col_idx < row_cells.len() {
@@ -373,10 +490,12 @@ pub fn render_terminal_pane(
                 col_idx += 1;
             }
 
-            if has_non_space || row_cells.iter().any(|(_, _, _, f)| {
-                f.intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT)
-            }) {
-                let (ref mut cached_hash, ref mut cached_galley) = view_state.cached_rows[vis_row];
+            if has_non_space
+                || row_cells
+                    .iter()
+                    .any(|(_, _, _, f)| f.intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT))
+            {
+                let (ref mut cached_hash, ref mut cached_galley) = *cache_slot;
                 if *cached_hash != hash {
                     let mut job = LayoutJob::default();
                     job.wrap.max_width = f32::INFINITY;
@@ -400,7 +519,6 @@ pub fn render_terminal_pane(
                             run_text.push(ch2);
                             i += 1;
                         }
-                        // Trim trailing spaces if this is the final run on the line to save raster work
                         let display_str = if i == row_cells.len()
                             && !style_mask.intersects(Flags::UNDERLINE | Flags::STRIKEOUT)
                         {
@@ -447,7 +565,6 @@ pub fn render_terminal_pane(
             }
         }
 
-        // Draw cursor if visible in viewport
         let cur_row = cursor.point.line.0 + display_offset as i32;
         if show_cursor && cur_row >= 0 && (cur_row as usize) < rows {
             let cur_col = cursor.point.column.0.min(cols.saturating_sub(1));
@@ -483,7 +600,7 @@ pub fn render_terminal_pane(
                 }
                 CursorShape::Hidden => {}
                 CursorShape::Block => {
-                    if is_focused {
+                    if opts.is_focused {
                         painter.rect_filled(
                             cursor_rect,
                             1.0,
@@ -510,13 +627,18 @@ pub fn render_terminal_pane(
         (mode, display_offset, cols, rows)
     };
 
-    // Scrollback scrollbar indicator when scrolled up
     if display_offset > 0 {
         let pill_rect = Rect::from_min_size(
             Pos2::new(inner.max.x - 90.0, inner.min.y + 4.0),
             Vec2::new(86.0, 20.0),
         );
-        painter.rect_filled(pill_rect, 4.0, theme.bg_surface.gamma_multiply(0.9));
+        painter.rect_filled(pill_rect, 2.0, theme.bg_surface);
+        painter.rect_stroke(
+            pill_rect,
+            2.0,
+            Stroke::new(1.0, theme.border),
+            egui::StrokeKind::Inside,
+        );
         painter.text(
             pill_rect.center(),
             egui::Align2::CENTER_CENTER,
@@ -526,7 +648,6 @@ pub fn render_terminal_pane(
         );
     }
 
-    // Mouse wheel scroll when pointer is hovered inside pane
     if response.hovered() {
         let scroll_delta = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll_delta.abs() > 0.1 {
@@ -536,12 +657,10 @@ pub fn render_terminal_pane(
             if term_mode.intersects(TermMode::MOUSE_MODE | TermMode::ALT_SCREEN) {
                 let button = if lines > 0 { 64 } else { 65 };
                 let count = lines.unsigned_abs().max(1);
-                let col = 1;
-                let row = 1;
                 for _ in 0..count {
                     result
                         .bytes_to_send
-                        .extend_from_slice(format!("\x1b[<{button};{col};{row}M").as_bytes());
+                        .extend_from_slice(format!("\x1b[<{button};1;1M").as_bytes());
                 }
             } else {
                 session.terminal.scroll_display(Scroll::Delta(lines));
@@ -549,8 +668,7 @@ pub fn render_terminal_pane(
         }
     }
 
-    // Keyboard forwarding when pane is focused and no modal is open
-    if is_focused && allow_keyboard_capture {
+    if opts.is_focused && opts.allow_keyboard_capture {
         let app_cursor = term_mode.contains(TermMode::APP_CURSOR);
         let bracketed_paste = term_mode.contains(TermMode::BRACKETED_PASTE);
 
@@ -577,7 +695,6 @@ pub fn render_terminal_pane(
                     }
                 }
                 egui::Event::Text(text) => {
-                    // Only forward raw Text if Ctrl/Alt are not held (avoids double-sending Ctrl+C, etc.)
                     let mods = ui.input(|i| i.modifiers);
                     if !mods.ctrl && !mods.command && !text.is_empty() {
                         result.bytes_to_send.extend_from_slice(text.as_bytes());
@@ -589,7 +706,6 @@ pub fn render_terminal_pane(
                     modifiers,
                     ..
                 } => {
-                    // Reserve Ctrl+Shift+C / Ctrl+Shift+V and global app shortcuts
                     if is_reserved_app_shortcut(key, modifiers) {
                         if modifiers.ctrl && modifiers.shift && key == Key::C {
                             let term = session.terminal.term.lock();
@@ -604,7 +720,6 @@ pub fn render_terminal_pane(
                         continue;
                     }
 
-                    // Shift+PageUp / Shift+PageDown scroll terminal history locally
                     if modifiers.shift && key == Key::PageUp {
                         session
                             .terminal
@@ -618,7 +733,6 @@ pub fn render_terminal_pane(
                         continue;
                     }
 
-                    // Ctrl+C copies if selection is active, otherwise sends ETX (\x03)
                     if modifiers.ctrl && !modifiers.shift && !modifiers.alt && key == Key::C {
                         let mut term = session.terminal.term.lock();
                         if let Some(txt) = term.selection_to_string()
@@ -679,7 +793,16 @@ fn is_reserved_app_shortcut(key: Key, mods: Modifiers) -> bool {
     if mods.ctrl && !mods.alt {
         return matches!(
             key,
-            Key::T | Key::W | Key::B | Key::K | Key::F | Key::Tab | Key::Plus | Key::Equals | Key::Minus | Key::Num0
+            Key::T
+                | Key::W
+                | Key::B
+                | Key::K
+                | Key::F
+                | Key::Tab
+                | Key::Plus
+                | Key::Equals
+                | Key::Minus
+                | Key::Num0
         );
     }
     false
@@ -730,18 +853,12 @@ fn encode_egui_key(key: Key, mods: Modifiers, app_cursor: bool) -> Option<Vec<u8
         Key::F11 => out.extend_from_slice(b"\x1b[23~"),
         Key::F12 => out.extend_from_slice(b"\x1b[24~"),
         _ if mods.ctrl => {
-            if let Some(ctrl_byte) = key_to_ctrl_byte(key) {
-                out.push(ctrl_byte);
-            } else {
-                return None;
-            }
+            let ctrl_byte = key_to_ctrl_byte(key)?;
+            out.push(ctrl_byte);
         }
         _ if prefix_alt => {
-            if let Some(ch) = key_to_ascii_char(key, mods.shift) {
-                out.push(ch as u8);
-            } else {
-                return None;
-            }
+            let ch = key_to_ascii_char(key, mods.shift)?;
+            out.push(ch as u8);
         }
         _ => return None,
     }
@@ -860,7 +977,9 @@ fn extract_url_at(
             let abs_start = search + pos;
             let rest = &text[abs_start..];
             let end_rel = rest
-                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']'))
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']')
+                })
                 .unwrap_or(rest.len());
             let abs_end = abs_start + end_rel;
             let char_start = text[..abs_start].chars().count();

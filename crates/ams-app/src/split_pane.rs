@@ -8,6 +8,14 @@ pub enum SplitDir {
     Vertical,   // stacked (top / bottom)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutPreset {
+    Single,
+    TwoCols,
+    TwoRows,
+    FourGrid,
+}
+
 #[derive(Debug, Clone)]
 pub enum PaneNode {
     Leaf {
@@ -73,6 +81,40 @@ impl PaneNode {
         }
     }
 
+    pub fn current_preset(&self) -> LayoutPreset {
+        match self {
+            Self::Leaf { .. } => LayoutPreset::Single,
+            Self::Split {
+                dir: SplitDir::Horizontal,
+                first,
+                second,
+                ..
+            } => {
+                if matches!(first.as_ref(), Self::Leaf { .. })
+                    && matches!(second.as_ref(), Self::Leaf { .. })
+                {
+                    LayoutPreset::TwoCols
+                } else {
+                    LayoutPreset::FourGrid
+                }
+            }
+            Self::Split {
+                dir: SplitDir::Vertical,
+                first,
+                second,
+                ..
+            } => {
+                if matches!(first.as_ref(), Self::Leaf { .. })
+                    && matches!(second.as_ref(), Self::Leaf { .. })
+                {
+                    LayoutPreset::TwoRows
+                } else {
+                    LayoutPreset::FourGrid
+                }
+            }
+        }
+    }
+
     pub fn split_pane(
         &mut self,
         target_pane: PaneId,
@@ -106,7 +148,128 @@ impl PaneNode {
         }
     }
 
-    /// Removes `target_pane` and collapses its parent split. Returns `true` if the node itself was removed.
+    /// Reorganizes panes according to a preset, keeping existing sessions in order and returning
+    /// `(newly_allocated_pane_ids, removed_session_ids)`.
+    pub fn apply_preset(
+        &mut self,
+        preset: LayoutPreset,
+        active_pane: PaneId,
+        alloc_id: &mut dyn FnMut() -> PaneId,
+    ) -> (Vec<PaneId>, Vec<SessionId>, PaneId) {
+        let mut leaves = Vec::new();
+        self.collect_leaves(&mut leaves);
+
+        // Move active pane's session to front so Single always preserves what the user was typing in
+        if let Some(pos) = leaves.iter().position(|(pid, _)| *pid == active_pane)
+            && pos != 0
+        {
+            leaves.swap(0, pos);
+        }
+
+        let target_count = match preset {
+            LayoutPreset::Single => 1,
+            LayoutPreset::TwoCols | LayoutPreset::TwoRows => 2,
+            LayoutPreset::FourGrid => 4,
+        };
+
+        let mut removed_sessions = Vec::new();
+        while leaves.len() > target_count {
+            if let Some((_, Some(sid))) = leaves.pop() {
+                removed_sessions.push(sid);
+            }
+        }
+
+        let mut need_spawn = Vec::new();
+        while leaves.len() < target_count {
+            let pid = alloc_id();
+            leaves.push((pid, None));
+            need_spawn.push(pid);
+        }
+
+        let focus_pane = leaves[0].0;
+
+        *self = match preset {
+            LayoutPreset::Single => {
+                let (pid, sid) = leaves.remove(0);
+                Self::Leaf {
+                    id: pid,
+                    session_id: sid,
+                }
+            }
+            LayoutPreset::TwoCols => {
+                let (p0, s0) = leaves.remove(0);
+                let (p1, s1) = leaves.remove(0);
+                Self::Split {
+                    dir: SplitDir::Horizontal,
+                    ratio: 0.5,
+                    first: Box::new(Self::Leaf {
+                        id: p0,
+                        session_id: s0,
+                    }),
+                    second: Box::new(Self::Leaf {
+                        id: p1,
+                        session_id: s1,
+                    }),
+                }
+            }
+            LayoutPreset::TwoRows => {
+                let (p0, s0) = leaves.remove(0);
+                let (p1, s1) = leaves.remove(0);
+                Self::Split {
+                    dir: SplitDir::Vertical,
+                    ratio: 0.5,
+                    first: Box::new(Self::Leaf {
+                        id: p0,
+                        session_id: s0,
+                    }),
+                    second: Box::new(Self::Leaf {
+                        id: p1,
+                        session_id: s1,
+                    }),
+                }
+            }
+            LayoutPreset::FourGrid => {
+                let (p0, s0) = leaves.remove(0);
+                let (p1, s1) = leaves.remove(0);
+                let (p2, s2) = leaves.remove(0);
+                let (p3, s3) = leaves.remove(0);
+                let top = Self::Split {
+                    dir: SplitDir::Horizontal,
+                    ratio: 0.5,
+                    first: Box::new(Self::Leaf {
+                        id: p0,
+                        session_id: s0,
+                    }),
+                    second: Box::new(Self::Leaf {
+                        id: p1,
+                        session_id: s1,
+                    }),
+                };
+                let bottom = Self::Split {
+                    dir: SplitDir::Horizontal,
+                    ratio: 0.5,
+                    first: Box::new(Self::Leaf {
+                        id: p2,
+                        session_id: s2,
+                    }),
+                    second: Box::new(Self::Leaf {
+                        id: p3,
+                        session_id: s3,
+                    }),
+                };
+                Self::Split {
+                    dir: SplitDir::Vertical,
+                    ratio: 0.5,
+                    first: Box::new(top),
+                    second: Box::new(bottom),
+                }
+            }
+        };
+
+        (need_spawn, removed_sessions, focus_pane)
+    }
+
+    /// Removes `target_pane` and collapses its parent split. Returns `true` if the root itself matched.
     pub fn close_pane(&mut self, target_pane: PaneId) -> bool {
         match self {
             Self::Leaf { id, .. } => *id == target_pane,
@@ -143,6 +306,7 @@ impl PaneNode {
         ui: &mut egui::Ui,
         rect: egui::Rect,
         divider_color: egui::Color32,
+        accent_color: egui::Color32,
         out: &mut Vec<(PaneId, Option<SessionId>, egui::Rect)>,
         salt: &mut u64,
     ) {
@@ -164,10 +328,8 @@ impl PaneNode {
                     SplitDir::Horizontal => {
                         let avail = (rect.width() - divider_thickness).max(80.0);
                         let first_w = (avail * *ratio).clamp(40.0, avail - 40.0);
-                        let r1 = egui::Rect::from_min_size(
-                            rect.min,
-                            egui::vec2(first_w, rect.height()),
-                        );
+                        let r1 =
+                            egui::Rect::from_min_size(rect.min, egui::vec2(first_w, rect.height()));
                         let div_rect = egui::Rect::from_min_size(
                             egui::pos2(r1.max.x, rect.min.y),
                             egui::vec2(divider_thickness, rect.height()),
@@ -186,22 +348,21 @@ impl PaneNode {
                             *ratio = new_w / avail;
                         }
                         let color = if resp.hovered() || resp.dragged() {
-                            ui.visuals().selection.stroke.color
+                            accent_color
                         } else {
                             divider_color
                         };
-                        ui.painter().rect_filled(div_rect.shrink2(egui::vec2(1.0, 0.0)), 0.0, color);
+                        ui.painter()
+                            .rect_filled(div_rect.shrink2(egui::vec2(1.0, 0.0)), 0.0, color);
 
-                        first.layout_leaves(ui, r1, divider_color, out, salt);
-                        second.layout_leaves(ui, r2, divider_color, out, salt);
+                        first.layout_leaves(ui, r1, divider_color, accent_color, out, salt);
+                        second.layout_leaves(ui, r2, divider_color, accent_color, out, salt);
                     }
                     SplitDir::Vertical => {
                         let avail = (rect.height() - divider_thickness).max(80.0);
                         let first_h = (avail * *ratio).clamp(40.0, avail - 40.0);
-                        let r1 = egui::Rect::from_min_size(
-                            rect.min,
-                            egui::vec2(rect.width(), first_h),
-                        );
+                        let r1 =
+                            egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), first_h));
                         let div_rect = egui::Rect::from_min_size(
                             egui::pos2(rect.min.x, r1.max.y),
                             egui::vec2(rect.width(), divider_thickness),
@@ -220,14 +381,15 @@ impl PaneNode {
                             *ratio = new_h / avail;
                         }
                         let color = if resp.hovered() || resp.dragged() {
-                            ui.visuals().selection.stroke.color
+                            accent_color
                         } else {
                             divider_color
                         };
-                        ui.painter().rect_filled(div_rect.shrink2(egui::vec2(0.0, 1.0)), 0.0, color);
+                        ui.painter()
+                            .rect_filled(div_rect.shrink2(egui::vec2(0.0, 1.0)), 0.0, color);
 
-                        first.layout_leaves(ui, r1, divider_color, out, salt);
-                        second.layout_leaves(ui, r2, divider_color, out, salt);
+                        first.layout_leaves(ui, r1, divider_color, accent_color, out, salt);
+                        second.layout_leaves(ui, r2, divider_color, accent_color, out, salt);
                     }
                 }
             }

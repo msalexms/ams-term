@@ -3,8 +3,9 @@
 mod actions;
 mod app;
 mod fonts;
+mod home;
 mod modals;
-#[allow(dead_code)] mod pixel_icons;
+mod pixel_icons;
 mod sidebar;
 mod split_pane;
 mod terminal_widget;
@@ -14,7 +15,7 @@ use std::sync::Arc;
 
 use ams_core::{
     DetectedShell, OpenLocalRequest, OpenSshRequest, SessionHandle, SessionManager,
-    SessionSpawner, SessionTransport,
+    SessionSpawner, SessionTransport, ThemeName,
 };
 use async_trait::async_trait;
 
@@ -45,6 +46,24 @@ impl SessionSpawner for CombinedSpawner {
     }
 }
 
+fn parse_theme_arg() -> Option<ThemeName> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--theme"
+            && let Some(val) = args.next()
+        {
+            return match val.to_ascii_lowercase().as_str() {
+                "moba_graphite" | "graphite" | "dark" => Some(ThemeName::MobaGraphite),
+                "moba_classic" | "classic" | "moba" => Some(ThemeName::MobaClassic),
+                "carbon_mono" | "carbon" | "mono" => Some(ThemeName::CarbonMono),
+                "paper_light" | "light" => Some(ThemeName::PaperLight),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
 fn main() -> eframe::Result<()> {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
@@ -53,6 +72,8 @@ fn main() -> eframe::Result<()> {
         )
         .with_writer(std::io::stderr)
         .try_init();
+
+    let theme_override = parse_theme_arg();
 
     let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
@@ -119,6 +140,7 @@ fn main() -> eframe::Result<()> {
                 manager,
                 runtime,
                 agent_port,
+                theme_override,
                 Some(on_exit_cb),
             )))
         }),

@@ -1,15 +1,26 @@
 use ams_core::{
-    AgentPermissionMode, AuthMethod, SavedProtocol, SavedSession, SessionId, SftpEntry, ThemeName,
+    AgentPermissionMode, AuthMethod, SavedProtocol, SavedSession, SavedSnippet, SessionId,
+    SftpEntry, ThemeName,
 };
 
-use crate::split_pane::SplitDir;
+use crate::split_pane::{LayoutPreset, PaneId, SplitDir};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SidebarTab {
     #[default]
     Sessions,
     Sftp,
+    Snippets,
+    Tunnels,
     AiHub,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WizardProtocol {
+    #[default]
+    Ssh,
+    LocalShell,
+    Wsl,
 }
 
 #[derive(Debug, Clone)]
@@ -28,6 +39,7 @@ pub struct SftpBrowserState {
     pub bound_session_id: Option<SessionId>,
     pub current_path: String,
     pub path_input: String,
+    pub filter: String,
     pub entries: Vec<SftpEntry>,
     pub loading: bool,
     pub error: Option<String>,
@@ -41,9 +53,10 @@ pub struct SftpBrowserState {
 pub struct SessionEditorState {
     pub is_new: bool,
     pub id: String,
+    pub wizard_proto: WizardProtocol,
     pub name: String,
     pub folder: String,
-    pub protocol: SavedProtocol,
+    pub favorite: bool,
     pub host: String,
     pub port_str: String,
     pub username: String,
@@ -51,6 +64,7 @@ pub struct SessionEditorState {
     pub password: String,
     pub key_path: String,
     pub shell: String,
+    pub wsl_distro: String,
     pub cwd: String,
     pub startup_command: String,
     pub error: Option<String>,
@@ -61,9 +75,10 @@ impl SessionEditorState {
         Self {
             is_new: true,
             id: ams_core::storage::short_id(),
+            wizard_proto: WizardProtocol::Ssh,
             name: String::new(),
             folder: String::new(),
-            protocol: SavedProtocol::Ssh,
+            favorite: false,
             host: String::new(),
             port_str: "22".to_string(),
             username: "root".to_string(),
@@ -71,6 +86,7 @@ impl SessionEditorState {
             password: String::new(),
             key_path: String::new(),
             shell: "powershell".to_string(),
+            wsl_distro: "default".to_string(),
             cwd: String::new(),
             startup_command: String::new(),
             error: None,
@@ -78,12 +94,24 @@ impl SessionEditorState {
     }
 
     pub fn from_saved(s: &SavedSession) -> Self {
+        let sh = s.shell.clone().unwrap_or_else(|| "powershell".to_string());
+        let (wizard_proto, wsl_distro) = if s.protocol == SavedProtocol::Ssh {
+            (WizardProtocol::Ssh, "default".to_string())
+        } else if let Some(d) = sh.strip_prefix("wsl:") {
+            (WizardProtocol::Wsl, d.to_string())
+        } else if sh == "wsl" {
+            (WizardProtocol::Wsl, "default".to_string())
+        } else {
+            (WizardProtocol::LocalShell, "default".to_string())
+        };
+
         Self {
             is_new: false,
             id: s.id.clone(),
+            wizard_proto,
             name: s.name.clone(),
             folder: s.folder.clone(),
-            protocol: s.protocol,
+            favorite: s.favorite,
             host: s.host.clone(),
             port_str: if s.port == 0 {
                 "22".to_string()
@@ -94,9 +122,50 @@ impl SessionEditorState {
             auth_method: s.auth_method,
             password: ams_core::CredentialVault::get_secret(&s.id).unwrap_or_default(),
             key_path: s.key_path.clone().unwrap_or_default(),
-            shell: s.shell.clone().unwrap_or_else(|| "powershell".to_string()),
+            shell: sh,
+            wsl_distro,
             cwd: s.cwd.clone().unwrap_or_default(),
             startup_command: s.startup_command.clone().unwrap_or_default(),
+            error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SnippetEditorState {
+    pub is_new: bool,
+    pub id: String,
+    pub name: String,
+    pub category: String,
+    pub command: String,
+    pub send_enter: bool,
+    pub description: String,
+    pub error: Option<String>,
+}
+
+impl SnippetEditorState {
+    pub fn new_empty() -> Self {
+        Self {
+            is_new: true,
+            id: ams_core::storage::short_id(),
+            name: String::new(),
+            category: "Custom".to_string(),
+            command: String::new(),
+            send_enter: true,
+            description: String::new(),
+            error: None,
+        }
+    }
+
+    pub fn from_saved(s: &SavedSnippet) -> Self {
+        Self {
+            is_new: false,
+            id: s.id.clone(),
+            name: s.name.clone(),
+            category: s.category.clone(),
+            command: s.command.clone(),
+            send_enter: s.send_enter,
+            description: s.description.clone(),
             error: None,
         }
     }
@@ -110,11 +179,21 @@ pub enum AppAction {
     },
     QuickConnectSsh(String),
     LaunchSavedSession(String),
+    LaunchSavedInSplit {
+        saved_id: String,
+        dir: SplitDir,
+    },
+    DuplicateSavedSession(String),
+    ToggleFavorite(String),
     OpenSessionEditor(Option<SavedSession>),
-    SaveSessionEditor,
+    SaveSessionEditor {
+        and_connect: bool,
+    },
     CloseSessionEditor,
     DeleteSavedSession(String),
     ImportSshConfig,
+
+    // SFTP
     SftpNavigate {
         session_id: SessionId,
         path: String,
@@ -148,6 +227,47 @@ pub enum AppAction {
         path: String,
         is_dir: bool,
     },
+
+    // Snippets
+    RunSnippet {
+        command: String,
+        send_enter: bool,
+        broadcast: bool,
+    },
+    OpenSnippetEditor(Option<SavedSnippet>),
+    SaveSnippetEditor,
+    CloseSnippetEditor,
+    DeleteSnippet(String),
+
+    // SSH Tunnels
+    StartTunnel {
+        session_id: SessionId,
+        local_bind: String,
+        local_port: u16,
+        remote_host: String,
+        remote_port: u16,
+    },
+    StopTunnel {
+        session_id: SessionId,
+        tunnel_id: String,
+    },
+
+    // Workspace / Tabs / Panes
+    ApplyLayoutPreset(LayoutPreset),
+    SplitActivePane(SplitDir),
+    ClosePane(PaneId),
+    ToggleMultiExec,
+    ToggleSidebar,
+    SelectSidebarTab(SidebarTab),
+    ToggleHomeView(bool),
+    DuplicateTab(usize),
+    CloseOtherTabs(usize),
+    FocusSession(SessionId),
+    CloseSession(SessionId),
+    ClearTerminal(SessionId),
+    ExportTerminalLog(SessionId),
+
+    // Appearance / AI / Modals
     CopyText {
         text: String,
         toast: String,
@@ -155,13 +275,11 @@ pub enum AppAction {
     SetPermissionMode(AgentPermissionMode),
     SetRequireToken(bool),
     SwitchTheme(ThemeName),
+    CycleTheme,
     AdjustFontSize(f32),
-    ToggleSidebar,
-    SplitActivePane(SplitDir),
-    ToggleMultiExec,
-    FocusSession(SessionId),
-    CloseSession(SessionId),
+    SetCompactToolbar(bool),
     OpenSearchOverlay,
     OpenSettingsModal,
+    OpenCommandPalette,
     CloseModals,
 }

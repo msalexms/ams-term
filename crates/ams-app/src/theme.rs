@@ -1,19 +1,25 @@
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::{Color, NamedColor};
 use ams_core::ThemeName;
-use egui::Color32;
+use egui::{Color32, CornerRadius, Stroke};
 
 #[derive(Debug, Clone)]
 pub struct AppTheme {
     pub kind: ThemeName,
-    pub is_dark: bool,
-    pub bg_window: Color32,
+    pub is_dark_ui: bool,
+    pub is_dark_term: bool,
+    pub bg_ribbon: Color32,
+    pub bg_rail: Color32,
     pub bg_panel: Color32,
     pub bg_surface: Color32,
     pub bg_hover: Color32,
     pub bg_terminal: Color32,
+    pub tab_active_bg: Color32,
+    pub tab_inactive_bg: Color32,
     pub fg_primary: Color32,
     pub fg_muted: Color32,
+    pub term_fg: Color32,
+    pub term_muted: Color32,
     pub accent: Color32,
     pub accent_secondary: Color32,
     pub border: Color32,
@@ -28,184 +34,212 @@ pub struct AppTheme {
 impl AppTheme {
     pub fn from_name(name: ThemeName) -> Self {
         match name {
-            ThemeName::Obsidian => Self::obsidian(),
-            ThemeName::TokyoNight => Self::tokyo_night(),
-            ThemeName::MobaDark => Self::moba_dark(),
+            ThemeName::MobaGraphite => Self::moba_graphite(),
+            ThemeName::MobaClassic => Self::moba_classic(),
+            ThemeName::CarbonMono => Self::carbon_mono(),
             ThemeName::PaperLight => Self::paper_light(),
         }
     }
 
-    pub fn obsidian() -> Self {
+    /// Neutral charcoal-graphite desktop UI + pure deep charcoal terminal (zero AI blue cast).
+    pub fn moba_graphite() -> Self {
         Self {
-            kind: ThemeName::Obsidian,
-            is_dark: true,
-            bg_window: Color32::from_rgb(13, 17, 23),
-            bg_panel: Color32::from_rgb(17, 22, 30),
-            bg_surface: Color32::from_rgb(26, 33, 46),
-            bg_hover: Color32::from_rgb(35, 45, 62),
-            bg_terminal: Color32::from_rgb(11, 14, 20),
-            fg_primary: Color32::from_rgb(230, 237, 243),
-            fg_muted: Color32::from_rgb(139, 148, 158),
-            accent: Color32::from_rgb(56, 189, 248),
-            accent_secondary: Color32::from_rgb(192, 132, 252),
-            border: Color32::from_rgb(38, 48, 64),
-            status_ok: Color32::from_rgb(52, 211, 153),
-            status_warn: Color32::from_rgb(251, 191, 36),
-            status_err: Color32::from_rgb(248, 113, 113),
-            cursor_bg: Color32::from_rgb(56, 189, 248),
-            selection_bg: Color32::from_rgba_unmultiplied(56, 189, 248, 72),
-            ansi: [
-                Color32::from_rgb(24, 29, 38),    // Black
-                Color32::from_rgb(248, 113, 113), // Red
-                Color32::from_rgb(74, 222, 128),  // Green
-                Color32::from_rgb(250, 204, 21),  // Yellow
-                Color32::from_rgb(96, 165, 250),  // Blue
-                Color32::from_rgb(192, 132, 252), // Magenta
-                Color32::from_rgb(34, 211, 238),  // Cyan
-                Color32::from_rgb(203, 213, 225), // White
-                Color32::from_rgb(100, 116, 139), // BrightBlack
-                Color32::from_rgb(252, 165, 165), // BrightRed
-                Color32::from_rgb(134, 239, 172), // BrightGreen
-                Color32::from_rgb(253, 224, 71),  // BrightYellow
-                Color32::from_rgb(147, 197, 253), // BrightBlue
-                Color32::from_rgb(216, 180, 254), // BrightMagenta
-                Color32::from_rgb(103, 232, 249), // BrightCyan
-                Color32::from_rgb(248, 250, 252), // BrightWhite
-            ],
+            kind: ThemeName::MobaGraphite,
+            is_dark_ui: true,
+            is_dark_term: true,
+            bg_ribbon: Color32::from_rgb(39, 39, 41),
+            bg_rail: Color32::from_rgb(28, 28, 30),
+            bg_panel: Color32::from_rgb(33, 33, 35),
+            bg_surface: Color32::from_rgb(47, 47, 50),
+            bg_hover: Color32::from_rgb(60, 60, 64),
+            bg_terminal: Color32::from_rgb(17, 17, 18),
+            tab_active_bg: Color32::from_rgb(17, 17, 18),
+            tab_inactive_bg: Color32::from_rgb(33, 33, 35),
+            fg_primary: Color32::from_rgb(228, 228, 230),
+            fg_muted: Color32::from_rgb(148, 148, 152),
+            term_fg: Color32::from_rgb(228, 228, 230),
+            term_muted: Color32::from_rgb(138, 138, 142),
+            accent: Color32::from_rgb(224, 145, 50),
+            accent_secondary: Color32::from_rgb(63, 185, 80),
+            border: Color32::from_rgb(56, 56, 60),
+            status_ok: Color32::from_rgb(63, 185, 80),
+            status_warn: Color32::from_rgb(224, 145, 50),
+            status_err: Color32::from_rgb(224, 82, 82),
+            cursor_bg: Color32::from_rgb(224, 145, 50),
+            selection_bg: Color32::from_rgba_unmultiplied(224, 145, 50, 64),
+            ansi: Self::dark_ansi(),
         }
     }
 
-    pub fn tokyo_night() -> Self {
+    /// Authentic MobaXterm signature look: crisp neutral silver-gray chrome + pure dark terminal.
+    pub fn moba_classic() -> Self {
         Self {
-            kind: ThemeName::TokyoNight,
-            is_dark: true,
-            bg_window: Color32::from_rgb(22, 22, 30),
-            bg_panel: Color32::from_rgb(26, 27, 38),
-            bg_surface: Color32::from_rgb(36, 40, 59),
-            bg_hover: Color32::from_rgb(47, 51, 77),
-            bg_terminal: Color32::from_rgb(26, 27, 38),
-            fg_primary: Color32::from_rgb(192, 202, 245),
-            fg_muted: Color32::from_rgb(86, 95, 137),
-            accent: Color32::from_rgb(122, 162, 247),
-            accent_secondary: Color32::from_rgb(187, 154, 247),
-            border: Color32::from_rgb(41, 46, 66),
-            status_ok: Color32::from_rgb(158, 206, 106),
-            status_warn: Color32::from_rgb(224, 175, 104),
-            status_err: Color32::from_rgb(247, 118, 142),
-            cursor_bg: Color32::from_rgb(125, 207, 255),
-            selection_bg: Color32::from_rgba_unmultiplied(122, 162, 247, 72),
-            ansi: [
-                Color32::from_rgb(21, 22, 30),
-                Color32::from_rgb(247, 118, 142),
-                Color32::from_rgb(158, 206, 106),
-                Color32::from_rgb(224, 175, 104),
-                Color32::from_rgb(122, 162, 247),
-                Color32::from_rgb(187, 154, 247),
-                Color32::from_rgb(125, 207, 255),
-                Color32::from_rgb(169, 177, 214),
-                Color32::from_rgb(65, 72, 104),
-                Color32::from_rgb(255, 137, 157),
-                Color32::from_rgb(158, 206, 106),
-                Color32::from_rgb(240, 198, 116),
-                Color32::from_rgb(137, 180, 250),
-                Color32::from_rgb(203, 166, 247),
-                Color32::from_rgb(137, 220, 235),
-                Color32::from_rgb(213, 220, 248),
-            ],
+            kind: ThemeName::MobaClassic,
+            is_dark_ui: false,
+            is_dark_term: true,
+            bg_ribbon: Color32::from_rgb(236, 236, 238),
+            bg_rail: Color32::from_rgb(222, 222, 225),
+            bg_panel: Color32::from_rgb(242, 242, 244),
+            bg_surface: Color32::from_rgb(255, 255, 255),
+            bg_hover: Color32::from_rgb(218, 218, 222),
+            bg_terminal: Color32::from_rgb(18, 18, 19),
+            tab_active_bg: Color32::from_rgb(18, 18, 19),
+            tab_inactive_bg: Color32::from_rgb(226, 226, 229),
+            fg_primary: Color32::from_rgb(30, 30, 32),
+            fg_muted: Color32::from_rgb(98, 98, 104),
+            term_fg: Color32::from_rgb(230, 230, 232),
+            term_muted: Color32::from_rgb(142, 142, 148),
+            accent: Color32::from_rgb(206, 118, 22),
+            accent_secondary: Color32::from_rgb(29, 142, 68),
+            border: Color32::from_rgb(196, 196, 200),
+            status_ok: Color32::from_rgb(29, 142, 68),
+            status_warn: Color32::from_rgb(206, 118, 22),
+            status_err: Color32::from_rgb(204, 48, 48),
+            cursor_bg: Color32::from_rgb(224, 145, 50),
+            selection_bg: Color32::from_rgba_unmultiplied(224, 145, 50, 68),
+            ansi: Self::dark_ansi(),
         }
     }
 
-    pub fn moba_dark() -> Self {
+    /// Ultra-minimalist matte black and steel chrome.
+    pub fn carbon_mono() -> Self {
         Self {
-            kind: ThemeName::MobaDark,
-            is_dark: true,
-            bg_window: Color32::from_rgb(22, 28, 36),
-            bg_panel: Color32::from_rgb(29, 36, 46),
-            bg_surface: Color32::from_rgb(40, 50, 64),
-            bg_hover: Color32::from_rgb(52, 64, 82),
-            bg_terminal: Color32::from_rgb(14, 19, 25),
-            fg_primary: Color32::from_rgb(228, 234, 242),
-            fg_muted: Color32::from_rgb(142, 156, 176),
-            accent: Color32::from_rgb(59, 158, 238),
-            accent_secondary: Color32::from_rgb(217, 70, 239),
-            border: Color32::from_rgb(50, 62, 78),
-            status_ok: Color32::from_rgb(64, 196, 128),
-            status_warn: Color32::from_rgb(245, 180, 65),
-            status_err: Color32::from_rgb(239, 98, 98),
-            cursor_bg: Color32::from_rgb(96, 185, 255),
-            selection_bg: Color32::from_rgba_unmultiplied(59, 158, 238, 76),
-            ansi: Self::obsidian().ansi,
+            kind: ThemeName::CarbonMono,
+            is_dark_ui: true,
+            is_dark_term: true,
+            bg_ribbon: Color32::from_rgb(22, 22, 23),
+            bg_rail: Color32::from_rgb(15, 15, 16),
+            bg_panel: Color32::from_rgb(18, 18, 19),
+            bg_surface: Color32::from_rgb(32, 32, 34),
+            bg_hover: Color32::from_rgb(44, 44, 47),
+            bg_terminal: Color32::from_rgb(10, 10, 10),
+            tab_active_bg: Color32::from_rgb(10, 10, 10),
+            tab_inactive_bg: Color32::from_rgb(22, 22, 23),
+            fg_primary: Color32::from_rgb(218, 218, 220),
+            fg_muted: Color32::from_rgb(130, 130, 134),
+            term_fg: Color32::from_rgb(224, 224, 226),
+            term_muted: Color32::from_rgb(122, 122, 128),
+            accent: Color32::from_rgb(192, 192, 198),
+            accent_secondary: Color32::from_rgb(63, 185, 80),
+            border: Color32::from_rgb(42, 42, 45),
+            status_ok: Color32::from_rgb(63, 185, 80),
+            status_warn: Color32::from_rgb(224, 145, 50),
+            status_err: Color32::from_rgb(224, 82, 82),
+            cursor_bg: Color32::from_rgb(218, 218, 220),
+            selection_bg: Color32::from_rgba_unmultiplied(210, 210, 216, 56),
+            ansi: Self::dark_ansi(),
         }
     }
 
     pub fn paper_light() -> Self {
         Self {
             kind: ThemeName::PaperLight,
-            is_dark: false,
-            bg_window: Color32::from_rgb(244, 246, 249),
-            bg_panel: Color32::from_rgb(235, 239, 245),
-            bg_surface: Color32::from_rgb(224, 230, 238),
-            bg_hover: Color32::from_rgb(210, 218, 228),
-            bg_terminal: Color32::from_rgb(252, 253, 255),
-            fg_primary: Color32::from_rgb(24, 30, 41),
-            fg_muted: Color32::from_rgb(94, 106, 125),
-            accent: Color32::from_rgb(2, 132, 199),
-            accent_secondary: Color32::from_rgb(147, 51, 234),
-            border: Color32::from_rgb(203, 213, 225),
-            status_ok: Color32::from_rgb(16, 145, 90),
-            status_warn: Color32::from_rgb(202, 138, 4),
-            status_err: Color32::from_rgb(220, 38, 38),
-            cursor_bg: Color32::from_rgb(2, 132, 199),
-            selection_bg: Color32::from_rgba_unmultiplied(2, 132, 199, 55),
+            is_dark_ui: false,
+            is_dark_term: false,
+            bg_ribbon: Color32::from_rgb(236, 236, 238),
+            bg_rail: Color32::from_rgb(224, 224, 227),
+            bg_panel: Color32::from_rgb(244, 244, 246),
+            bg_surface: Color32::from_rgb(255, 255, 255),
+            bg_hover: Color32::from_rgb(222, 222, 226),
+            bg_terminal: Color32::from_rgb(252, 252, 252),
+            tab_active_bg: Color32::from_rgb(252, 252, 252),
+            tab_inactive_bg: Color32::from_rgb(228, 228, 231),
+            fg_primary: Color32::from_rgb(28, 28, 30),
+            fg_muted: Color32::from_rgb(104, 104, 110),
+            term_fg: Color32::from_rgb(28, 28, 30),
+            term_muted: Color32::from_rgb(104, 104, 110),
+            accent: Color32::from_rgb(196, 110, 18),
+            accent_secondary: Color32::from_rgb(22, 138, 66),
+            border: Color32::from_rgb(200, 200, 204),
+            status_ok: Color32::from_rgb(22, 138, 66),
+            status_warn: Color32::from_rgb(196, 110, 18),
+            status_err: Color32::from_rgb(204, 48, 48),
+            cursor_bg: Color32::from_rgb(196, 110, 18),
+            selection_bg: Color32::from_rgba_unmultiplied(196, 110, 18, 52),
             ansi: [
-                Color32::from_rgb(30, 41, 59),
-                Color32::from_rgb(200, 40, 41),
-                Color32::from_rgb(36, 138, 61),
-                Color32::from_rgb(180, 110, 0),
-                Color32::from_rgb(29, 100, 210),
-                Color32::from_rgb(137, 63, 190),
-                Color32::from_rgb(14, 116, 144),
-                Color32::from_rgb(100, 116, 139),
-                Color32::from_rgb(71, 85, 105),
-                Color32::from_rgb(225, 60, 60),
-                Color32::from_rgb(45, 165, 80),
-                Color32::from_rgb(205, 130, 10),
-                Color32::from_rgb(55, 130, 235),
-                Color32::from_rgb(165, 85, 220),
-                Color32::from_rgb(20, 150, 180),
-                Color32::from_rgb(15, 23, 42),
+                Color32::from_rgb(36, 36, 38),
+                Color32::from_rgb(196, 40, 40),
+                Color32::from_rgb(32, 132, 58),
+                Color32::from_rgb(172, 102, 10),
+                Color32::from_rgb(36, 98, 176),
+                Color32::from_rgb(142, 62, 168),
+                Color32::from_rgb(20, 120, 130),
+                Color32::from_rgb(112, 112, 118),
+                Color32::from_rgb(82, 82, 88),
+                Color32::from_rgb(220, 58, 58),
+                Color32::from_rgb(44, 160, 76),
+                Color32::from_rgb(198, 122, 14),
+                Color32::from_rgb(54, 122, 204),
+                Color32::from_rgb(168, 82, 198),
+                Color32::from_rgb(28, 148, 158),
+                Color32::from_rgb(18, 18, 20),
             ],
         }
     }
 
+    fn dark_ansi() -> [Color32; 16] {
+        [
+            Color32::from_rgb(28, 28, 30),    // Black
+            Color32::from_rgb(224, 92, 92),   // Red
+            Color32::from_rgb(86, 196, 110),  // Green
+            Color32::from_rgb(228, 182, 74),  // Yellow
+            Color32::from_rgb(98, 154, 214),  // Blue
+            Color32::from_rgb(184, 124, 204), // Magenta
+            Color32::from_rgb(78, 188, 196),  // Cyan
+            Color32::from_rgb(204, 204, 208), // White
+            Color32::from_rgb(112, 112, 118), // BrightBlack
+            Color32::from_rgb(242, 124, 124), // BrightRed
+            Color32::from_rgb(116, 220, 138), // BrightGreen
+            Color32::from_rgb(244, 204, 102), // BrightYellow
+            Color32::from_rgb(128, 182, 238), // BrightBlue
+            Color32::from_rgb(208, 154, 228), // BrightMagenta
+            Color32::from_rgb(108, 212, 220), // BrightCyan
+            Color32::from_rgb(244, 244, 246), // BrightWhite
+        ]
+    }
+
     pub fn apply_egui_visuals(&self, ctx: &egui::Context) {
-        let mut visuals = if self.is_dark {
+        let mut visuals = if self.is_dark_ui {
             egui::Visuals::dark()
         } else {
             egui::Visuals::light()
         };
+        let cr = CornerRadius::same(2);
         visuals.panel_fill = self.bg_panel;
-        visuals.window_fill = self.bg_window;
+        visuals.window_fill = self.bg_ribbon;
         visuals.faint_bg_color = self.bg_surface;
-        visuals.extreme_bg_color = self.bg_terminal;
-        visuals.selection.bg_fill = self.accent.gamma_multiply(0.32);
-        visuals.selection.stroke = egui::Stroke::new(1.0, self.accent);
+        visuals.extreme_bg_color = self.bg_surface;
+        visuals.override_text_color = Some(self.fg_primary);
+        visuals.selection.bg_fill = self.accent.gamma_multiply(0.28);
+        visuals.selection.stroke = Stroke::new(1.0, self.accent);
+        visuals.window_corner_radius = CornerRadius::same(3);
+        visuals.menu_corner_radius = CornerRadius::same(2);
+
         visuals.widgets.noninteractive.bg_fill = self.bg_panel;
-        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, self.border);
-        visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, self.fg_primary);
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, self.border);
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, self.fg_primary);
+        visuals.widgets.noninteractive.corner_radius = cr;
+
         visuals.widgets.inactive.bg_fill = self.bg_surface;
-        visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, self.border);
-        visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, self.fg_primary);
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, self.border);
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, self.fg_primary);
+        visuals.widgets.inactive.corner_radius = cr;
+
         visuals.widgets.hovered.bg_fill = self.bg_hover;
-        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, self.accent);
-        visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, self.fg_primary);
-        visuals.widgets.active.bg_fill = self.accent.gamma_multiply(0.28);
-        visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, self.accent);
-        visuals.window_stroke = egui::Stroke::new(1.0, self.border);
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, self.accent);
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, self.fg_primary);
+        visuals.widgets.hovered.corner_radius = cr;
+
+        visuals.widgets.active.bg_fill = self.accent.gamma_multiply(0.26);
+        visuals.widgets.active.bg_stroke = Stroke::new(1.0, self.accent);
+        visuals.widgets.active.fg_stroke = Stroke::new(1.0, self.fg_primary);
+        visuals.widgets.active.corner_radius = cr;
+
+        visuals.window_stroke = Stroke::new(1.0, self.border);
         ctx.set_visuals(visuals);
     }
 
-    pub fn resolve_color(&self, color: Color, _is_fg: bool) -> Color32 {
+    pub fn resolve_color(&self, color: Color) -> Color32 {
         match color {
             Color::Spec(rgb) => Color32::from_rgb(rgb.r, rgb.g, rgb.b),
             Color::Indexed(idx) => self.resolve_indexed(idx),
@@ -226,8 +260,8 @@ impl AppTheme {
                 NamedColor::BrightMagenta => self.ansi[13],
                 NamedColor::BrightCyan => self.ansi[14],
                 NamedColor::BrightWhite => self.ansi[15],
-                NamedColor::Foreground | NamedColor::BrightForeground => self.fg_primary,
-                NamedColor::DimForeground => self.fg_muted,
+                NamedColor::Foreground | NamedColor::BrightForeground => self.term_fg,
+                NamedColor::DimForeground => self.term_muted,
                 NamedColor::Background => self.bg_terminal,
                 NamedColor::Cursor => self.cursor_bg,
                 NamedColor::DimBlack => dim_color(self.ansi[0]),
@@ -264,10 +298,10 @@ impl AppTheme {
         bg: Color,
         flags: Flags,
     ) -> (Color32, Option<Color32>) {
-        let mut fg_c = self.resolve_color(fg, true);
+        let mut fg_c = self.resolve_color(fg);
         let mut bg_opt = match bg {
             Color::Named(NamedColor::Background) => None,
-            other => Some(self.resolve_color(other, false)),
+            other => Some(self.resolve_color(other)),
         };
         if flags.contains(Flags::DIM) {
             fg_c = dim_color(fg_c);

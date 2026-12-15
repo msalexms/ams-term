@@ -4,24 +4,27 @@ use std::time::{Duration, Instant};
 
 use ams_core::{
     AgentPermissionMode, CredentialVault, DetectedShell, OpenLocalRequest, OpenSshRequest,
-    SavedProtocol, SavedSession, SessionHandle, SessionId, SessionManager, SessionStatus,
-    SftpEntry, import_ssh_config,
+    SavedProtocol, SavedSession, SavedSnippet, SessionHandle, SessionId, SessionManager,
+    SessionStatus, SftpEntry, ShellType, ThemeName, TunnelInfo,
 };
-use egui::{Color32, RichText, Stroke, Vec2};
+use egui::{CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
 use tokio::sync::mpsc;
 
 use crate::actions::{
-    AppAction, SessionEditorState, SftpPreviewState, SidebarTab,
+    AppAction, SessionEditorState, SftpPreviewState, SidebarTab, SnippetEditorState,
+    WizardProtocol,
 };
 use crate::fonts::install_fonts;
+use crate::home::{icon_for_shell_type, render_home_dashboard};
 use crate::modals::{
     CommandPaletteState, SearchOverlayState, SettingsModalState, render_command_palette,
     render_search_overlay, render_session_editor_modal, render_settings_modal,
-    render_sftp_preview_modal,
+    render_sftp_preview_modal, render_snippet_editor_modal,
 };
-use crate::sidebar::{SidebarState, render_sidebar};
-use crate::split_pane::{PaneId, PaneNode, SplitDir};
-use crate::terminal_widget::{TerminalViewState, render_terminal_pane};
+use crate::pixel_icons::{PixelIcon, PixelIconAtlas, icon_button, toolbar_button};
+use crate::sidebar::{SidebarState, render_activity_rail, render_sidebar_drawer};
+use crate::split_pane::{LayoutPreset, PaneId, PaneNode, SplitDir};
+use crate::terminal_widget::{TerminalPaneOpts, TerminalViewState, render_terminal_pane};
 use crate::theme::AppTheme;
 
 pub enum BgMessage {
@@ -50,6 +53,7 @@ pub enum BgMessage {
     SftpPreviewSaved {
         remote_path: String,
     },
+    TunnelStarted(TunnelInfo),
 }
 
 struct TabWorkspace {
@@ -67,7 +71,8 @@ impl TabWorkspace {
         if let Some(sid) = self.active_session_id()
             && let Some(sess) = manager.get_session(&sid)
         {
-            return sess.display_title();
+            let raw = sess.display_title();
+            return shorten_windows_title(&raw, &sess.base_title());
         }
         format!("Tab {}", self.id)
     }
@@ -78,8 +83,10 @@ pub struct AmsTermApp {
     runtime: Arc<tokio::runtime::Runtime>,
     agent_port: u16,
     shells: Vec<DetectedShell>,
+    atlas: PixelIconAtlas,
     tabs: Vec<TabWorkspace>,
     active_tab_idx: usize,
+    show_home: bool,
     next_tab_id: u64,
     next_pane_id: u64,
     pane_views: HashMap<SessionId, TerminalViewState>,
@@ -88,6 +95,7 @@ pub struct AmsTermApp {
     sidebar_visible: bool,
     multi_exec: bool,
     session_editor: Option<SessionEditorState>,
+    snippet_editor: Option<SnippetEditorState>,
     command_palette: CommandPaletteState,
     settings_modal: SettingsModalState,
     search_overlay: SearchOverlayState,
@@ -97,7 +105,8 @@ pub struct AmsTermApp {
     bg_rx: mpsc::UnboundedReceiver<BgMessage>,
     egui_ctx: Option<egui::Context>,
     on_exit_cb: Option<Box<dyn FnOnce() + Send>>,
-    last_theme: Option<ams_core::ThemeName>,
+    theme_override: Option<ThemeName>,
+    last_theme: Option<ThemeName>,
     last_font_family: String,
 }
 
@@ -107,11 +116,13 @@ impl AmsTermApp {
         manager: Arc<SessionManager>,
         runtime: Arc<tokio::runtime::Runtime>,
         agent_port: u16,
+        theme_override: Option<ThemeName>,
         on_exit_cb: Option<Box<dyn FnOnce() + Send>>,
     ) -> Self {
         let settings = manager.settings();
+        let initial_theme = theme_override.unwrap_or(settings.theme);
         install_fonts(&cc.egui_ctx, &settings.font_family);
-        let theme = AppTheme::from_name(settings.theme);
+        let theme = AppTheme::from_name(initial_theme);
         theme.apply_egui_visuals(&cc.egui_ctx);
 
         let ctx_wakeup = cc.egui_ctx.clone();
@@ -127,8 +138,10 @@ impl AmsTermApp {
             runtime,
             agent_port,
             shells,
+            atlas: PixelIconAtlas::default(),
             tabs: Vec::new(),
             active_tab_idx: 0,
+            show_home: false,
             next_tab_id: 1,
             next_pane_id: 1,
             pane_views: HashMap::new(),
@@ -137,6 +150,7 @@ impl AmsTermApp {
             sidebar_visible: settings.sidebar_visible,
             multi_exec: false,
             session_editor: None,
+            snippet_editor: None,
             command_palette: CommandPaletteState::default(),
             settings_modal: SettingsModalState::default(),
             search_overlay: SearchOverlayState::default(),
@@ -146,11 +160,11 @@ impl AmsTermApp {
             bg_rx,
             egui_ctx: Some(cc.egui_ctx.clone()),
             on_exit_cb,
-            last_theme: Some(settings.theme),
+            theme_override,
+            last_theme: Some(initial_theme),
             last_font_family: settings.font_family,
         };
 
-        // Open initial local shell immediately on launch
         app.spawn_local_into("powershell", None, None, true);
         app
     }
@@ -196,6 +210,9 @@ impl AmsTermApp {
     }
 
     fn active_session_id(&self) -> Option<SessionId> {
+        if self.show_home {
+            return None;
+        }
         self.tabs
             .get(self.active_tab_idx)
             .and_then(|t| t.active_session_id())
@@ -235,7 +252,12 @@ impl AmsTermApp {
         });
     }
 
-    fn spawn_ssh_request(&self, req: OpenSshRequest, target_pane: Option<(u64, PaneId)>, focus: bool) {
+    fn spawn_ssh_request(
+        &self,
+        req: OpenSshRequest,
+        target_pane: Option<(u64, PaneId)>,
+        focus: bool,
+    ) {
         let manager = self.manager.clone();
         let tx = self.bg_tx.clone();
         let ctx = self.egui_ctx.clone();
@@ -265,19 +287,43 @@ impl AmsTermApp {
         focus: bool,
     ) {
         let sid = session.id.clone();
-        self.known_sessions.insert(sid.clone());
-        self.pane_views.entry(sid.clone()).or_default();
+
+        // Check if this session is already attached to any tab/pane (avoids duplicate tabs when
+        // both sync_external_sessions and BgMessage::SessionOpened observe the same session).
+        if let Some(existing_idx) = self.tabs.iter().position(|t| {
+            let mut sids = Vec::new();
+            t.root.collect_session_ids(&mut sids);
+            sids.contains(&sid)
+        }) {
+            self.known_sessions.insert(sid.clone());
+            if focus {
+                self.active_tab_idx = existing_idx;
+                self.show_home = false;
+                self.manager.set_active_session_id(Some(sid));
+            }
+            return;
+        }
 
         if let Some((tab_id, pane_id)) = target_pane
             && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id)
             && set_pane_session(&mut tab.root, pane_id, sid.clone())
         {
+            self.known_sessions.insert(sid.clone());
+            self.pane_views.entry(sid.clone()).or_default();
             if focus {
                 tab.active_pane = pane_id;
+                self.show_home = false;
                 self.manager.set_active_session_id(Some(sid));
             }
             return;
         }
+
+        if self.known_sessions.contains(&sid) {
+            return;
+        }
+
+        self.known_sessions.insert(sid.clone());
+        self.pane_views.entry(sid.clone()).or_default();
 
         let tab_id = self.alloc_tab_id();
         let pane_id = self.alloc_pane_id();
@@ -288,6 +334,7 @@ impl AmsTermApp {
         });
         if focus || self.tabs.len() == 1 {
             self.active_tab_idx = self.tabs.len() - 1;
+            self.show_home = false;
             self.manager.set_active_session_id(Some(sid));
         }
     }
@@ -354,12 +401,24 @@ impl AmsTermApp {
                     }
                     self.set_toast(format!("Saved {remote_path}"));
                 }
+                BgMessage::TunnelStarted(info) => {
+                    self.set_toast(format!(
+                        "Tunnel active: {}:{} -> {}:{}",
+                        info.local_bind, info.local_port, info.remote_host, info.remote_port
+                    ));
+                }
             }
         }
     }
 
-    /// Ensures sessions created externally (e.g., via AI MCP tools) automatically appear as GUI tabs.
+    /// Ensures sessions created externally (e.g., via AI MCP tools) automatically appear as GUI tabs,
+    /// while skipping sessions currently being opened for a specific split pane.
     fn sync_external_sessions(&mut self) {
+        let mut split_bound: Vec<SessionId> = Vec::new();
+        for t in &self.tabs {
+            t.root.collect_session_ids(&mut split_bound);
+        }
+
         let live_ids: Vec<SessionId> = self
             .manager
             .list_sessions()
@@ -369,9 +428,14 @@ impl AmsTermApp {
 
         for sid in live_ids {
             if !self.known_sessions.contains(&sid)
+                && !split_bound.contains(&sid)
                 && let Some(sess) = self.manager.get_session(&sid)
             {
-                self.attach_session_to_ui(sess, None, false);
+                // Note: if open_local/open_ssh just ran from UI, BgMessage::SessionOpened
+                // may arrive momentarily; only auto-attach if age > 150ms so split-pane targets win cleanly.
+                if (chrono::Utc::now() - sess.created_at).num_milliseconds() > 150 {
+                    self.attach_session_to_ui(sess, None, false);
+                }
             }
         }
     }
@@ -389,11 +453,66 @@ impl AmsTermApp {
                 let _ = manager.close_session(&sid).await;
             }
         });
-        if self.active_tab_idx >= self.tabs.len() && !self.tabs.is_empty() {
+        if self.tabs.is_empty() {
+            self.active_tab_idx = 0;
+            self.show_home = true;
+        } else if self.active_tab_idx >= self.tabs.len() {
             self.active_tab_idx = self.tabs.len() - 1;
         }
         let active_sid = self.active_session_id();
         self.manager.set_active_session_id(active_sid);
+    }
+
+    fn launch_saved(&mut self, saved_id: &str, target_pane: Option<(u64, PaneId)>) {
+        let Some(saved) = self.manager.get_saved_session(saved_id) else {
+            return;
+        };
+        if saved.protocol == SavedProtocol::Local {
+            let sh = saved.shell.unwrap_or_else(|| "powershell".to_string());
+            let req = OpenLocalRequest {
+                shell: Some(sh),
+                cwd: saved.cwd,
+                title: Some(saved.name),
+                ..Default::default()
+            };
+            let manager = self.manager.clone();
+            let tx = self.bg_tx.clone();
+            let ctx2 = self.egui_ctx.clone();
+            self.runtime.spawn(async move {
+                match manager.open_local(req).await {
+                    Ok(session) => {
+                        let _ = tx.send(BgMessage::SessionOpened {
+                            session,
+                            target_pane,
+                            focus: true,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(BgMessage::ErrorToast(e.to_string()));
+                    }
+                }
+                if let Some(c) = ctx2 {
+                    c.request_repaint();
+                }
+            });
+        } else {
+            let req = OpenSshRequest {
+                saved_id: Some(saved.id),
+                host: None,
+                port: None,
+                username: None,
+                password: None,
+                key_path: None,
+                passphrase: None,
+                auth_method: None,
+                cols: None,
+                rows: None,
+                title: None,
+                strict_host_key: None,
+            };
+            self.set_toast(format!("Connecting to {}…", saved.name));
+            self.spawn_ssh_request(req, target_pane, true);
+        }
     }
 
     fn process_actions(&mut self, actions: Vec<AppAction>, ctx: &egui::Context) {
@@ -416,51 +535,40 @@ impl AmsTermApp {
                     }
                 }
                 AppAction::LaunchSavedSession(saved_id) => {
-                    if let Some(saved) = self.manager.get_saved_session(&saved_id) {
-                        if saved.protocol == SavedProtocol::Local {
-                            let sh = saved.shell.unwrap_or_else(|| "powershell".to_string());
-                            let req = OpenLocalRequest {
-                                shell: Some(sh),
-                                cwd: saved.cwd,
-                                title: Some(saved.name),
-                                ..Default::default()
-                            };
-                            let manager = self.manager.clone();
-                            let tx = self.bg_tx.clone();
-                            let ctx2 = ctx.clone();
-                            self.runtime.spawn(async move {
-                                match manager.open_local(req).await {
-                                    Ok(session) => {
-                                        let _ = tx.send(BgMessage::SessionOpened {
-                                            session,
-                                            target_pane: None,
-                                            focus: true,
-                                        });
-                                    }
-                                    Err(e) => {
-                                        let _ = tx.send(BgMessage::ErrorToast(e.to_string()));
-                                    }
-                                }
-                                ctx2.request_repaint();
-                            });
-                        } else {
-                            let req = OpenSshRequest {
-                                saved_id: Some(saved.id),
-                                host: None,
-                                port: None,
-                                username: None,
-                                password: None,
-                                key_path: None,
-                                passphrase: None,
-                                auth_method: None,
-                                cols: None,
-                                rows: None,
-                                title: None,
-                                strict_host_key: None,
-                            };
-                            self.set_toast(format!("Connecting to {}…", saved.name));
-                            self.spawn_ssh_request(req, None, true);
+                    self.launch_saved(&saved_id, None);
+                }
+                AppAction::LaunchSavedInSplit { saved_id, dir } => {
+                    if self.tabs.is_empty() || self.show_home {
+                        self.launch_saved(&saved_id, None);
+                    } else {
+                        let tab_idx = self.active_tab_idx.min(self.tabs.len() - 1);
+                        let new_pane = self.alloc_pane_id();
+                        let tab_id = self.tabs[tab_idx].id;
+                        let target = self.tabs[tab_idx].active_pane;
+                        if self.tabs[tab_idx]
+                            .root
+                            .split_pane(target, dir, new_pane, None)
+                        {
+                            self.tabs[tab_idx].active_pane = new_pane;
+                            self.launch_saved(&saved_id, Some((tab_id, new_pane)));
                         }
+                    }
+                }
+                AppAction::DuplicateSavedSession(id) => {
+                    if let Some(mut s) = self.manager.get_saved_session(&id) {
+                        s.id = ams_core::storage::short_id();
+                        s.name = format!("{} (Copy)", s.name);
+                        let _ = self.manager.upsert_saved_session(s);
+                        self.set_toast("Session duplicated");
+                    }
+                }
+                AppAction::ToggleFavorite(id) => {
+                    if let Ok(fav) = self.manager.toggle_saved_favorite(&id) {
+                        self.set_toast(if fav {
+                            "Pinned to Favorites"
+                        } else {
+                            "Removed from Favorites"
+                        });
                     }
                 }
                 AppAction::OpenSessionEditor(existing) => {
@@ -472,17 +580,42 @@ impl AmsTermApp {
                 AppAction::CloseSessionEditor => {
                     self.session_editor = None;
                 }
-                AppAction::SaveSessionEditor => {
+                AppAction::SaveSessionEditor { and_connect } => {
                     if let Some(mut ed) = self.session_editor.take() {
+                        let (protocol, shell_opt) = match ed.wizard_proto {
+                            WizardProtocol::Ssh => (SavedProtocol::Ssh, None),
+                            WizardProtocol::LocalShell => (
+                                SavedProtocol::Local,
+                                Some(if ed.shell.trim().is_empty() {
+                                    "powershell".to_string()
+                                } else {
+                                    ed.shell.trim().to_string()
+                                }),
+                            ),
+                            WizardProtocol::Wsl => {
+                                let d = ed.wsl_distro.trim();
+                                let s = if d.is_empty() || d == "default" {
+                                    "wsl".to_string()
+                                } else {
+                                    format!("wsl:{d}")
+                                };
+                                (SavedProtocol::Local, Some(s))
+                            }
+                        };
+
                         if ed.name.trim().is_empty() {
-                            ed.name = if ed.protocol == SavedProtocol::Ssh {
-                                format!("{}@{}", ed.username.trim(), ed.host.trim())
-                            } else {
-                                ed.shell.trim().to_string()
+                            ed.name = match ed.wizard_proto {
+                                WizardProtocol::Ssh => {
+                                    format!("{}@{}", ed.username.trim(), ed.host.trim())
+                                }
+                                WizardProtocol::LocalShell => {
+                                    shell_opt.clone().unwrap_or_else(|| "PowerShell".to_string())
+                                }
+                                WizardProtocol::Wsl => format!("WSL ({})", ed.wsl_distro.trim()),
                             };
                         }
-                        if ed.protocol == SavedProtocol::Ssh && ed.host.trim().is_empty() {
-                            ed.error = Some("Host is required for SSH sessions".to_string());
+                        if protocol == SavedProtocol::Ssh && ed.host.trim().is_empty() {
+                            ed.error = Some("Remote Host is required for SSH sessions".to_string());
                             self.session_editor = Some(ed);
                             continue;
                         }
@@ -491,7 +624,7 @@ impl AmsTermApp {
                             id: ed.id.clone(),
                             name: ed.name.trim().to_string(),
                             folder: ed.folder.trim().to_string(),
-                            protocol: ed.protocol,
+                            protocol,
                             host: ed.host.trim().to_string(),
                             port,
                             username: ed.username.trim().to_string(),
@@ -501,11 +634,7 @@ impl AmsTermApp {
                             } else {
                                 Some(ed.key_path.trim().to_string())
                             },
-                            shell: if ed.shell.trim().is_empty() {
-                                None
-                            } else {
-                                Some(ed.shell.trim().to_string())
-                            },
+                            shell: shell_opt,
                             cwd: if ed.cwd.trim().is_empty() {
                                 None
                             } else {
@@ -517,14 +646,18 @@ impl AmsTermApp {
                             } else {
                                 Some(ed.startup_command.trim().to_string())
                             },
+                            favorite: ed.favorite,
                             created_at: chrono::Utc::now(),
                         };
 
                         if !ed.password.is_empty() {
                             let _ = CredentialVault::store_secret(&saved.id, &ed.password);
                         }
+                        let saved_id = saved.id.clone();
                         if let Err(e) = self.manager.upsert_saved_session(saved) {
                             self.set_toast(format!("Failed to save: {e}"));
+                        } else if and_connect {
+                            self.launch_saved(&saved_id, None);
                         } else {
                             self.set_toast("Session saved");
                         }
@@ -535,13 +668,13 @@ impl AmsTermApp {
                     let _ = self.manager.delete_saved_session(&id);
                     self.set_toast("Session deleted");
                 }
-                AppAction::ImportSshConfig => match import_ssh_config() {
+                AppAction::ImportSshConfig => match ams_core::import_ssh_config() {
                     Ok(entries) => {
                         let total = entries.len();
                         match self.manager.merge_imported_saved(entries) {
                             Ok(added) => {
                                 self.set_toast(format!(
-                                    "Imported {added} new host(s) ({total} found in ~/.ssh/config)"
+                                    "Imported {added} new host(s) ({total} in ~/.ssh/config)"
                                 ));
                             }
                             Err(e) => self.set_toast(format!("Import save failed: {e}")),
@@ -762,34 +895,156 @@ impl AmsTermApp {
                         ctx2.request_repaint();
                     });
                 }
-                AppAction::CopyText { text, toast } => {
-                    self.copy_to_clipboard(&text, Some(&toast));
+                AppAction::RunSnippet {
+                    command,
+                    send_enter,
+                    broadcast,
+                } => {
+                    if self.tabs.is_empty() || self.show_home {
+                        self.set_toast("Open a terminal tab first");
+                        continue;
+                    }
+                    let mut targets = Vec::new();
+                    let tab_idx = self.active_tab_idx.min(self.tabs.len() - 1);
+                    if broadcast || self.multi_exec {
+                        self.tabs[tab_idx].root.collect_session_ids(&mut targets);
+                    } else if let Some(sid) = self.tabs[tab_idx].active_session_id() {
+                        targets.push(sid);
+                    }
+                    let payload = if send_enter {
+                        format!("{command}\r")
+                    } else {
+                        command
+                    };
+                    for sid in targets {
+                        if let Some(sess) = self.manager.get_session(&sid) {
+                            let bytes = payload.as_bytes().to_vec();
+                            self.runtime.spawn(async move {
+                                let _ = sess.send_bytes(&bytes).await;
+                            });
+                        }
+                    }
                 }
-                AppAction::SetPermissionMode(mode) => {
-                    self.manager.set_permission_mode(mode);
-                    self.set_toast(format!("AI mode: {}", mode.label()));
-                }
-                AppAction::SetRequireToken(req) => {
-                    self.manager.update_settings(|s| s.agent_require_token = req);
-                }
-                AppAction::SwitchTheme(th) => {
-                    self.manager.update_settings(|s| s.theme = th);
-                    let app_theme = AppTheme::from_name(th);
-                    app_theme.apply_egui_visuals(ctx);
-                    self.last_theme = Some(th);
-                }
-                AppAction::AdjustFontSize(delta) => {
-                    self.manager.update_settings(|s| {
-                        s.font_size = (s.font_size + delta).clamp(9.0, 28.0);
+                AppAction::OpenSnippetEditor(existing) => {
+                    self.snippet_editor = Some(match existing {
+                        Some(s) => SnippetEditorState::from_saved(&s),
+                        None => SnippetEditorState::new_empty(),
                     });
                 }
-                AppAction::ToggleSidebar => {
-                    self.sidebar_visible = !self.sidebar_visible;
-                    let v = self.sidebar_visible;
-                    self.manager.update_settings(|s| s.sidebar_visible = v);
+                AppAction::CloseSnippetEditor => {
+                    self.snippet_editor = None;
+                }
+                AppAction::SaveSnippetEditor => {
+                    if let Some(mut ed) = self.snippet_editor.take() {
+                        if ed.name.trim().is_empty() || ed.command.trim().is_empty() {
+                            ed.error = Some("Name and Command are required".to_string());
+                            self.snippet_editor = Some(ed);
+                            continue;
+                        }
+                        let sn = SavedSnippet {
+                            id: ed.id,
+                            name: ed.name.trim().to_string(),
+                            category: if ed.category.trim().is_empty() {
+                                "Custom".to_string()
+                            } else {
+                                ed.category.trim().to_string()
+                            },
+                            command: ed.command,
+                            send_enter: ed.send_enter,
+                            description: ed.description.trim().to_string(),
+                        };
+                        if let Err(e) = self.manager.upsert_snippet(sn) {
+                            self.set_toast(format!("Save snippet failed: {e}"));
+                        } else {
+                            self.set_toast("Snippet saved");
+                        }
+                    }
+                }
+                AppAction::DeleteSnippet(id) => {
+                    let _ = self.manager.delete_snippet(&id);
+                    self.set_toast("Snippet deleted");
+                }
+                AppAction::StartTunnel {
+                    session_id,
+                    local_bind,
+                    local_port,
+                    remote_host,
+                    remote_port,
+                } => {
+                    let Some(sess) = self.manager.get_session(&session_id) else {
+                        continue;
+                    };
+                    let Some(ctrl) = sess.tunnels() else { continue };
+                    let tx = self.bg_tx.clone();
+                    let ctx2 = ctx.clone();
+                    self.runtime.spawn(async move {
+                        match ctrl
+                            .start_local_forward(&local_bind, local_port, &remote_host, remote_port)
+                            .await
+                        {
+                            Ok(info) => {
+                                let _ = tx.send(BgMessage::TunnelStarted(info));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(BgMessage::ErrorToast(format!(
+                                    "Tunnel failed: {e}"
+                                )));
+                            }
+                        }
+                        ctx2.request_repaint();
+                    });
+                }
+                AppAction::StopTunnel {
+                    session_id,
+                    tunnel_id,
+                } => {
+                    if let Some(sess) = self.manager.get_session(&session_id)
+                        && let Some(ctrl) = sess.tunnels()
+                    {
+                        let tx = self.bg_tx.clone();
+                        let ctx2 = ctx.clone();
+                        self.runtime.spawn(async move {
+                            let _ = ctrl.stop_tunnel(&tunnel_id).await;
+                            let _ = tx.send(BgMessage::InfoToast("Tunnel stopped".to_string()));
+                            ctx2.request_repaint();
+                        });
+                    }
+                }
+                AppAction::ApplyLayoutPreset(preset) => {
+                    if self.tabs.is_empty() || self.show_home {
+                        self.spawn_local_into("powershell", None, None, true);
+                        continue;
+                    }
+                    let tab_idx = self.active_tab_idx.min(self.tabs.len() - 1);
+                    let mut next_id = self.next_pane_id;
+                    let tab_id = self.tabs[tab_idx].id;
+                    let active_pane = self.tabs[tab_idx].active_pane;
+                    let (need_spawn, removed, focus_pane) = self.tabs[tab_idx].root.apply_preset(
+                        preset,
+                        active_pane,
+                        &mut || {
+                            let id = next_id;
+                            next_id += 1;
+                            id
+                        },
+                    );
+                    self.next_pane_id = next_id;
+                    self.tabs[tab_idx].active_pane = focus_pane;
+                    let mgr = self.manager.clone();
+                    if !removed.is_empty() {
+                        self.runtime.spawn(async move {
+                            for sid in removed {
+                                let _ = mgr.close_session(&sid).await;
+                            }
+                        });
+                    }
+                    for pid in need_spawn {
+                        self.spawn_local_into("powershell", None, Some((tab_id, pid)), false);
+                    }
                 }
                 AppAction::SplitActivePane(dir) => {
                     if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
+                        self.show_home = false;
                         let tab_id = tab.id;
                         let target_pane = tab.active_pane;
                         let new_pane = self.next_pane_id;
@@ -805,8 +1060,100 @@ impl AmsTermApp {
                         }
                     }
                 }
+                AppAction::ClosePane(pid) => {
+                    if !self.tabs.is_empty() {
+                        let tab_idx = self.active_tab_idx.min(self.tabs.len() - 1);
+                        if self.tabs[tab_idx].root.leaf_count() <= 1 {
+                            self.close_tab(tab_idx);
+                        } else {
+                            let sid_opt = self.tabs[tab_idx].root.find_session(pid);
+                            self.tabs[tab_idx].root.close_pane(pid);
+                            self.tabs[tab_idx].active_pane =
+                                self.tabs[tab_idx].root.first_pane_id();
+                            if let Some(sid) = sid_opt {
+                                let mgr = self.manager.clone();
+                                self.runtime.spawn(async move {
+                                    let _ = mgr.close_session(&sid).await;
+                                });
+                            }
+                        }
+                    }
+                }
                 AppAction::ToggleMultiExec => {
                     self.multi_exec = !self.multi_exec;
+                }
+                AppAction::ToggleSidebar => {
+                    self.sidebar_visible = !self.sidebar_visible;
+                    let v = self.sidebar_visible;
+                    self.manager.update_settings(|s| s.sidebar_visible = v);
+                }
+                AppAction::SelectSidebarTab(tab) => {
+                    self.sidebar.active_tab = tab;
+                    if !self.sidebar_visible {
+                        self.sidebar_visible = true;
+                        self.manager.update_settings(|s| s.sidebar_visible = true);
+                    }
+                }
+                AppAction::ToggleHomeView(val) => {
+                    self.show_home = val;
+                }
+                AppAction::DuplicateTab(idx) => {
+                    if let Some(tab) = self.tabs.get(idx)
+                        && let Some(sid) = tab.active_session_id()
+                        && let Some(sess) = self.manager.get_session(&sid)
+                    {
+                        match &sess.kind {
+                            ams_core::SessionKind::Local { shell, .. } => {
+                                let hint = match shell {
+                                    ShellType::Cmd => "cmd",
+                                    ShellType::Pwsh => "pwsh",
+                                    ShellType::Bash => "bash",
+                                    ShellType::Wsl(d) => d.as_str(),
+                                    _ => "powershell",
+                                };
+                                self.spawn_local_into(hint, None, None, true);
+                            }
+                            ams_core::SessionKind::Ssh {
+                                host,
+                                port,
+                                username,
+                                saved_id,
+                            } => {
+                                let req = OpenSshRequest {
+                                    saved_id: saved_id.clone(),
+                                    host: Some(host.clone()),
+                                    port: Some(*port),
+                                    username: Some(username.clone()),
+                                    password: None,
+                                    key_path: None,
+                                    passphrase: None,
+                                    auth_method: None,
+                                    cols: None,
+                                    rows: None,
+                                    title: None,
+                                    strict_host_key: None,
+                                };
+                                self.spawn_ssh_request(req, None, true);
+                            }
+                        }
+                    }
+                }
+                AppAction::CloseOtherTabs(keep_idx) => {
+                    if keep_idx < self.tabs.len() {
+                        let keep = self.tabs.remove(keep_idx);
+                        let mut to_close = Vec::new();
+                        for t in self.tabs.drain(..) {
+                            t.root.collect_session_ids(&mut to_close);
+                        }
+                        self.tabs.push(keep);
+                        self.active_tab_idx = 0;
+                        let mgr = self.manager.clone();
+                        self.runtime.spawn(async move {
+                            for sid in to_close {
+                                let _ = mgr.close_session(&sid).await;
+                            }
+                        });
+                    }
                 }
                 AppAction::FocusSession(sid) => {
                     for (idx, tab) in self.tabs.iter_mut().enumerate() {
@@ -817,6 +1164,7 @@ impl AmsTermApp {
                             .find(|(_, s)| s.as_deref() == Some(&sid))
                         {
                             self.active_tab_idx = idx;
+                            self.show_home = false;
                             tab.active_pane = pid;
                             self.manager.set_active_session_id(Some(sid));
                             break;
@@ -849,6 +1197,89 @@ impl AmsTermApp {
                         }
                     }
                 }
+                AppAction::ClearTerminal(sid) => {
+                    if let Some(sess) = self.manager.get_session(&sid) {
+                        let clear_cmd = match sess.shell_type {
+                            ShellType::Cmd => b"cls\r".as_slice(),
+                            ShellType::PowerShell | ShellType::Pwsh => b"Clear-Host\r".as_slice(),
+                            _ => b"\x0c".as_slice(),
+                        };
+                        let bytes = clear_cmd.to_vec();
+                        self.runtime.spawn(async move {
+                            let _ = sess.send_bytes(&bytes).await;
+                        });
+                    }
+                }
+                AppAction::ExportTerminalLog(sid) => {
+                    if let Some(sess) = self.manager.get_session(&sid) {
+                        let snap = sess.read_screen(10_000);
+                        let mut text = String::new();
+                        if let Some(ref tail) = snap.scrollback_tail {
+                            for line in tail {
+                                text.push_str(line);
+                                text.push('\n');
+                            }
+                        }
+                        for line in &snap.lines {
+                            text.push_str(line);
+                            text.push('\n');
+                        }
+                        let default_name = format!(
+                            "ams-term-{}.log",
+                            sess.display_title()
+                                .chars()
+                                .map(|c| if c.is_alphanumeric() { c } else { '_' })
+                                .collect::<String>()
+                        );
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_file_name(&default_name)
+                            .save_file()
+                        {
+                            match std::fs::write(&path, text) {
+                                Ok(()) => self.set_toast(format!(
+                                    "Exported log to {}",
+                                    path.display()
+                                )),
+                                Err(e) => self.set_toast(format!("Export failed: {e}")),
+                            }
+                        }
+                    }
+                }
+                AppAction::CopyText { text, toast } => {
+                    self.copy_to_clipboard(&text, Some(&toast));
+                }
+                AppAction::SetPermissionMode(mode) => {
+                    self.manager.set_permission_mode(mode);
+                    self.set_toast(format!("AI mode: {}", mode.label()));
+                }
+                AppAction::SetRequireToken(req) => {
+                    self.manager
+                        .update_settings(|s| s.agent_require_token = req);
+                }
+                AppAction::SwitchTheme(th) => {
+                    self.theme_override = None;
+                    self.manager.update_settings(|s| s.theme = th);
+                    let app_theme = AppTheme::from_name(th);
+                    app_theme.apply_egui_visuals(ctx);
+                    self.last_theme = Some(th);
+                }
+                AppAction::CycleTheme => {
+                    let cur = self.theme_override.unwrap_or(self.manager.settings().theme);
+                    let next = cur.next();
+                    self.theme_override = None;
+                    self.manager.update_settings(|s| s.theme = next);
+                    AppTheme::from_name(next).apply_egui_visuals(ctx);
+                    self.last_theme = Some(next);
+                    self.set_toast(format!("Theme: {}", next.label()));
+                }
+                AppAction::AdjustFontSize(delta) => {
+                    self.manager.update_settings(|s| {
+                        s.font_size = (s.font_size + delta).clamp(9.0, 28.0);
+                    });
+                }
+                AppAction::SetCompactToolbar(compact) => {
+                    self.manager.update_settings(|s| s.compact_toolbar = compact);
+                }
                 AppAction::OpenSearchOverlay => {
                     self.search_overlay.open = true;
                     self.search_overlay.just_opened = true;
@@ -856,8 +1287,14 @@ impl AmsTermApp {
                 AppAction::OpenSettingsModal => {
                     self.settings_modal.open = true;
                 }
+                AppAction::OpenCommandPalette => {
+                    self.command_palette.open = !self.command_palette.open;
+                    self.command_palette.just_opened = self.command_palette.open;
+                    self.command_palette.query.clear();
+                }
                 AppAction::CloseModals => {
                     self.session_editor = None;
+                    self.snippet_editor = None;
                     self.command_palette.open = false;
                     self.settings_modal.open = false;
                     self.search_overlay.open = false;
@@ -912,6 +1349,7 @@ impl AmsTermApp {
         ctx.input(|i| {
             if i.key_pressed(egui::Key::Escape)
                 && (self.session_editor.is_some()
+                    || self.snippet_editor.is_some()
                     || self.settings_modal.open
                     || self.command_palette.open
                     || self.search_overlay.open)
@@ -933,9 +1371,7 @@ impl AmsTermApp {
                 } else if i.key_pressed(egui::Key::B) {
                     actions.push(AppAction::ToggleSidebar);
                 } else if i.key_pressed(egui::Key::K) {
-                    self.command_palette.open = !self.command_palette.open;
-                    self.command_palette.just_opened = self.command_palette.open;
-                    self.command_palette.query.clear();
+                    actions.push(AppAction::OpenCommandPalette);
                 } else if i.key_pressed(egui::Key::F) {
                     actions.push(AppAction::OpenSearchOverlay);
                 } else if i.key_pressed(egui::Key::Equals) || i.key_pressed(egui::Key::Plus) {
@@ -944,6 +1380,7 @@ impl AmsTermApp {
                     actions.push(AppAction::AdjustFontSize(-1.0));
                 } else if i.key_pressed(egui::Key::Tab) && self.tabs.len() > 1 {
                     self.active_tab_idx = (self.active_tab_idx + 1) % self.tabs.len();
+                    self.show_home = false;
                 }
             } else if m.ctrl && m.shift && !m.alt {
                 if i.key_pressed(egui::Key::D) {
@@ -956,6 +1393,7 @@ impl AmsTermApp {
                     } else {
                         self.active_tab_idx - 1
                     };
+                    self.show_home = false;
                 }
             }
         });
@@ -965,10 +1403,10 @@ impl AmsTermApp {
 impl eframe::App for AmsTermApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.atlas.ensure_loaded(&ctx);
         self.drain_background();
         self.sync_external_sessions();
 
-        // Clear coalesced wakeup flags for live sessions
         for tab in &self.tabs {
             let mut sids = Vec::new();
             tab.root.collect_session_ids(&mut sids);
@@ -980,18 +1418,18 @@ impl eframe::App for AmsTermApp {
         }
 
         let settings = self.manager.settings();
-        if self.last_theme != Some(settings.theme) {
-            let t = AppTheme::from_name(settings.theme);
+        let active_theme_name = self.theme_override.unwrap_or(settings.theme);
+        if self.last_theme != Some(active_theme_name) {
+            let t = AppTheme::from_name(active_theme_name);
             t.apply_egui_visuals(&ctx);
-            self.last_theme = Some(settings.theme);
+            self.last_theme = Some(active_theme_name);
         }
         if self.last_font_family != settings.font_family {
             install_fonts(&ctx, &settings.font_family);
             self.last_font_family = settings.font_family.clone();
         }
-        let theme = AppTheme::from_name(settings.theme);
+        let theme = AppTheme::from_name(active_theme_name);
 
-        // Expire toast after 3.5s
         if let Some((_, at)) = &self.toast
             && at.elapsed() > Duration::from_secs(3)
         {
@@ -1001,262 +1439,302 @@ impl eframe::App for AmsTermApp {
         let mut actions = Vec::new();
         self.handle_global_shortcuts(&ctx, &mut actions);
 
-        // 1. Top bar: Logo + Tabs + Quick Tools
-        egui::Panel::top("ams_top_bar")
-            .exact_size(38.0)
+        // ====================================================================
+        // 1. MobaXterm Top Action Ribbon
+        // ====================================================================
+        let ribbon_h = if settings.compact_toolbar { 34.0 } else { 52.0 };
+        let cur_preset = if !self.tabs.is_empty() && !self.show_home {
+            let idx = self.active_tab_idx.min(self.tabs.len() - 1);
+            Some(self.tabs[idx].root.current_preset())
+        } else {
+            None
+        };
+
+        egui::Panel::top("ams_top_ribbon")
+            .exact_size(ribbon_h)
             .frame(
                 egui::Frame::new()
-                    .fill(theme.bg_window)
-                    .inner_margin(egui::Margin::symmetric(8, 4))
+                    .fill(theme.bg_ribbon)
+                    .inner_margin(egui::Margin::symmetric(8, 3))
                     .stroke(Stroke::new(1.0, theme.border)),
             )
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    // Brand badge
-                    let badge = egui::Button::new(
-                        RichText::new("AT").strong().size(12.0).color(Color32::WHITE),
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    self.atlas.image(ui, PixelIcon::Logo, 22.0);
+                    ui.add_space(4.0);
+                    ui.separator();
+
+                    // Session actions
+                    if toolbar_button(
+                        ui,
+                        &self.atlas,
+                        PixelIcon::NewSession,
+                        "Session",
+                        self.session_editor.is_some(),
+                        settings.compact_toolbar,
+                        theme.accent,
+                        theme.fg_primary,
+                        theme.fg_muted,
+                        theme.bg_surface,
+                        theme.bg_hover,
+                        theme.border,
                     )
-                    .fill(Color32::from_rgb(192, 38, 211))
-                    .min_size(Vec2::new(26.0, 24.0));
-                    if ui
-                        .add(badge)
-                        .on_hover_text("Toggle Sidebar (Ctrl+B)")
-                        .clicked()
+                    .clicked()
                     {
-                        actions.push(AppAction::ToggleSidebar);
+                        actions.push(AppAction::OpenSessionEditor(None));
+                    }
+
+                    if toolbar_button(
+                        ui,
+                        &self.atlas,
+                        PixelIcon::ShellPowerShell,
+                        "Local",
+                        false,
+                        settings.compact_toolbar,
+                        theme.accent,
+                        theme.fg_primary,
+                        theme.fg_muted,
+                        theme.bg_surface,
+                        theme.bg_hover,
+                        theme.border,
+                    )
+                    .clicked()
+                    {
+                        actions.push(AppAction::OpenLocalShell {
+                            shell: "powershell".to_string(),
+                            title: None,
+                        });
+                    }
+
+                    if toolbar_button(
+                        ui,
+                        &self.atlas,
+                        PixelIcon::QuickConnect,
+                        "Quick SSH",
+                        false,
+                        settings.compact_toolbar,
+                        theme.accent,
+                        theme.fg_primary,
+                        theme.fg_muted,
+                        theme.bg_surface,
+                        theme.bg_hover,
+                        theme.border,
+                    )
+                    .clicked()
+                    {
+                        actions.push(AppAction::SelectSidebarTab(SidebarTab::Sessions));
                     }
 
                     ui.separator();
 
-                    // Session tabs
-                    let mut tab_to_close = None;
-                    let mut tab_to_focus = None;
-                    egui::ScrollArea::horizontal()
-                        .max_width((ui.available_width() - 320.0).max(160.0))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                for (idx, tab) in self.tabs.iter().enumerate() {
-                                    let is_active = idx == self.active_tab_idx;
-                                    let sid_opt = tab.active_session_id();
-                                    let sess_opt =
-                                        sid_opt.as_deref().and_then(|s| self.manager.get_session(s));
-                                    let title = tab.tab_title(&self.manager);
-                                    let short_title = if title.chars().count() > 22 {
-                                        let t: String = title.chars().take(21).collect();
-                                        format!("{t}…")
-                                    } else {
-                                        title
-                                    };
-
-                                    let (dot_col, ai_live) = match &sess_opt {
-                                        Some(s) => {
-                                            let c = match s.status() {
-                                                SessionStatus::Connected => theme.status_ok,
-                                                SessionStatus::Connecting => theme.status_warn,
-                                                SessionStatus::Exited(_)
-                                                | SessionStatus::Error(_) => theme.status_err,
-                                            };
-                                            (c, s.is_ai_active_recently())
-                                        }
-                                        None => (theme.fg_muted, false),
-                                    };
-
-                                    let fill = if is_active {
-                                        theme.bg_surface
-                                    } else {
-                                        theme.bg_window
-                                    };
-                                    let stroke = Stroke::new(
-                                        1.0,
-                                        if is_active { theme.accent } else { theme.border },
-                                    );
-
-                                    egui::Frame::new()
-                                        .fill(fill)
-                                        .stroke(stroke)
-                                        .corner_radius(5.0)
-                                        .inner_margin(egui::Margin::symmetric(8, 3))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.colored_label(dot_col, "●");
-                                                let lbl = ui.selectable_label(
-                                                    false,
-                                                    RichText::new(&short_title).size(12.0).color(
-                                                        if is_active {
-                                                            theme.fg_primary
-                                                        } else {
-                                                            theme.fg_muted
-                                                        },
-                                                    ),
-                                                );
-                                                if lbl.clicked() {
-                                                    tab_to_focus = Some(idx);
-                                                }
-                                                if ai_live {
-                                                    ui.label(
-                                                        RichText::new("AI")
-                                                            .size(10.0)
-                                                            .strong()
-                                                            .color(theme.accent),
-                                                    );
-                                                }
-                                                if ui
-                                                    .add(
-                                                        egui::Button::new(
-                                                            RichText::new("×")
-                                                                .size(11.5)
-                                                                .color(theme.fg_muted),
-                                                        )
-                                                        .frame(false),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    tab_to_close = Some(idx);
-                                                }
-                                            });
-                                        });
-                                }
-                            });
-                        });
-
-                    if let Some(idx) = tab_to_focus {
-                        self.active_tab_idx = idx;
-                        let sid = self.active_session_id();
-                        self.manager.set_active_session_id(sid);
-                    }
-                    if let Some(idx) = tab_to_close {
-                        self.close_tab(idx);
+                    // MobaXterm Split Layout Presets + MultiExec
+                    for (preset, icon, lbl) in [
+                        (LayoutPreset::Single, PixelIcon::SplitSingle, "1-Pane"),
+                        (LayoutPreset::TwoCols, PixelIcon::SplitH, "2-Col"),
+                        (LayoutPreset::TwoRows, PixelIcon::SplitV, "2-Row"),
+                        (LayoutPreset::FourGrid, PixelIcon::SplitQuad, "4-Grid"),
+                    ] {
+                        if toolbar_button(
+                            ui,
+                            &self.atlas,
+                            icon,
+                            lbl,
+                            cur_preset == Some(preset),
+                            settings.compact_toolbar,
+                            theme.accent,
+                            theme.fg_primary,
+                            theme.fg_muted,
+                            theme.bg_surface,
+                            theme.bg_hover,
+                            theme.border,
+                        )
+                        .clicked()
+                        {
+                            actions.push(AppAction::ApplyLayoutPreset(preset));
+                        }
                     }
 
-                    // '+' quick-new-tab dropdown menu
-                    ui.menu_button(RichText::new("+").strong().size(14.0), |ui| {
-                        for sh in &self.shells {
-                            if ui.button(&sh.label).clicked() {
-                                actions.push(AppAction::OpenLocalShell {
-                                    shell: sh.id.clone(),
-                                    title: Some(sh.label.clone()),
-                                });
-                                ui.close();
-                            }
-                        }
-                        if self.shells.is_empty() {
-                            if ui.button("PowerShell").clicked() {
-                                actions.push(AppAction::OpenLocalShell {
-                                    shell: "powershell".to_string(),
-                                    title: None,
-                                });
-                                ui.close();
-                            }
-                            if ui.button("Command Prompt").clicked() {
-                                actions.push(AppAction::OpenLocalShell {
-                                    shell: "cmd".to_string(),
-                                    title: None,
-                                });
-                                ui.close();
-                            }
-                        }
-                        ui.separator();
-                        if ui.button("New SSH Session...").clicked() {
-                            actions.push(AppAction::OpenSessionEditor(None));
-                            ui.close();
-                        }
-                    });
+                    if toolbar_button(
+                        ui,
+                        &self.atlas,
+                        PixelIcon::MultiExec,
+                        "MultiExec",
+                        self.multi_exec,
+                        settings.compact_toolbar,
+                        theme.status_warn,
+                        theme.fg_primary,
+                        theme.fg_muted,
+                        theme.status_warn.gamma_multiply(0.22),
+                        theme.bg_hover,
+                        theme.border,
+                    )
+                    .clicked()
+                    {
+                        actions.push(AppAction::ToggleMultiExec);
+                    }
 
-                    // Right-side minimalist toolbar
+                    ui.separator();
+
+                    // Tools group
+                    for (tab, icon, lbl) in [
+                        (SidebarTab::Sftp, PixelIcon::Sftp, "SFTP"),
+                        (SidebarTab::Tunnels, PixelIcon::Tunnel, "Tunnels"),
+                        (SidebarTab::Snippets, PixelIcon::Snippets, "Snippets"),
+                    ] {
+                        let is_act = self.sidebar_visible && self.sidebar.active_tab == tab;
+                        if toolbar_button(
+                            ui,
+                            &self.atlas,
+                            icon,
+                            lbl,
+                            is_act,
+                            settings.compact_toolbar,
+                            theme.accent,
+                            theme.fg_primary,
+                            theme.fg_muted,
+                            theme.bg_surface,
+                            theme.bg_hover,
+                            theme.border,
+                        )
+                        .clicked()
+                        {
+                            actions.push(AppAction::SelectSidebarTab(tab));
+                        }
+                    }
+
+                    if toolbar_button(
+                        ui,
+                        &self.atlas,
+                        PixelIcon::ExportLog,
+                        "Export",
+                        false,
+                        settings.compact_toolbar,
+                        theme.accent,
+                        theme.fg_primary,
+                        theme.fg_muted,
+                        theme.bg_surface,
+                        theme.bg_hover,
+                        theme.border,
+                    )
+                    .clicked()
+                        && let Some(sid) = self.active_session_id()
+                    {
+                        actions.push(AppAction::ExportTerminalLog(sid));
+                    }
+
+                    // Right side utilities
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .button("⚙")
-                            .on_hover_text("Settings")
-                            .clicked()
+                        if toolbar_button(
+                            ui,
+                            &self.atlas,
+                            PixelIcon::Settings,
+                            "Settings",
+                            self.settings_modal.open,
+                            settings.compact_toolbar,
+                            theme.accent,
+                            theme.fg_primary,
+                            theme.fg_muted,
+                            theme.bg_surface,
+                            theme.bg_hover,
+                            theme.border,
+                        )
+                        .clicked()
                         {
                             actions.push(AppAction::OpenSettingsModal);
                         }
 
+                        if toolbar_button(
+                            ui,
+                            &self.atlas,
+                            PixelIcon::CommandPalette,
+                            "Palette",
+                            self.command_palette.open,
+                            settings.compact_toolbar,
+                            theme.accent,
+                            theme.fg_primary,
+                            theme.fg_muted,
+                            theme.bg_surface,
+                            theme.bg_hover,
+                            theme.border,
+                        )
+                        .clicked()
+                        {
+                            actions.push(AppAction::OpenCommandPalette);
+                        }
+
+                        if toolbar_button(
+                            ui,
+                            &self.atlas,
+                            PixelIcon::Search,
+                            "Search",
+                            self.search_overlay.open,
+                            settings.compact_toolbar,
+                            theme.accent,
+                            theme.fg_primary,
+                            theme.fg_muted,
+                            theme.bg_surface,
+                            theme.bg_hover,
+                            theme.border,
+                        )
+                        .clicked()
+                        {
+                            actions.push(AppAction::OpenSearchOverlay);
+                        }
+
                         let perm = self.manager.permission_mode();
-                        let ai_color = match perm {
+                        let ai_accent = match perm {
                             AgentPermissionMode::FullAccess => theme.status_ok,
                             AgentPermissionMode::ReadOnly => theme.status_warn,
                             AgentPermissionMode::Paused => theme.status_err,
                         };
-                        if ui
-                            .button(
-                                RichText::new(format!("AI :{}", self.agent_port))
-                                    .size(11.5)
-                                    .color(ai_color)
-                                    .strong(),
-                            )
-                            .on_hover_text("Open AI Hub in sidebar")
-                            .clicked()
-                        {
-                            self.sidebar_visible = true;
-                            self.sidebar.active_tab = SidebarTab::AiHub;
-                        }
-
-                        if ui
-                            .button("⌘K")
-                            .on_hover_text("Command Palette (Ctrl+K)")
-                            .clicked()
-                        {
-                            self.command_palette.open = true;
-                            self.command_palette.just_opened = true;
-                            self.command_palette.query.clear();
-                        }
-
-                        let multi_btn = egui::Button::new(
-                            RichText::new("MultiExec")
-                                .size(11.5)
-                                .color(if self.multi_exec {
-                                    Color32::BLACK
-                                } else {
-                                    theme.fg_primary
-                                }),
+                        let ai_active =
+                            self.sidebar_visible && self.sidebar.active_tab == SidebarTab::AiHub;
+                        if toolbar_button(
+                            ui,
+                            &self.atlas,
+                            PixelIcon::AiRobot,
+                            &format!("AI :{}", self.agent_port),
+                            ai_active,
+                            settings.compact_toolbar,
+                            ai_accent,
+                            theme.fg_primary,
+                            theme.fg_muted,
+                            theme.bg_surface,
+                            theme.bg_hover,
+                            theme.border,
                         )
-                        .fill(if self.multi_exec {
-                            theme.status_warn
-                        } else {
-                            theme.bg_surface
-                        });
-                        if ui
-                            .add(multi_btn)
-                            .on_hover_text("Broadcast typing to all panes in active tab")
-                            .clicked()
+                        .clicked()
                         {
-                            actions.push(AppAction::ToggleMultiExec);
-                        }
-
-                        if ui
-                            .button("Split ⬓")
-                            .on_hover_text("Split Vertically (Ctrl+Shift+E)")
-                            .clicked()
-                        {
-                            actions.push(AppAction::SplitActivePane(SplitDir::Vertical));
-                        }
-                        if ui
-                            .button("Split ◫")
-                            .on_hover_text("Split Horizontally (Ctrl+Shift+D)")
-                            .clicked()
-                        {
-                            actions.push(AppAction::SplitActivePane(SplitDir::Horizontal));
+                            actions.push(AppAction::SelectSidebarTab(SidebarTab::AiHub));
                         }
                     });
                 });
             });
 
-        // 2. Bottom Micro Status Bar
+        // ====================================================================
+        // 2. Micro Status Bar
+        // ====================================================================
         egui::Panel::bottom("ams_status_bar")
             .exact_size(24.0)
             .frame(
                 egui::Frame::new()
-                    .fill(theme.bg_window)
-                    .inner_margin(egui::Margin::symmetric(10, 3))
+                    .fill(theme.bg_ribbon)
+                    .inner_margin(egui::Margin::symmetric(8, 2))
                     .stroke(Stroke::new(1.0, theme.border)),
             )
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_centered(|ui| {
                     if let Some(sid) = self.active_session_id()
                         && let Some(sess) = self.manager.get_session(&sid)
                     {
                         let (cols, rows) = sess.terminal.dimensions();
+                        let tunnel_count = sess
+                            .tunnels()
+                            .map(|t| t.list_tunnels().len())
+                            .unwrap_or(0);
+                        self.atlas
+                            .image(ui, icon_for_shell_type(&sess.shell_type), 13.0);
                         ui.label(
                             RichText::new(format!(
                                 "{}  |  {}×{}  |  {}",
@@ -1268,15 +1746,27 @@ impl eframe::App for AmsTermApp {
                             .size(11.0)
                             .color(theme.fg_muted),
                         );
+                        if tunnel_count > 0 {
+                            ui.separator();
+                            self.atlas.image(ui, PixelIcon::Tunnel, 13.0);
+                            ui.label(
+                                RichText::new(format!("{tunnel_count} tunnel(s)"))
+                                    .size(11.0)
+                                    .color(theme.status_ok),
+                            );
+                        }
                     } else {
-                        ui.label(RichText::new("Ready").size(11.0).color(theme.fg_muted));
+                        self.atlas.image(ui, PixelIcon::Home, 13.0);
+                        ui.label(RichText::new("Home").size(11.0).color(theme.fg_muted));
                     }
 
                     if self.multi_exec {
                         ui.separator();
                         ui.colored_label(
                             theme.status_warn,
-                            RichText::new("BROADCASTING INPUT TO ALL PANES").size(11.0).strong(),
+                            RichText::new("MULTI-EXEC BROADCAST ON")
+                                .size(11.0)
+                                .strong(),
                         );
                     }
 
@@ -1286,26 +1776,89 @@ impl eframe::App for AmsTermApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let perm = self.manager.permission_mode();
+                        let dot_col = match perm {
+                            AgentPermissionMode::FullAccess => theme.status_ok,
+                            AgentPermissionMode::ReadOnly => theme.status_warn,
+                            AgentPermissionMode::Paused => theme.status_err,
+                        };
+                        if ui
+                            .selectable_label(
+                                false,
+                                RichText::new(format!(
+                                    "MCP :{} ({})",
+                                    self.agent_port,
+                                    perm.label()
+                                ))
+                                .size(11.0)
+                                .color(dot_col),
+                            )
+                            .clicked()
+                        {
+                            actions.push(AppAction::SelectSidebarTab(SidebarTab::AiHub));
+                        }
+
+                        ui.separator();
+                        if ui
+                            .selectable_label(
+                                false,
+                                RichText::new(format!("Theme: {}", active_theme_name.label()))
+                                    .size(11.0)
+                                    .color(theme.fg_muted),
+                            )
+                            .on_hover_text("Click to switch MobaXterm theme")
+                            .clicked()
+                        {
+                            actions.push(AppAction::CycleTheme);
+                        }
+
+                        ui.separator();
+                        if ui.small_button("+").on_hover_text("Zoom In").clicked() {
+                            actions.push(AppAction::AdjustFontSize(1.0));
+                        }
                         ui.label(
-                            RichText::new(format!(
-                                "MCP http://127.0.0.1:{}/mcp  •  {}",
-                                self.agent_port,
-                                self.manager.permission_mode().label()
-                            ))
-                            .size(11.0)
-                            .color(theme.fg_muted),
+                            RichText::new(format!("{:.0}pt", settings.font_size))
+                                .size(11.0)
+                                .color(theme.fg_muted),
                         );
+                        if ui.small_button("-").on_hover_text("Zoom Out").clicked() {
+                            actions.push(AppAction::AdjustFontSize(-1.0));
+                        }
                     });
                 });
             });
 
-        // 3. Collapsible Left Sidebar
+        // ====================================================================
+        // 3. Far-Left Vertical Pixel Activity Rail (42px)
+        // ====================================================================
+        egui::Panel::left("ams_activity_rail")
+            .exact_size(42.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme.bg_rail)
+                    .inner_margin(egui::Margin::symmetric(3, 4))
+                    .stroke(Stroke::new(1.0, theme.border)),
+            )
+            .show(ui, |ui| {
+                render_activity_rail(
+                    ui,
+                    &self.atlas,
+                    self.sidebar_visible,
+                    self.sidebar.active_tab,
+                    &theme,
+                    &mut actions,
+                );
+            });
+
+        // ====================================================================
+        // 4. Collapsible Sidebar Drawer
+        // ====================================================================
         if self.sidebar_visible {
             let active_sid = self.active_session_id();
-            egui::Panel::left("ams_sidebar")
+            egui::Panel::left("ams_sidebar_drawer")
                 .resizable(true)
                 .default_size(settings.sidebar_width)
-                .min_size(200.0)
+                .min_size(210.0)
                 .max_size(460.0)
                 .frame(
                     egui::Frame::new()
@@ -1314,8 +1867,9 @@ impl eframe::App for AmsTermApp {
                         .stroke(Stroke::new(1.0, theme.border)),
                 )
                 .show(ui, |ui| {
-                    render_sidebar(
+                    render_sidebar_drawer(
                         ui,
+                        &self.atlas,
                         &mut self.sidebar,
                         &self.manager,
                         &self.shells,
@@ -1327,8 +1881,11 @@ impl eframe::App for AmsTermApp {
                 });
         }
 
-        // 4. Central Terminal Workspace
+        // ====================================================================
+        // 5. Central Workspace: Document Tab Strip + Terminal / Home
+        // ====================================================================
         let modal_open = self.session_editor.is_some()
+            || self.snippet_editor.is_some()
             || self.command_palette.open
             || self.settings_modal.open
             || self.sidebar.sftp.preview.is_some();
@@ -1336,25 +1893,275 @@ impl eframe::App for AmsTermApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme.bg_terminal))
             .show(ui, |ui| {
-                let avail_rect = ui.available_rect_before_wrap();
+                // Dedicated Document Tab Strip (31px)
+                let tab_strip_rect = Rect::from_min_size(
+                    ui.available_rect_before_wrap().min,
+                    Vec2::new(ui.available_width(), 31.0),
+                );
+                ui.painter()
+                    .rect_filled(tab_strip_rect, 0.0, theme.bg_ribbon);
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(tab_strip_rect.left(), tab_strip_rect.bottom()),
+                        Pos2::new(tab_strip_rect.right(), tab_strip_rect.bottom()),
+                    ],
+                    Stroke::new(1.0, theme.border),
+                );
 
-                if self.tabs.is_empty() {
-                    ui.centered_and_justified(|ui| {
-                        ui.vertical_centered(|ui| {
-                            ui.heading("ams-term");
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new("Press Ctrl+T for PowerShell, or Ctrl+K for Command Palette.")
-                                    .color(theme.fg_muted),
-                            );
-                            ui.add_space(10.0);
-                            if ui.button("Open Local PowerShell").clicked() {
-                                actions.push(AppAction::OpenLocalShell {
-                                    shell: "powershell".to_string(),
-                                    title: None,
+                ui.scope_builder(egui::UiBuilder::new().max_rect(tab_strip_rect), |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        ui.add_space(4.0);
+
+                        // Home button tab
+                        let home_fill = if self.show_home {
+                            theme.bg_surface
+                        } else {
+                            theme.tab_inactive_bg
+                        };
+                        let home_resp = egui::Frame::new()
+                            .fill(home_fill)
+                            .stroke(Stroke::new(1.0, theme.border))
+                            .corner_radius(CornerRadius::same(2))
+                            .inner_margin(egui::Margin::symmetric(8, 4))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    self.atlas.image(ui, PixelIcon::Home, 14.0);
+                                    if ui
+                                        .selectable_label(
+                                            false,
+                                            RichText::new("Home").size(11.5).color(
+                                                if self.show_home {
+                                                    theme.fg_primary
+                                                } else {
+                                                    theme.fg_muted
+                                                },
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        actions.push(AppAction::ToggleHomeView(!self.show_home));
+                                    }
+                                });
+                            })
+                            .response;
+                        if home_resp.clicked() {
+                            actions.push(AppAction::ToggleHomeView(!self.show_home));
+                        }
+
+                        // Session tabs
+                        let mut tab_to_close = None;
+                        let mut tab_to_focus = None;
+
+                        egui::ScrollArea::horizontal()
+                            .max_width((ui.available_width() - 40.0).max(120.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    for (idx, tab) in self.tabs.iter().enumerate() {
+                                        let is_active =
+                                            !self.show_home && idx == self.active_tab_idx;
+                                        let sid_opt = tab.active_session_id();
+                                        let sess_opt = sid_opt
+                                            .as_deref()
+                                            .and_then(|s| self.manager.get_session(s));
+                                        let title = tab.tab_title(&self.manager);
+                                        let short_title = if title.chars().count() > 22 {
+                                            let t: String = title.chars().take(21).collect();
+                                            format!("{t}…")
+                                        } else {
+                                            title
+                                        };
+
+                                        let (proto_icon, dot_col, ai_live) = match &sess_opt {
+                                            Some(s) => {
+                                                let c = match s.status() {
+                                                    SessionStatus::Connected => theme.status_ok,
+                                                    SessionStatus::Connecting => theme.status_warn,
+                                                    SessionStatus::Exited(_)
+                                                    | SessionStatus::Error(_) => theme.status_err,
+                                                };
+                                                (
+                                                    icon_for_shell_type(&s.shell_type),
+                                                    c,
+                                                    s.is_ai_active_recently(),
+                                                )
+                                            }
+                                            None => (PixelIcon::ShellCmd, theme.fg_muted, false),
+                                        };
+
+                                        let fill = if is_active {
+                                            theme.tab_active_bg
+                                        } else {
+                                            theme.tab_inactive_bg
+                                        };
+
+                                        let frame_resp = egui::Frame::new()
+                                            .fill(fill)
+                                            .stroke(Stroke::new(
+                                                1.0,
+                                                if is_active {
+                                                    theme.border
+                                                } else {
+                                                    theme.border.gamma_multiply(0.6)
+                                                },
+                                            ))
+                                            .corner_radius(CornerRadius::same(2))
+                                            .inner_margin(egui::Margin::symmetric(7, 4))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                                    self.atlas.image(ui, proto_icon, 14.0);
+                                                    ui.label(
+                                                        RichText::new("●").size(8.0).color(dot_col),
+                                                    );
+                                                    let lbl = ui.selectable_label(
+                                                        false,
+                                                        RichText::new(&short_title)
+                                                            .size(11.5)
+                                                            .color(if is_active {
+                                                                if theme.is_dark_term {
+                                                                    theme.term_fg
+                                                                } else {
+                                                                    theme.fg_primary
+                                                                }
+                                                            } else {
+                                                                theme.fg_muted
+                                                            }),
+                                                    );
+                                                    if lbl.clicked() {
+                                                        tab_to_focus = Some(idx);
+                                                    }
+                                                    if lbl.middle_clicked() {
+                                                        tab_to_close = Some(idx);
+                                                    }
+                                                    lbl.context_menu(|ui| {
+                                                        if ui.button("Duplicate Tab").clicked() {
+                                                            actions
+                                                                .push(AppAction::DuplicateTab(idx));
+                                                            ui.close();
+                                                        }
+                                                        if ui.button("Split Horizontal").clicked() {
+                                                            tab_to_focus = Some(idx);
+                                                            actions.push(
+                                                                AppAction::SplitActivePane(
+                                                                    SplitDir::Horizontal,
+                                                                ),
+                                                            );
+                                                            ui.close();
+                                                        }
+                                                        if ui.button("Split Vertical").clicked() {
+                                                            tab_to_focus = Some(idx);
+                                                            actions.push(
+                                                                AppAction::SplitActivePane(
+                                                                    SplitDir::Vertical,
+                                                                ),
+                                                            );
+                                                            ui.close();
+                                                        }
+                                                        ui.separator();
+                                                        if ui.button("Close Other Tabs").clicked() {
+                                                            actions.push(AppAction::CloseOtherTabs(
+                                                                idx,
+                                                            ));
+                                                            ui.close();
+                                                        }
+                                                        if ui.button("Close Tab").clicked() {
+                                                            tab_to_close = Some(idx);
+                                                            ui.close();
+                                                        }
+                                                    });
+
+                                                    if ai_live {
+                                                        self.atlas.image(
+                                                            ui,
+                                                            PixelIcon::AiSpark,
+                                                            12.0,
+                                                        );
+                                                    }
+                                                    if icon_button(
+                                                        ui,
+                                                        &self.atlas,
+                                                        PixelIcon::Close,
+                                                        10.0,
+                                                        "Close Tab",
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        tab_to_close = Some(idx);
+                                                    }
+                                                });
+                                            });
+
+                                        if is_active {
+                                            let r = frame_resp.response.rect;
+                                            ui.painter().line_segment(
+                                                [
+                                                    Pos2::new(r.left() + 1.0, r.top() + 1.0),
+                                                    Pos2::new(r.right() - 1.0, r.top() + 1.0),
+                                                ],
+                                                Stroke::new(2.0, theme.accent),
+                                            );
+                                        }
+                                    }
+                                });
+                            });
+
+                        if let Some(idx) = tab_to_focus {
+                            self.active_tab_idx = idx;
+                            self.show_home = false;
+                            let sid = self.active_session_id();
+                            self.manager.set_active_session_id(sid);
+                        }
+                        if let Some(idx) = tab_to_close {
+                            self.close_tab(idx);
+                        }
+
+                        ui.menu_button(RichText::new(" + ").strong().size(13.0), |ui| {
+                            for sh in &self.shells {
+                                ui.horizontal(|ui| {
+                                    self.atlas.image(
+                                        ui,
+                                        icon_for_shell_type(&sh.shell_type),
+                                        14.0,
+                                    );
+                                    if ui.button(&sh.label).clicked() {
+                                        actions.push(AppAction::OpenLocalShell {
+                                            shell: sh.id.clone(),
+                                            title: Some(sh.label.clone()),
+                                        });
+                                        ui.close();
+                                    }
                                 });
                             }
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                self.atlas.image(ui, PixelIcon::SshServer, 14.0);
+                                if ui.button("New SSH Session...").clicked() {
+                                    actions.push(AppAction::OpenSessionEditor(None));
+                                    ui.close();
+                                }
+                            });
                         });
+                    });
+                });
+
+                // Advance cursor below the 31px tab strip
+                ui.allocate_space(Vec2::new(ui.available_width(), 31.0));
+
+                let content_rect = ui.available_rect_before_wrap();
+                if self.show_home || self.tabs.is_empty() {
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+                        render_home_dashboard(
+                            ui,
+                            &self.atlas,
+                            &self.manager,
+                            &self.shells,
+                            &mut self.sidebar.quick_connect,
+                            self.agent_port,
+                            &theme,
+                            &mut actions,
+                        );
                     });
                     return;
                 }
@@ -1365,25 +2172,23 @@ impl eframe::App for AmsTermApp {
                 let active_pane_id = self.tabs[tab_idx].active_pane;
                 self.tabs[tab_idx].root.layout_leaves(
                     ui,
-                    avail_rect,
+                    content_rect,
                     theme.border,
+                    theme.accent,
                     &mut leaves,
                     &mut salt,
                 );
 
-                let all_tab_sids: Vec<SessionId> = leaves
-                    .iter()
-                    .filter_map(|(_, s, _)| s.clone())
-                    .collect();
+                let is_split = leaves.len() > 1;
+                let all_tab_sids: Vec<SessionId> =
+                    leaves.iter().filter_map(|(_, s, _)| s.clone()).collect();
 
-                let allow_kbd =
-                    !modal_open && !self.search_overlay.open && !ui.ctx().egui_wants_keyboard_input();
-                // Actually when our terminal pane itself holds egui focus, `wants_keyboard_input()` is false unless a TextEdit has focus!
-                // Wait: double-check if TextEdit in sidebar holds focus: `wants_keyboard_input()` is true only when a TextEdit is focused!
-                let allow_kbd_final = !modal_open && !self.search_overlay.open && allow_kbd;
+                let allow_kbd = !modal_open
+                    && !self.search_overlay.open
+                    && !ui.ctx().egui_wants_keyboard_input();
 
                 let mut newly_focused_pane = None;
-                let mut active_pane_rect = avail_rect;
+                let mut active_pane_rect = content_rect;
 
                 for (pid, sid_opt, rect) in leaves {
                     let is_focused = pid == active_pane_id;
@@ -1409,20 +2214,28 @@ impl eframe::App for AmsTermApp {
                         None
                     };
 
+                    let opts = TerminalPaneOpts {
+                        pane_id: pid,
+                        is_split,
+                        font_size: settings.font_size,
+                        is_focused,
+                        multi_exec_active: self.multi_exec && is_split,
+                        search_matches: matches_slice,
+                        active_search_idx: active_match,
+                        copy_on_select: settings.copy_on_select,
+                        right_click_paste: settings.right_click_paste,
+                        allow_keyboard_capture: allow_kbd,
+                    };
+
                     let wres = render_terminal_pane(
                         ui,
                         rect,
+                        &self.atlas,
                         &sess,
                         view,
                         &theme,
-                        settings.font_size,
-                        is_focused,
-                        self.multi_exec && all_tab_sids.len() > 1,
-                        matches_slice,
-                        active_match,
-                        settings.copy_on_select,
-                        settings.right_click_paste,
-                        allow_kbd_final,
+                        opts,
+                        &mut actions,
                     );
 
                     if wres.clicked {
@@ -1480,7 +2293,6 @@ impl eframe::App for AmsTermApp {
                     self.manager.set_active_session_id(Some(sid));
                 }
 
-                // Floating scrollback search overlay inside active pane
                 let active_sess = self
                     .active_session_id()
                     .and_then(|id| self.manager.get_session(&id));
@@ -1493,10 +2305,21 @@ impl eframe::App for AmsTermApp {
                 );
             });
 
-        // 5. Floating Modals
-        render_session_editor_modal(&ctx, &mut self.session_editor, &theme, &mut actions);
+        // ====================================================================
+        // 6. Floating Modals
+        // ====================================================================
+        render_session_editor_modal(
+            &ctx,
+            &self.atlas,
+            &mut self.session_editor,
+            &self.shells,
+            &theme,
+            &mut actions,
+        );
+        render_snippet_editor_modal(&ctx, &mut self.snippet_editor, &theme, &mut actions);
         render_command_palette(
             &ctx,
+            &self.atlas,
             &mut self.command_palette,
             &self.manager,
             &self.shells,
@@ -1508,7 +2331,6 @@ impl eframe::App for AmsTermApp {
 
         self.process_actions(actions, &ctx);
 
-        // Keep CPU at 0% when idle; only schedule a delayed tick if a toast or recent AI badge needs expiry.
         if self.toast.is_some()
             || self
                 .manager
@@ -1529,6 +2351,33 @@ impl eframe::App for AmsTermApp {
             mgr.close_all_sessions().await;
         });
         ams_core::runtime_info::remove_runtime_info();
+    }
+}
+
+fn shorten_windows_title(raw: &str, base: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.ends_with("powershell.exe") {
+        return "PowerShell".to_string();
+    }
+    if lower.ends_with("pwsh.exe") {
+        return "PowerShell 7".to_string();
+    }
+    if lower.ends_with("cmd.exe") {
+        return "Command Prompt".to_string();
+    }
+    if lower.ends_with("bash.exe") {
+        return "Git Bash".to_string();
+    }
+    if (raw.contains(":\\") || raw.contains('/'))
+        && let Some(file_name) = raw.rsplit(['\\', '/']).next()
+        && !file_name.is_empty()
+    {
+        return file_name.to_string();
+    }
+    if raw.trim().is_empty() {
+        base.to_string()
+    } else {
+        raw.to_string()
     }
 }
 

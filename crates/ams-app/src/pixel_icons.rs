@@ -223,6 +223,7 @@ impl PixelIcon {
 }
 
 /// Module-level alias for [`PixelIcon::ALL`].
+#[allow(dead_code)]
 pub const ALL: &'static [PixelIcon] = PixelIcon::ALL;
 
 // ============================================================================
@@ -253,20 +254,20 @@ pub const ALL: &'static [PixelIcon] = PixelIcon::ALL;
 /// 16x16 pixel-art grid for [`PixelIcon::Logo`].
 const GRID_LOGO: [&str; ICON_SIZE] = [
     "................",
-    "...KKKKKKKKKK...",
-    "..KMMMMMMMMMMK..",
-    ".KMMMmmmmmmmmmK.",
-    ".KM..w...wwwwwK.",
-    ".KM.w.w....w..K.",
-    ".KMw...w...w..K.",
-    ".KMwwwww...w..K.",
-    ".KMw...w...w..K.",
-    ".KMw...w...w..K.",
-    ".KMw...w...w..K.",
-    ".KmmmmmmmmmmmpK.",
-    ".KppppppppppppK.",
-    "..KppppppppppK..",
-    "...KKKKKKKKKK...",
+    "..KKKKKKKKKKKK..",
+    ".KaaaaaaaaaaaaK.",
+    ".KdGGGGGGGGGGDK.",
+    ".KGG.w...wwwwwK.",
+    ".KG.w.w....w..K.",
+    ".KGw...w...w..K.",
+    ".KGwwwww...w..K.",
+    ".KGw...w...w..K.",
+    ".KGw...w...w..K.",
+    ".KGw...w...w..K.",
+    ".KDddddddddddDK.",
+    ".KeeeeeeeeeeeeK.",
+    "..KKKKKKKKKKKK..",
+    "................",
     "................",
 ];
 
@@ -394,39 +395,39 @@ const GRID_SPLIT_QUAD: [&str; ICON_SIZE] = [
 const GRID_MULTI_EXEC: [&str; ICON_SIZE] = [
     "................",
     ".KKKKKK..KKKKKK.",
-    ".KsGGGK..KSGGGK.",
-    ".KcDDDK..KADDDK.",
-    ".KDcDDK..KDADDK.",
-    ".KcDccK..KADAAK.",
-    ".KddddKKKKddddK.",
-    ".KKKKKKCcKKKKKK.",
-    "...GgKKCcK.Gg...",
-    "..KGKKCcKKKGGK..",
-    "....KccAYAK.....",
-    "....KKKKAaK.....",
-    ".....KKYAKK.....",
-    ".....KAaKK......",
-    ".....KKKK.......",
+    ".KSGGGK..KSGGGK.",
+    ".KDDDDK..KDDDDK.",
+    ".KwDDDKaaKwDDDK.",
+    ".KDDwwKaaKDDwwK.",
+    ".KddddK..KddddK.",
+    ".KKKKKK..KKKKKK.",
+    "....K......K....",
+    "....KKKKKKKK....",
+    "......KAAK......",
+    "......KaaK......",
+    ".......KK.......",
+    "................",
+    "................",
     "................",
 ];
 
 /// 16x16 pixel-art grid for [`PixelIcon::Sftp`].
 const GRID_SFTP: [&str; ICON_SIZE] = [
     "................",
-    "......KKKK......",
-    ".....KAAAAKK....",
-    "....KAAaaaaK....",
-    ".....KKKKKK.....",
-    "....C......Y....",
-    "....c.....AYa...",
-    "....c....YAAaa..",
-    "..CCccc....A....",
-    "...Ccc.....A....",
-    "....t......a....",
-    "......KKKK......",
-    ".....KCCCCKK....",
-    "....KCCccccK....",
-    ".....KKKKKK.....",
+    "........KK......",
+    "........KyK.....",
+    "..KKKKKKKYyK....",
+    ".KAAaaaaaaaaK...",
+    ".KAAaaaaaaaK....",
+    "..KKKKKKKaK.....",
+    "........KK......",
+    "......KK........",
+    ".....KEK........",
+    "....KEeKKKKKKKK.",
+    "...KEeeeeeeeeeK.",
+    "....KeEEEEEEEEk.",
+    ".....KeKKKKKKK..",
+    "......KK........",
     "................",
 ];
 
@@ -1252,6 +1253,7 @@ impl PixelIconAtlas {
 
     /// Returns the loaded texture handle for `icon`, if [`Self::ensure_loaded`]
     /// has already run.
+    #[allow(dead_code)]
     pub fn get(&self, icon: PixelIcon) -> Option<&TextureHandle> {
         self.textures.get(&icon)
     }
@@ -1294,7 +1296,8 @@ impl PixelIconAtlas {
     /// Directories use the amber folder, `..` uses the parent-folder sprite,
     /// and files are categorized by extension (source/config, archive, binary
     /// or plain text). Matching is ASCII case-insensitive.
-    pub fn file_icon_for_name(name: &str, is_dir: bool) -> PixelIcon {
+    #[allow(dead_code)]
+pub fn file_icon_for_name(name: &str, is_dir: bool) -> PixelIcon {
         let trimmed = name.trim();
         if trimmed == ".." || trimmed == "." {
             return PixelIcon::FileParent;
@@ -1342,6 +1345,7 @@ impl PixelIconAtlas {
 }
 
 /// Free-function convenience wrapper around [`PixelIconAtlas::file_icon_for_name`].
+#[allow(dead_code)]
 pub fn file_icon_for_name(name: &str, is_dir: bool) -> PixelIcon {
     PixelIconAtlas::file_icon_for_name(name, is_dir)
 }
@@ -1402,7 +1406,7 @@ pub fn toolbar_button(
 
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     let hovered = response.hovered();
-    let radius = CornerRadius::same(4);
+    let radius = CornerRadius::same(2);
     let text_color = if active || hovered { fg } else { muted };
 
     let painter = ui.painter();
@@ -1485,7 +1489,7 @@ pub fn rail_button(
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
     let hovered = response.hovered();
     let painter = ui.painter();
-    let radius = CornerRadius::same(6);
+    let radius = CornerRadius::same(3);
 
     let fill = if active {
         bg_active
