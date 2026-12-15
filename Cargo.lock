@@ -140,6 +140,7 @@ dependencies = [
  "egui",
  "parking_lot",
  "rfd",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",

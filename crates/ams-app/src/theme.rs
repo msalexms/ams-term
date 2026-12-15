@@ -205,7 +205,7 @@ impl AppTheme {
         ctx.set_visuals(visuals);
     }
 
-    pub fn resolve_color(&self, color: Color, is_fg: bool) -> Color32 {
+    pub fn resolve_color(&self, color: Color, _is_fg: bool) -> Color32 {
         match color {
             Color::Spec(rgb) => Color32::from_rgb(rgb.r, rgb.g, rgb.b),
             Color::Indexed(idx) => self.resolve_indexed(idx),
@@ -238,13 +238,6 @@ impl AppTheme {
                 NamedColor::DimMagenta => dim_color(self.ansi[5]),
                 NamedColor::DimCyan => dim_color(self.ansi[6]),
                 NamedColor::DimWhite => dim_color(self.ansi[7]),
-                _ => {
-                    if is_fg {
-                        self.fg_primary
-                    } else {
-                        self.bg_terminal
-                    }
-                }
             },
         }
     }
