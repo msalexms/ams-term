@@ -28,26 +28,37 @@ pub enum AuthMethod {
 #[serde(rename_all = "snake_case")]
 pub enum ThemeName {
     #[default]
-    Obsidian,
-    TokyoNight,
-    MobaDark,
+    #[serde(alias = "obsidian", alias = "moba_dark")]
+    MobaGraphite,
+    #[serde(alias = "tokyo_night")]
+    MobaClassic,
+    CarbonMono,
     PaperLight,
 }
 
 impl ThemeName {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Obsidian => "Obsidian",
-            Self::TokyoNight => "Tokyo Night",
-            Self::MobaDark => "Moba Minimal Dark",
+            Self::MobaGraphite => "Moba Graphite",
+            Self::MobaClassic => "Moba Classic",
+            Self::CarbonMono => "Carbon Mono",
             Self::PaperLight => "Paper Light",
         }
     }
 
+    pub fn next(self) -> Self {
+        match self {
+            Self::MobaGraphite => Self::MobaClassic,
+            Self::MobaClassic => Self::CarbonMono,
+            Self::CarbonMono => Self::PaperLight,
+            Self::PaperLight => Self::MobaGraphite,
+        }
+    }
+
     pub const ALL: [ThemeName; 4] = [
-        Self::Obsidian,
-        Self::TokyoNight,
-        Self::MobaDark,
+        Self::MobaGraphite,
+        Self::MobaClassic,
+        Self::CarbonMono,
         Self::PaperLight,
     ];
 }
@@ -256,7 +267,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            theme: ThemeName::Obsidian,
+            theme: ThemeName::MobaGraphite,
             font_size: 14.0,
             font_family: "Cascadia Mono".to_string(),
             scrollback_lines: 10_000,
