@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use ams_core::{
     AuthMethod, OpenLocalRequest, OpenSshRequest, SessionHandle, SessionSpawner, SessionStatus,
-    SessionTransport,
+    SessionTransport, TunnelController,
 };
 use async_trait::async_trait;
 use russh::ChannelMsg;
@@ -14,6 +14,7 @@ use tokio::sync::mpsc;
 use crate::auth::authenticate_handle;
 use crate::handler::SshHandler;
 use crate::sftp::SshSftpClient;
+use crate::tunnel::SshTunnelManager;
 
 enum SshCmd {
     Write(Vec<u8>),
@@ -53,6 +54,7 @@ pub struct SshTransport {
     handle: Arc<russh::client::Handle<SshHandler>>,
     cmd_tx: mpsc::UnboundedSender<SshCmd>,
     sftp: Arc<SshSftpClient>,
+    tunnels: Arc<SshTunnelManager>,
 }
 
 impl SshTransport {
@@ -77,6 +79,7 @@ impl SessionTransport for SshTransport {
     }
 
     async fn close(&self) -> anyhow::Result<()> {
+        self.tunnels.shutdown_all();
         let _ = self.cmd_tx.send(SshCmd::Close);
         let _ = self
             .handle
@@ -87,6 +90,10 @@ impl SessionTransport for SshTransport {
 
     fn sftp(&self) -> Option<Arc<dyn ams_core::SftpClient>> {
         Some(self.sftp.clone())
+    }
+
+    fn tunnels(&self) -> Option<Arc<dyn TunnelController>> {
+        Some(self.tunnels.clone())
     }
 }
 
@@ -152,6 +159,7 @@ pub async fn spawn_ssh_session(
 
     let handle = Arc::new(handle);
     let sftp = Arc::new(SshSftpClient::new(handle.clone()));
+    let tunnels = Arc::new(SshTunnelManager::new(session.id.clone(), handle.clone()));
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<SshCmd>();
     let (mut read_half, write_half) = channel.split();
 
@@ -230,6 +238,7 @@ pub async fn spawn_ssh_session(
         handle,
         cmd_tx,
         sftp,
+        tunnels,
     }))
 }
 

@@ -78,6 +78,8 @@ pub struct SavedSession {
     pub tags: Vec<String>,
     #[serde(default)]
     pub startup_command: Option<String>,
+    #[serde(default)]
+    pub favorite: bool,
     #[serde(default = "Utc::now")]
     pub created_at: DateTime<Utc>,
 }
@@ -107,6 +109,7 @@ impl SavedSession {
             cwd: None,
             tags: Vec::new(),
             startup_command: None,
+            favorite: false,
             created_at: Utc::now(),
         }
     }
@@ -126,6 +129,7 @@ impl SavedSession {
             cwd: None,
             tags: Vec::new(),
             startup_command: None,
+            favorite: false,
             created_at: Utc::now(),
         }
     }
@@ -186,6 +190,17 @@ impl SessionStore {
         self.sessions.len() != before
     }
 
+    /// Flips the `favorite` flag of a saved session and returns the new value.
+    pub fn toggle_favorite(&mut self, id: &str) -> anyhow::Result<bool> {
+        let session = self
+            .sessions
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or_else(|| anyhow::anyhow!("Saved session '{id}' not found"))?;
+        session.favorite = !session.favorite;
+        Ok(session.favorite)
+    }
+
     /// Merges parsed SSH hosts into the store, skipping duplicates by (host, port, username) or name.
     pub fn merge_imported(&mut self, imported: Vec<SavedSession>) -> usize {
         let mut seen_keys: HashSet<(String, u16, String)> = self
@@ -234,6 +249,8 @@ pub struct AppSettings {
     pub copy_on_select: bool,
     pub sidebar_visible: bool,
     pub sidebar_width: f32,
+    #[serde(default)]
+    pub compact_toolbar: bool,
 }
 
 impl Default for AppSettings {
@@ -251,6 +268,7 @@ impl Default for AppSettings {
             copy_on_select: false,
             sidebar_visible: true,
             sidebar_width: 268.0,
+            compact_toolbar: false,
         }
     }
 }
@@ -298,6 +316,10 @@ pub fn settings_file_path() -> Option<PathBuf> {
 
 pub fn known_hosts_file_path() -> Option<PathBuf> {
     config_dir().map(|d| d.join("known_hosts.toml"))
+}
+
+pub fn snippets_file_path() -> Option<PathBuf> {
+    config_dir().map(|d| d.join("snippets.toml"))
 }
 
 pub fn short_id() -> String {

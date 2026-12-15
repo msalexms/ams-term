@@ -3,8 +3,10 @@ pub mod output_ring;
 pub mod runtime_info;
 pub mod session;
 pub mod sftp;
+pub mod snippets;
 pub mod storage;
 pub mod terminal;
+pub mod tunnel;
 
 pub use ansi::strip_ansi;
 pub use output_ring::{OutputRing, OutputSlice};
@@ -15,8 +17,10 @@ pub use session::{
     SessionStatus, SessionSummary, SessionTransport, ShellType, WaitResult, encode_keys,
 };
 pub use sftp::{SftpClient, SftpEntry};
+pub use snippets::{SavedSnippet, SnippetStore};
 pub use storage::{
     AppSettings, AuthMethod, CredentialVault, SavedProtocol, SavedSession, SessionStore,
     ThemeName, import_ssh_config,
 };
 pub use terminal::{ScreenSnapshot, SearchMatch, TerminalState};
+pub use tunnel::{TunnelController, TunnelInfo};

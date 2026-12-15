@@ -13,8 +13,10 @@ use uuid::Uuid;
 use crate::ansi::strip_ansi;
 use crate::output_ring::{OutputRing, OutputSlice};
 use crate::sftp::SftpClient;
+use crate::snippets::{SavedSnippet, SnippetStore};
 use crate::storage::{AppSettings, AuthMethod, SavedProtocol, SavedSession, SessionStore};
 use crate::terminal::{ScreenSnapshot, TerminalState, WakeupHook};
+use crate::tunnel::TunnelController;
 
 pub type SessionId = String;
 
@@ -215,6 +217,9 @@ pub trait SessionTransport: Send + Sync {
     fn sftp(&self) -> Option<Arc<dyn SftpClient>> {
         None
     }
+    fn tunnels(&self) -> Option<Arc<dyn TunnelController>> {
+        None
+    }
 }
 
 #[async_trait]
@@ -336,6 +341,10 @@ impl SessionHandle {
 
     pub fn sftp(&self) -> Option<Arc<dyn SftpClient>> {
         self.transport.read().as_ref().and_then(|t| t.sftp())
+    }
+
+    pub fn tunnels(&self) -> Option<Arc<dyn TunnelController>> {
+        self.transport.read().as_ref().and_then(|t| t.tunnels())
     }
 
     pub fn touch_ai_activity(&self) {
@@ -700,6 +709,7 @@ pub fn encode_keys(keys: &[String]) -> Vec<u8> {
 pub struct SessionManager {
     sessions: RwLock<Vec<Arc<SessionHandle>>>,
     saved_store: RwLock<SessionStore>,
+    snippet_store: RwLock<SnippetStore>,
     settings: RwLock<AppSettings>,
     spawner: RwLock<Option<Arc<dyn SessionSpawner>>>,
     permission_mode: RwLock<AgentPermissionMode>,
@@ -707,6 +717,8 @@ pub struct SessionManager {
     event_tx: broadcast::Sender<AgentEvent>,
     ui_wakeup: RwLock<Option<WakeupHook>>,
     active_session_id: RwLock<Option<SessionId>>,
+    #[cfg(test)]
+    saved_store_path: RwLock<Option<std::path::PathBuf>>,
 }
 
 impl SessionManager {
@@ -715,6 +727,7 @@ impl SessionManager {
         Arc::new(Self {
             sessions: RwLock::new(Vec::new()),
             saved_store: RwLock::new(saved_store),
+            snippet_store: RwLock::new(SnippetStore::default_seeded()),
             settings: RwLock::new(settings),
             spawner: RwLock::new(None),
             permission_mode: RwLock::new(AgentPermissionMode::FullAccess),
@@ -722,11 +735,23 @@ impl SessionManager {
             event_tx,
             ui_wakeup: RwLock::new(None),
             active_session_id: RwLock::new(None),
+            #[cfg(test)]
+            saved_store_path: RwLock::new(None),
         })
     }
 
     pub fn load_default() -> Arc<Self> {
-        Self::new(SessionStore::load_default(), AppSettings::load_default())
+        let manager = Self::new(SessionStore::load_default(), AppSettings::load_default());
+        *manager.snippet_store.write() = SnippetStore::load_default();
+        manager
+    }
+
+    fn persist_saved_store(&self, store: &SessionStore) -> anyhow::Result<()> {
+        #[cfg(test)]
+        if let Some(path) = self.saved_store_path.read().as_ref() {
+            return store.save_to_path(path);
+        }
+        store.save_default()
     }
 
     pub fn set_spawner(&self, spawner: Arc<dyn SessionSpawner>) {
@@ -798,6 +823,13 @@ impl SessionManager {
         Ok(removed)
     }
 
+    pub fn toggle_saved_favorite(&self, id: &str) -> anyhow::Result<bool> {
+        let mut store = self.saved_store.write();
+        let favorite = store.toggle_favorite(id)?;
+        self.persist_saved_store(&store)?;
+        Ok(favorite)
+    }
+
     pub fn merge_imported_saved(&self, imported: Vec<SavedSession>) -> anyhow::Result<usize> {
         let mut store = self.saved_store.write();
         let added = store.merge_imported(imported);
@@ -805,6 +837,25 @@ impl SessionManager {
             store.save_default()?;
         }
         Ok(added)
+    }
+
+    pub fn snippets(&self) -> Vec<SavedSnippet> {
+        self.snippet_store.read().snippets.clone()
+    }
+
+    pub fn upsert_snippet(&self, snippet: SavedSnippet) -> anyhow::Result<()> {
+        let mut store = self.snippet_store.write();
+        store.upsert(snippet);
+        store.save_default()
+    }
+
+    pub fn delete_snippet(&self, id: &str) -> anyhow::Result<bool> {
+        let mut store = self.snippet_store.write();
+        let removed = store.remove(id);
+        if removed {
+            store.save_default()?;
+        }
+        Ok(removed)
     }
 
     pub fn settings(&self) -> AppSettings {
@@ -1123,5 +1174,57 @@ mod tests {
         assert!(mgr.check_agent_permission(true).is_err());
         mgr.set_permission_mode(AgentPermissionMode::Paused);
         assert!(mgr.check_agent_permission(false).is_err());
+    }
+
+    #[test]
+    fn new_session_manager_is_seeded_with_default_snippets() {
+        let mgr = SessionManager::new(SessionStore::default(), AppSettings::default());
+        let snippets = mgr.snippets();
+        assert_eq!(snippets.len(), 10);
+        assert!(snippets.iter().any(|s| s.name == "Docker Logs Tail"));
+    }
+
+    #[test]
+    fn toggle_saved_favorite_flips_and_persists() {
+        let dir = std::env::temp_dir().join(format!(
+            "ams_core_fav_{}",
+            Uuid::new_v4().simple()
+        ));
+        let path = dir.join("sessions.toml");
+
+        let mut saved = SessionStore::default();
+        let session = SavedSession::new_ssh("Prod", "10.0.0.5", 22, "deploy");
+        let id = session.id.clone();
+        assert!(!session.favorite);
+        saved.upsert(session);
+
+        let mgr = SessionManager::new(saved, AppSettings::default());
+        *mgr.saved_store_path.write() = Some(path.clone());
+
+        assert!(mgr.toggle_saved_favorite(&id).unwrap());
+        assert!(mgr.get_saved_session(&id).unwrap().favorite);
+        let reloaded = SessionStore::load_from_path(&path).unwrap();
+        assert!(
+            reloaded
+                .sessions
+                .iter()
+                .find(|s| s.id == id)
+                .unwrap()
+                .favorite
+        );
+
+        assert!(!mgr.toggle_saved_favorite(&id).unwrap());
+        let reloaded = SessionStore::load_from_path(&path).unwrap();
+        assert!(
+            !reloaded
+                .sessions
+                .iter()
+                .find(|s| s.id == id)
+                .unwrap()
+                .favorite
+        );
+
+        assert!(mgr.toggle_saved_favorite("missing-id").is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
