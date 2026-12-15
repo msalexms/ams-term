@@ -78,6 +78,10 @@ fn parse_theme_arg() -> Option<ThemeName> {
                 "obsidian_copper" | "obsidian-copper" | "copper" | "amber" => {
                     Some(ThemeName::ObsidianCopper)
                 }
+                "anomaly_ink" | "anomaly-ink" | "anomaly" => Some(ThemeName::AnomalyInk),
+                "cupertino_silver" | "cupertino-silver" | "cupertino" | "apple" => {
+                    Some(ThemeName::CupertinoSilver)
+                }
                 _ => None,
             };
         }
@@ -103,6 +107,12 @@ fn parse_icons_arg() -> Option<IconPack> {
                     Some(IconPack::Pc98Hardware)
                 }
                 "crt" | "dither" | "crt_dither" | "crt-dither" => Some(IconPack::CrtDither),
+                "anomaly" | "editorial" | "anomaly_editorial" | "anomaly-editorial" => {
+                    Some(IconPack::AnomalyEditorial)
+                }
+                "apple" | "cupertino" | "apple_cupertino" | "apple-cupertino" => {
+                    Some(IconPack::AppleCupertino)
+                }
                 _ => None,
             };
         }

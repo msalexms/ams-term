@@ -36,6 +36,14 @@ const ATLAS_CRT_DITHER_32: &[u8] =
     include_bytes!("../../../assets/icons_atlas_crt_dither_32.rgba");
 const ATLAS_CRT_DITHER_16: &[u8] =
     include_bytes!("../../../assets/icons_atlas_crt_dither_16.rgba");
+const ATLAS_ANOMALY_EDITORIAL_32: &[u8] =
+    include_bytes!("../../../assets/icons_atlas_anomaly_editorial_32.rgba");
+const ATLAS_ANOMALY_EDITORIAL_16: &[u8] =
+    include_bytes!("../../../assets/icons_atlas_anomaly_editorial_16.rgba");
+const ATLAS_APPLE_CUPERTINO_32: &[u8] =
+    include_bytes!("../../../assets/icons_atlas_apple_cupertino_32.rgba");
+const ATLAS_APPLE_CUPERTINO_16: &[u8] =
+    include_bytes!("../../../assets/icons_atlas_apple_cupertino_16.rgba");
 
 fn pack_atlases(pack: IconPack) -> (&'static [u8], &'static [u8]) {
     match pack {
@@ -44,6 +52,8 @@ fn pack_atlases(pack: IconPack) -> (&'static [u8], &'static [u8]) {
         IconPack::IndieAseprite => (ATLAS_INDIE_ASEPRITE_32, ATLAS_INDIE_ASEPRITE_16),
         IconPack::Pc98Hardware => (ATLAS_PC98_HARDWARE_32, ATLAS_PC98_HARDWARE_16),
         IconPack::CrtDither => (ATLAS_CRT_DITHER_32, ATLAS_CRT_DITHER_16),
+        IconPack::AnomalyEditorial => (ATLAS_ANOMALY_EDITORIAL_32, ATLAS_ANOMALY_EDITORIAL_16),
+        IconPack::AppleCupertino => (ATLAS_APPLE_CUPERTINO_32, ATLAS_APPLE_CUPERTINO_16),
     }
 }
 
@@ -739,7 +749,7 @@ mod tests {
     fn every_icon_has_valid_32x32_and_16x16_rgba_without_magenta_leaks() {
         assert_eq!(PixelIcon::ALL.len(), ICON_COUNT, "expected all 44 icons");
         assert_eq!(ALL.len(), PixelIcon::ALL.len());
-        assert_eq!(IconPack::ALL.len(), 5);
+        assert_eq!(IconPack::ALL.len(), 7);
 
         let mut seen = std::collections::HashSet::new();
         let mut names = std::collections::HashSet::new();

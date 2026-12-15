@@ -41,6 +41,8 @@ pub enum ThemeName {
     NordicSlate,
     WarmParchment,
     ObsidianCopper,
+    AnomalyInk,
+    CupertinoSilver,
 }
 
 impl ThemeName {
@@ -57,6 +59,8 @@ impl ThemeName {
             Self::NordicSlate => "Nordic Slate",
             Self::WarmParchment => "Warm Parchment",
             Self::ObsidianCopper => "Obsidian Copper",
+            Self::AnomalyInk => "Anomaly Ink",
+            Self::CupertinoSilver => "Cupertino Silver",
         }
     }
 
@@ -65,7 +69,7 @@ impl ThemeName {
         Self::ALL[(idx + 1) % Self::ALL.len()]
     }
 
-    pub const ALL: [ThemeName; 11] = [
+    pub const ALL: [ThemeName; 13] = [
         Self::MobaGraphite,
         Self::MobaClassic,
         Self::CarbonMono,
@@ -77,6 +81,8 @@ impl ThemeName {
         Self::NordicSlate,
         Self::WarmParchment,
         Self::ObsidianCopper,
+        Self::AnomalyInk,
+        Self::CupertinoSilver,
     ];
 }
 
@@ -89,6 +95,8 @@ pub enum IconPack {
     IndieAseprite,
     Pc98Hardware,
     CrtDither,
+    AnomalyEditorial,
+    AppleCupertino,
 }
 
 impl IconPack {
@@ -99,6 +107,8 @@ impl IconPack {
             Self::IndieAseprite => "Indie Aseprite",
             Self::Pc98Hardware => "PC-98 Enamel",
             Self::CrtDither => "CRT Dither",
+            Self::AnomalyEditorial => "Anomaly Editorial",
+            Self::AppleCupertino => "Apple Cupertino",
         }
     }
 
@@ -109,6 +119,8 @@ impl IconPack {
             Self::IndieAseprite => "indie_aseprite",
             Self::Pc98Hardware => "pc98_hardware",
             Self::CrtDither => "crt_dither",
+            Self::AnomalyEditorial => "anomaly_editorial",
+            Self::AppleCupertino => "apple_cupertino",
         }
     }
 
@@ -117,12 +129,14 @@ impl IconPack {
         Self::ALL[(idx + 1) % Self::ALL.len()]
     }
 
-    pub const ALL: [IconPack; 5] = [
+    pub const ALL: [IconPack; 7] = [
         Self::Win2kClassic,
         Self::IsoBeos,
         Self::IndieAseprite,
         Self::Pc98Hardware,
         Self::CrtDither,
+        Self::AnomalyEditorial,
+        Self::AppleCupertino,
     ];
 }
 

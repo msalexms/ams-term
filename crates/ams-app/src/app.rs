@@ -1937,74 +1937,82 @@ impl eframe::App for AmsTermApp {
                                     .size(11.0)
                                     .color(theme.fg_muted),
                                 |ui| {
-                                    ui.set_min_width(184.0);
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Select Palette ({})",
-                                            ThemeName::ALL.len()
-                                        ))
-                                        .size(10.5)
-                                        .color(theme.fg_muted),
-                                    );
-                                    ui.separator();
-                                    for th in ThemeName::ALL {
-                                        let th_data = AppTheme::from_name(th);
-                                        let is_cur = th == active_theme_name;
-                                        let mut job = egui::text::LayoutJob::default();
-                                        job.append(
-                                            "● ",
-                                            0.0,
-                                            egui::TextFormat::simple(
-                                                egui::FontId::proportional(11.5),
-                                                th_data.accent,
-                                            ),
-                                        );
-                                        job.append(
-                                            th.label(),
-                                            0.0,
-                                            egui::TextFormat::simple(
-                                                egui::FontId::proportional(11.5),
-                                                if is_cur {
-                                                    theme.accent
-                                                } else {
-                                                    theme.fg_primary
-                                                },
-                                            ),
-                                        );
-                                        if ui.selectable_label(is_cur, job).clicked() {
-                                            actions.push(AppAction::SwitchTheme(th));
-                                            ui.close();
-                                        }
-                                    }
-                                    ui.separator();
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Icon Pack ({})",
-                                            IconPack::ALL.len()
-                                        ))
-                                        .size(10.5)
-                                        .color(theme.fg_muted),
-                                    );
-                                    for pack in IconPack::ALL {
-                                        let is_pack = active_icon_pack == pack;
-                                        let mark = if is_pack { "■" } else { "□" };
-                                        if ui
-                                            .selectable_label(
-                                                is_pack,
-                                                RichText::new(format!("{mark}  {}", pack.label()))
-                                                    .size(11.5)
-                                                    .color(if is_pack {
-                                                        theme.accent
-                                                    } else {
-                                                        theme.fg_primary
-                                                    }),
-                                            )
-                                            .clicked()
-                                        {
-                                            actions.push(AppAction::SwitchIconPack(pack));
-                                            ui.close();
-                                        }
-                                    }
+                                    ui.set_min_width(196.0);
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("ams_status_appearance_scroll")
+                                        .max_height(380.0)
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Select Palette ({})",
+                                                    ThemeName::ALL.len()
+                                                ))
+                                                .size(10.5)
+                                                .color(theme.fg_muted),
+                                            );
+                                            ui.separator();
+                                            for th in ThemeName::ALL {
+                                                let th_data = AppTheme::from_name(th);
+                                                let is_cur = th == active_theme_name;
+                                                let mut job = egui::text::LayoutJob::default();
+                                                job.append(
+                                                    "● ",
+                                                    0.0,
+                                                    egui::TextFormat::simple(
+                                                        egui::FontId::proportional(11.5),
+                                                        th_data.accent,
+                                                    ),
+                                                );
+                                                job.append(
+                                                    th.label(),
+                                                    0.0,
+                                                    egui::TextFormat::simple(
+                                                        egui::FontId::proportional(11.5),
+                                                        if is_cur {
+                                                            theme.accent
+                                                        } else {
+                                                            theme.fg_primary
+                                                        },
+                                                    ),
+                                                );
+                                                if ui.selectable_label(is_cur, job).clicked() {
+                                                    actions.push(AppAction::SwitchTheme(th));
+                                                    ui.close();
+                                                }
+                                            }
+                                            ui.separator();
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Icon Pack ({})",
+                                                    IconPack::ALL.len()
+                                                ))
+                                                .size(10.5)
+                                                .color(theme.fg_muted),
+                                            );
+                                            for pack in IconPack::ALL {
+                                                let is_pack = active_icon_pack == pack;
+                                                let mark = if is_pack { "■" } else { "□" };
+                                                if ui
+                                                    .selectable_label(
+                                                        is_pack,
+                                                        RichText::new(format!(
+                                                            "{mark}  {}",
+                                                            pack.label()
+                                                        ))
+                                                        .size(11.5)
+                                                        .color(if is_pack {
+                                                            theme.accent
+                                                        } else {
+                                                            theme.fg_primary
+                                                        }),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    actions.push(AppAction::SwitchIconPack(pack));
+                                                    ui.close();
+                                                }
+                                            }
+                                        });
                                 },
                             );
                             if menu_resp

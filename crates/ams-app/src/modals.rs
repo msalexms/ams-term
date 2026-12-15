@@ -912,19 +912,26 @@ pub fn render_settings_modal(
                     .size(11.0)
                     .color(current_theme.fg_muted),
             );
-            egui::Grid::new("ams_settings_icon_pack_grid")
-                .num_columns(2)
-                .spacing([8.0, 6.0])
+            egui::ScrollArea::vertical()
+                .id_salt("ams_settings_icon_pack_scroll")
+                .max_height(150.0)
                 .show(ui, |ui| {
-                    for (i, pack) in IconPack::ALL.into_iter().enumerate() {
-                        let selected = settings.icon_pack == pack;
-                        if icon_pack_card(ui, pack, selected, &current_theme, atlas).clicked() {
-                            actions.push(AppAction::SwitchIconPack(pack));
-                        }
-                        if i % 2 == 1 {
-                            ui.end_row();
-                        }
-                    }
+                    egui::Grid::new("ams_settings_icon_pack_grid")
+                        .num_columns(2)
+                        .spacing([8.0, 6.0])
+                        .show(ui, |ui| {
+                            for (i, pack) in IconPack::ALL.into_iter().enumerate() {
+                                let selected = settings.icon_pack == pack;
+                                if icon_pack_card(ui, pack, selected, &current_theme, atlas)
+                                    .clicked()
+                                {
+                                    actions.push(AppAction::SwitchIconPack(pack));
+                                }
+                                if i % 2 == 1 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
                 });
 
             ui.add_space(2.0);

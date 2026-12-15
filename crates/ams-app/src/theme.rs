@@ -45,6 +45,8 @@ impl AppTheme {
             ThemeName::NordicSlate => Self::nordic_slate(),
             ThemeName::WarmParchment => Self::warm_parchment(),
             ThemeName::ObsidianCopper => Self::obsidian_copper(),
+            ThemeName::AnomalyInk => Self::anomaly_ink(),
+            ThemeName::CupertinoSilver => Self::cupertino_silver(),
         }
     }
 
@@ -647,6 +649,100 @@ impl AppTheme {
         })
     }
 
+    fn anomaly_ink() -> Self {
+        Self::from_spec(ThemeSpec {
+            kind: ThemeName::AnomalyInk,
+            is_dark_ui: true,
+            is_dark_term: true,
+            bg_ribbon: Color32::from_rgb(0x14, 0x13, 0x17),
+            bg_rail: Color32::from_rgb(0x0E, 0x0E, 0x11),
+            bg_panel: Color32::from_rgb(0x12, 0x11, 0x16),
+            bg_surface: Color32::from_rgb(0x1E, 0x1D, 0x24),
+            bg_hover: Color32::from_rgb(0x29, 0x28, 0x32),
+            bg_terminal: Color32::from_rgb(0x0B, 0x0B, 0x0E),
+            tab_active_bg: Color32::from_rgb(0x0B, 0x0B, 0x0E),
+            tab_inactive_bg: Color32::from_rgb(0x16, 0x15, 0x1B),
+            fg_primary: Color32::from_rgb(0xFA, 0xF7, 0xF0),
+            fg_muted: Color32::from_rgb(0xA3, 0xA0, 0x9A),
+            term_fg: Color32::from_rgb(0xEC, 0xEC, 0xEF),
+            term_muted: Color32::from_rgb(0x8B, 0x8A, 0x94),
+            accent: Color32::from_rgb(0xFF, 0x5A, 0x1F),
+            accent_secondary: Color32::from_rgb(0x25, 0x63, 0xEB),
+            border: Color32::from_rgb(0x2D, 0x2B, 0x36),
+            status_ok: Color32::from_rgb(0x10, 0xB9, 0x81),
+            status_warn: Color32::from_rgb(0xF5, 0x9E, 0x0B),
+            status_err: Color32::from_rgb(0xEF, 0x44, 0x44),
+            cursor_bg: Color32::from_rgb(0xFF, 0x5A, 0x1F),
+            selection_bg: Color32::from_rgba_unmultiplied(0xFF, 0x5A, 0x1F, 82),
+            // Colorblind-safe Okabe-Ito inspired editorial terminal ANSI palette
+            ansi: [
+                Color32::from_rgb(0x1E, 0x1B, 0x24),
+                Color32::from_rgb(0xEF, 0x44, 0x44),
+                Color32::from_rgb(0x10, 0xB9, 0x81),
+                Color32::from_rgb(0xF5, 0x9E, 0x0B),
+                Color32::from_rgb(0x3B, 0x82, 0xF6),
+                Color32::from_rgb(0xEC, 0x48, 0x99),
+                Color32::from_rgb(0x14, 0xB8, 0xA6),
+                Color32::from_rgb(0xE4, 0xDD, 0xD0),
+                Color32::from_rgb(0x6B, 0x67, 0x75),
+                Color32::from_rgb(0xFF, 0x6B, 0x4A),
+                Color32::from_rgb(0x34, 0xD3, 0x99),
+                Color32::from_rgb(0xFB, 0xBF, 0x24),
+                Color32::from_rgb(0x60, 0xA5, 0xFA),
+                Color32::from_rgb(0xF4, 0x72, 0xB6),
+                Color32::from_rgb(0x2D, 0xD4, 0xBF),
+                Color32::from_rgb(0xFA, 0xF7, 0xF0),
+            ],
+        })
+    }
+
+    fn cupertino_silver() -> Self {
+        Self::from_spec(ThemeSpec {
+            kind: ThemeName::CupertinoSilver,
+            is_dark_ui: false,
+            is_dark_term: true,
+            bg_ribbon: Color32::from_rgb(0xED, 0xF1, 0xF7),
+            bg_rail: Color32::from_rgb(0xE3, 0xE8, 0xF0),
+            bg_panel: Color32::from_rgb(0xF4, 0xF7, 0xFB),
+            bg_surface: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            bg_hover: Color32::from_rgb(0xDF, 0xE6, 0xF0),
+            bg_terminal: Color32::from_rgb(0x12, 0x14, 0x1B),
+            tab_active_bg: Color32::from_rgb(0x12, 0x14, 0x1B),
+            tab_inactive_bg: Color32::from_rgb(0xDF, 0xE5, 0xEF),
+            fg_primary: Color32::from_rgb(0x1D, 0x24, 0x32),
+            fg_muted: Color32::from_rgb(0x5C, 0x66, 0x7A),
+            term_fg: Color32::from_rgb(0xF5, 0xF7, 0xFA),
+            term_muted: Color32::from_rgb(0x8E, 0x95, 0xA4),
+            accent: Color32::from_rgb(0x00, 0x7A, 0xFF),
+            accent_secondary: Color32::from_rgb(0x30, 0xD1, 0x58),
+            border: Color32::from_rgb(0xC9, 0xD2, 0xE0),
+            status_ok: Color32::from_rgb(0x28, 0xCD, 0x41),
+            status_warn: Color32::from_rgb(0xFF, 0x9F, 0x0A),
+            status_err: Color32::from_rgb(0xFF, 0x45, 0x3A),
+            cursor_bg: Color32::from_rgb(0x0A, 0x84, 0xFF),
+            selection_bg: Color32::from_rgba_unmultiplied(0x0A, 0x84, 0xFF, 96),
+            // Apple accessible system ANSI palette
+            ansi: [
+                Color32::from_rgb(0x22, 0x2D, 0x40),
+                Color32::from_rgb(0xFF, 0x45, 0x3A),
+                Color32::from_rgb(0x30, 0xD1, 0x58),
+                Color32::from_rgb(0xFF, 0x9F, 0x0A),
+                Color32::from_rgb(0x0A, 0x84, 0xFF),
+                Color32::from_rgb(0x5E, 0x5C, 0xE6),
+                Color32::from_rgb(0x5A, 0xC8, 0xFA),
+                Color32::from_rgb(0xE5, 0xEA, 0xF2),
+                Color32::from_rgb(0x63, 0x6E, 0x82),
+                Color32::from_rgb(0xFF, 0x69, 0x61),
+                Color32::from_rgb(0x5D, 0xE2, 0x7A),
+                Color32::from_rgb(0xFF, 0xD6, 0x0A),
+                Color32::from_rgb(0x40, 0x9C, 0xFF),
+                Color32::from_rgb(0x89, 0x88, 0xF3),
+                Color32::from_rgb(0x70, 0xD7, 0xFF),
+                Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            ],
+        })
+    }
+
     fn from_spec(spec: ThemeSpec) -> Self {
         Self {
             kind: spec.kind,
@@ -719,7 +815,7 @@ mod tests {
 
     #[test]
     fn all_eleven_themes_construct_and_cycle_cleanly() {
-        assert_eq!(ThemeName::ALL.len(), 11);
+        assert_eq!(ThemeName::ALL.len(), 13);
 
         let mut cur = ThemeName::MobaGraphite;
         for expected in ThemeName::ALL {
@@ -735,6 +831,7 @@ mod tests {
                         | ThemeName::MobaClassic
                         | ThemeName::Win2kSteel
                         | ThemeName::WarmParchment
+                        | ThemeName::CupertinoSilver
                 )
             );
             assert_eq!(built.is_dark_term, expected != ThemeName::PaperLight);
