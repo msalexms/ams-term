@@ -3,9 +3,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ams_core::{
-    AgentPermissionMode, CredentialVault, DetectedShell, OpenLocalRequest, OpenSshRequest,
-    SavedProtocol, SavedSession, SavedSnippet, SessionHandle, SessionId, SessionManager,
-    SessionStatus, SftpEntry, ShellType, ThemeName, TunnelInfo,
+    AgentPermissionMode, CredentialVault, DetectedShell, IconPack, OpenLocalRequest,
+    OpenSshRequest, SavedProtocol, SavedSession, SavedSnippet, SessionHandle, SessionId,
+    SessionManager, SessionStatus, SftpEntry, ShellType, ThemeName, TunnelInfo,
 };
 use egui::{Color32, CornerRadius, FontId, Pos2, Rect, RichText, Stroke, Vec2};
 use tokio::sync::mpsc;
@@ -108,6 +108,7 @@ pub struct AmsTermApp {
     egui_ctx: Option<egui::Context>,
     on_exit_cb: Option<Box<dyn FnOnce() + Send>>,
     theme_override: Option<ThemeName>,
+    icon_override: Option<IconPack>,
     last_theme: Option<ThemeName>,
     last_font_family: String,
 }
@@ -119,6 +120,7 @@ impl AmsTermApp {
         runtime: Arc<tokio::runtime::Runtime>,
         agent_port: u16,
         theme_override: Option<ThemeName>,
+        icon_override: Option<IconPack>,
         on_exit_cb: Option<Box<dyn FnOnce() + Send>>,
     ) -> Self {
         let settings = manager.settings();
@@ -165,6 +167,7 @@ impl AmsTermApp {
             egui_ctx: Some(cc.egui_ctx.clone()),
             on_exit_cb,
             theme_override,
+            icon_override,
             last_theme: Some(initial_theme),
             last_font_family: settings.font_family,
         };
@@ -1299,6 +1302,12 @@ impl AmsTermApp {
                     self.last_theme = Some(next);
                     self.set_toast(format!("Theme: {}", next.label()));
                 }
+                AppAction::SwitchIconPack(pack) => {
+                    self.icon_override = None;
+                    self.manager.update_settings(|s| s.icon_pack = pack);
+                    self.atlas.ensure_loaded_pack(ctx, pack);
+                    self.set_toast(format!("Icons: {}", pack.label()));
+                }
                 AppAction::AdjustFontSize(delta) => {
                     self.manager.update_settings(|s| {
                         s.font_size = (s.font_size + delta).clamp(9.0, 28.0);
@@ -1435,7 +1444,6 @@ impl AmsTermApp {
 impl eframe::App for AmsTermApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.atlas.ensure_loaded(&ctx);
         self.drain_background();
         self.sync_external_sessions();
 
@@ -1450,6 +1458,11 @@ impl eframe::App for AmsTermApp {
         }
 
         let settings = self.manager.settings();
+        let active_icon_pack = self.icon_override.unwrap_or(settings.icon_pack);
+        self.atlas.ensure_loaded_pack(&ctx, active_icon_pack);
+        if self.settings_modal.open {
+            self.atlas.ensure_previews_loaded(&ctx);
+        }
         let active_theme_name = self.theme_override.unwrap_or(settings.theme);
         if self.last_theme != Some(active_theme_name) {
             let t = AppTheme::from_name(active_theme_name);
@@ -1960,6 +1973,35 @@ impl eframe::App for AmsTermApp {
                                         );
                                         if ui.selectable_label(is_cur, job).clicked() {
                                             actions.push(AppAction::SwitchTheme(th));
+                                            ui.close();
+                                        }
+                                    }
+                                    ui.separator();
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Icon Pack ({})",
+                                            IconPack::ALL.len()
+                                        ))
+                                        .size(10.5)
+                                        .color(theme.fg_muted),
+                                    );
+                                    for pack in IconPack::ALL {
+                                        let is_pack = active_icon_pack == pack;
+                                        let mark = if is_pack { "■" } else { "□" };
+                                        if ui
+                                            .selectable_label(
+                                                is_pack,
+                                                RichText::new(format!("{mark}  {}", pack.label()))
+                                                    .size(11.5)
+                                                    .color(if is_pack {
+                                                        theme.accent
+                                                    } else {
+                                                        theme.fg_primary
+                                                    }),
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.push(AppAction::SwitchIconPack(pack));
                                             ui.close();
                                         }
                                     }
@@ -2949,7 +2991,13 @@ impl eframe::App for AmsTermApp {
             &theme,
             &mut actions,
         );
-        render_settings_modal(&ctx, &mut self.settings_modal, &self.manager, &mut actions);
+        render_settings_modal(
+            &ctx,
+            &mut self.settings_modal,
+            &self.manager,
+            &self.atlas,
+            &mut actions,
+        );
         render_sftp_preview_modal(&ctx, &mut self.sidebar.sftp.preview, &theme, &mut actions);
 
         self.process_actions(actions, &ctx);

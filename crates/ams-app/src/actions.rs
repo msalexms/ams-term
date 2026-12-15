@@ -1,6 +1,6 @@
 use ams_core::{
-    AgentPermissionMode, AuthMethod, SavedProtocol, SavedSession, SavedSnippet, SessionId,
-    SftpEntry, ThemeName,
+    AgentPermissionMode, AuthMethod, IconPack, SavedProtocol, SavedSession, SavedSnippet,
+    SessionId, SftpEntry, ThemeName,
 };
 
 use crate::split_pane::{LayoutPreset, PaneId, SplitDir};
@@ -276,6 +276,7 @@ pub enum AppAction {
     SetRequireToken(bool),
     SwitchTheme(ThemeName),
     CycleTheme,
+    SwitchIconPack(IconPack),
     AdjustFontSize(f32),
     SetCompactToolbar(bool),
     OpenSearchOverlay,

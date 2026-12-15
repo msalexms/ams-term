@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 
+use ams_core::IconPack;
 use egui::{
     Color32, ColorImage, CornerRadius, CursorIcon, FontId, Pos2, Rect, Response, Sense, Stroke,
     StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
@@ -19,8 +20,32 @@ const SIZE_16: usize = 16;
 const RGBA_LEN_32: usize = SIZE_32 * SIZE_32 * 4;
 const RGBA_LEN_16: usize = SIZE_16 * SIZE_16 * 4;
 
-const ATLAS_32_RGBA: &[u8] = include_bytes!("../../../assets/icons_atlas_32.rgba");
-const ATLAS_16_RGBA: &[u8] = include_bytes!("../../../assets/icons_atlas_16.rgba");
+const ATLAS_WIN2K_32: &[u8] = include_bytes!("../../../assets/icons_atlas_32.rgba");
+const ATLAS_WIN2K_16: &[u8] = include_bytes!("../../../assets/icons_atlas_16.rgba");
+const ATLAS_ISO_BEOS_32: &[u8] = include_bytes!("../../../assets/icons_atlas_iso_beos_32.rgba");
+const ATLAS_ISO_BEOS_16: &[u8] = include_bytes!("../../../assets/icons_atlas_iso_beos_16.rgba");
+const ATLAS_INDIE_ASEPRITE_32: &[u8] =
+    include_bytes!("../../../assets/icons_atlas_indie_aseprite_32.rgba");
+const ATLAS_INDIE_ASEPRITE_16: &[u8] =
+    include_bytes!("../../../assets/icons_atlas_indie_aseprite_16.rgba");
+const ATLAS_PC98_HARDWARE_32: &[u8] =
+    include_bytes!("../../../assets/icons_atlas_pc98_hardware_32.rgba");
+const ATLAS_PC98_HARDWARE_16: &[u8] =
+    include_bytes!("../../../assets/icons_atlas_pc98_hardware_16.rgba");
+const ATLAS_CRT_DITHER_32: &[u8] =
+    include_bytes!("../../../assets/icons_atlas_crt_dither_32.rgba");
+const ATLAS_CRT_DITHER_16: &[u8] =
+    include_bytes!("../../../assets/icons_atlas_crt_dither_16.rgba");
+
+fn pack_atlases(pack: IconPack) -> (&'static [u8], &'static [u8]) {
+    match pack {
+        IconPack::Win2kClassic => (ATLAS_WIN2K_32, ATLAS_WIN2K_16),
+        IconPack::IsoBeos => (ATLAS_ISO_BEOS_32, ATLAS_ISO_BEOS_16),
+        IconPack::IndieAseprite => (ATLAS_INDIE_ASEPRITE_32, ATLAS_INDIE_ASEPRITE_16),
+        IconPack::Pc98Hardware => (ATLAS_PC98_HARDWARE_32, ATLAS_PC98_HARDWARE_16),
+        IconPack::CrtDither => (ATLAS_CRT_DITHER_32, ATLAS_CRT_DITHER_16),
+    }
+}
 
 const PIXEL_TEX_OPTS: TextureOptions = TextureOptions {
     magnification: egui::TextureFilter::Nearest,
@@ -198,32 +223,60 @@ fn slice_icon_rgba(atlas: &[u8], stride: usize, index: usize) -> &[u8] {
     &atlas[start..start + stride]
 }
 
+/// Returns the 32x32 RGBA pixel buffer (`4096` bytes) for `icon` in `pack`.
+#[allow(dead_code)]
+pub fn icon_rgba_for_pack(pack: IconPack, icon: PixelIcon) -> Vec<u8> {
+    let (a32, _) = pack_atlases(pack);
+    debug_assert_eq!(a32.len(), ICON_COUNT * RGBA_LEN_32);
+    slice_icon_rgba(a32, RGBA_LEN_32, icon.index()).to_vec()
+}
+
+/// Returns the 16x16 RGBA pixel buffer (`1024` bytes) for `icon` in `pack`.
+#[allow(dead_code)]
+pub fn icon_rgba_16_for_pack(pack: IconPack, icon: PixelIcon) -> Vec<u8> {
+    let (_, a16) = pack_atlases(pack);
+    debug_assert_eq!(a16.len(), ICON_COUNT * RGBA_LEN_16);
+    slice_icon_rgba(a16, RGBA_LEN_16, icon.index()).to_vec()
+}
+
+/// Builds the 32x32 [`ColorImage`] for an icon in `pack`.
+pub fn icon_image_for_pack(pack: IconPack, icon: PixelIcon) -> ColorImage {
+    let (a32, _) = pack_atlases(pack);
+    debug_assert_eq!(a32.len(), ICON_COUNT * RGBA_LEN_32);
+    let bytes = slice_icon_rgba(a32, RGBA_LEN_32, icon.index());
+    ColorImage::from_rgba_unmultiplied([SIZE_32, SIZE_32], bytes)
+}
+
+/// Builds the 16x16 [`ColorImage`] for an icon in `pack`.
+pub fn icon_image_16_for_pack(pack: IconPack, icon: PixelIcon) -> ColorImage {
+    let (_, a16) = pack_atlases(pack);
+    debug_assert_eq!(a16.len(), ICON_COUNT * RGBA_LEN_16);
+    let bytes = slice_icon_rgba(a16, RGBA_LEN_16, icon.index());
+    ColorImage::from_rgba_unmultiplied([SIZE_16, SIZE_16], bytes)
+}
+
 /// Returns the 32x32 RGBA pixel buffer (`4096` bytes) for `icon`.
 #[allow(dead_code)]
 pub fn icon_rgba(icon: PixelIcon) -> Vec<u8> {
-    debug_assert_eq!(ATLAS_32_RGBA.len(), ICON_COUNT * RGBA_LEN_32);
-    slice_icon_rgba(ATLAS_32_RGBA, RGBA_LEN_32, icon.index()).to_vec()
+    icon_rgba_for_pack(IconPack::Win2kClassic, icon)
 }
 
 /// Returns the 16x16 RGBA pixel buffer (`1024` bytes) for `icon`.
 #[allow(dead_code)]
 pub fn icon_rgba_16(icon: PixelIcon) -> Vec<u8> {
-    debug_assert_eq!(ATLAS_16_RGBA.len(), ICON_COUNT * RGBA_LEN_16);
-    slice_icon_rgba(ATLAS_16_RGBA, RGBA_LEN_16, icon.index()).to_vec()
+    icon_rgba_16_for_pack(IconPack::Win2kClassic, icon)
 }
 
 /// Builds the 32x32 [`ColorImage`] for an icon.
+#[allow(dead_code)]
 pub fn icon_image(icon: PixelIcon) -> ColorImage {
-    debug_assert_eq!(ATLAS_32_RGBA.len(), ICON_COUNT * RGBA_LEN_32);
-    let bytes = slice_icon_rgba(ATLAS_32_RGBA, RGBA_LEN_32, icon.index());
-    ColorImage::from_rgba_unmultiplied([SIZE_32, SIZE_32], bytes)
+    icon_image_for_pack(IconPack::Win2kClassic, icon)
 }
 
 /// Builds the 16x16 [`ColorImage`] for crisp sidebar/tab rendering.
+#[allow(dead_code)]
 pub fn icon_image_16(icon: PixelIcon) -> ColorImage {
-    debug_assert_eq!(ATLAS_16_RGBA.len(), ICON_COUNT * RGBA_LEN_16);
-    let bytes = slice_icon_rgba(ATLAS_16_RGBA, RGBA_LEN_16, icon.index());
-    ColorImage::from_rgba_unmultiplied([SIZE_16, SIZE_16], bytes)
+    icon_image_16_for_pack(IconPack::Win2kClassic, icon)
 }
 
 // ============================================================================
@@ -231,42 +284,115 @@ pub fn icon_image_16(icon: PixelIcon) -> ColorImage {
 // ============================================================================
 
 /// Lazily-populated cache of dual-resolution (`32x32` and `16x16`) retro pixel
-/// icon textures.
+/// icon textures supporting live [`IconPack`] switching.
 ///
-/// Call [`PixelIconAtlas::ensure_loaded`] once per frame (idempotent and
+/// Call [`PixelIconAtlas::ensure_loaded_pack`] once per frame (idempotent and
 /// cheap after the first call), then paint icons via [`PixelIconAtlas::paint`],
 /// [`PixelIconAtlas::image`], or [`PixelIconAtlas::image_tinted`].
 #[derive(Clone, Default)]
 pub struct PixelIconAtlas {
+    active_pack: IconPack,
+    loaded_pack: Option<IconPack>,
     textures_32: HashMap<PixelIcon, TextureHandle>,
     textures_16: HashMap<PixelIcon, TextureHandle>,
+    preview_textures: HashMap<(IconPack, PixelIcon), TextureHandle>,
 }
 
 impl PixelIconAtlas {
-    /// Uploads every 32x32 and 16x16 icon texture once on first use.
+    /// Four representative icons rendered on Settings pack-picker cards.
+    pub const PREVIEW_ICONS: [PixelIcon; 4] = [
+        PixelIcon::Logo,
+        PixelIcon::ShellPowerShell,
+        PixelIcon::Sftp,
+        PixelIcon::AiRobot,
+    ];
+
+    /// Currently active icon pack.
+    #[allow(dead_code)]
+    pub fn active_pack(&self) -> IconPack {
+        self.active_pack
+    }
+
+    /// Uploads every 32x32 and 16x16 icon texture once on first use for the active pack.
     pub fn ensure_loaded(&mut self, ctx: &egui::Context) {
-        if self.textures_32.len() == PixelIcon::ALL.len()
+        self.ensure_loaded_pack(ctx, self.active_pack);
+    }
+
+    /// Ensures all 44 dual-res textures are loaded for `pack`, swapping packs cleanly.
+    pub fn ensure_loaded_pack(&mut self, ctx: &egui::Context, pack: IconPack) {
+        if self.loaded_pack == Some(pack)
+            && self.textures_32.len() == PixelIcon::ALL.len()
             && self.textures_16.len() == PixelIcon::ALL.len()
         {
             return;
         }
+        if self.loaded_pack != Some(pack) {
+            self.textures_32.clear();
+            self.textures_16.clear();
+        }
+        self.active_pack = pack;
+        self.loaded_pack = Some(pack);
+
         for &icon in PixelIcon::ALL {
             if !self.textures_32.contains_key(&icon) {
-                let handle = ctx.load_texture(
-                    format!("ams_pixel_icon32_{}", icon.name()),
-                    icon_image(icon),
-                    PIXEL_TEX_OPTS,
-                );
+                let tex_name = if pack == IconPack::Win2kClassic {
+                    format!("ams_pixel_icon32_{}", icon.name())
+                } else {
+                    format!("ams_pixel_icon32_{}_{}", pack.slug(), icon.name())
+                };
+                let handle =
+                    ctx.load_texture(tex_name, icon_image_for_pack(pack, icon), PIXEL_TEX_OPTS);
                 self.textures_32.insert(icon, handle);
             }
             if !self.textures_16.contains_key(&icon) {
+                let tex_name = if pack == IconPack::Win2kClassic {
+                    format!("ams_pixel_icon16_{}", icon.name())
+                } else {
+                    format!("ams_pixel_icon16_{}_{}", pack.slug(), icon.name())
+                };
                 let handle = ctx.load_texture(
-                    format!("ams_pixel_icon16_{}", icon.name()),
-                    icon_image_16(icon),
+                    tex_name,
+                    icon_image_16_for_pack(pack, icon),
                     PIXEL_TEX_OPTS,
                 );
                 self.textures_16.insert(icon, handle);
             }
+        }
+    }
+
+    /// Loads small Settings preview thumbnails for every [`IconPack`] once on demand.
+    pub fn ensure_previews_loaded(&mut self, ctx: &egui::Context) {
+        if self.preview_textures.len() == IconPack::ALL.len() * Self::PREVIEW_ICONS.len() {
+            return;
+        }
+        for pack in IconPack::ALL {
+            for &icon in &Self::PREVIEW_ICONS {
+                self.preview_textures.entry((pack, icon)).or_insert_with(|| {
+                    ctx.load_texture(
+                        format!("ams_pixel_preview32_{}_{}", pack.slug(), icon.name()),
+                        icon_image_for_pack(pack, icon),
+                        PIXEL_TEX_OPTS,
+                    )
+                });
+            }
+        }
+    }
+
+    /// Paints a preview icon belonging to any `pack` (used in Settings cards).
+    pub fn paint_preview(
+        &self,
+        painter: &egui::Painter,
+        pack: IconPack,
+        icon: PixelIcon,
+        rect: Rect,
+    ) {
+        if let Some(tex) = self.preview_textures.get(&(pack, icon)) {
+            painter.image(
+                tex.id(),
+                rect,
+                Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
         }
     }
 
@@ -613,8 +739,7 @@ mod tests {
     fn every_icon_has_valid_32x32_and_16x16_rgba_without_magenta_leaks() {
         assert_eq!(PixelIcon::ALL.len(), ICON_COUNT, "expected all 44 icons");
         assert_eq!(ALL.len(), PixelIcon::ALL.len());
-        assert_eq!(ATLAS_32_RGBA.len(), ICON_COUNT * RGBA_LEN_32);
-        assert_eq!(ATLAS_16_RGBA.len(), ICON_COUNT * RGBA_LEN_16);
+        assert_eq!(IconPack::ALL.len(), 5);
 
         let mut seen = std::collections::HashSet::new();
         let mut names = std::collections::HashSet::new();
@@ -622,32 +747,59 @@ mod tests {
             assert_eq!(icon.index(), expected_idx);
             assert!(seen.insert(icon), "duplicate icon: {icon:?}");
             assert!(names.insert(icon.name()), "duplicate name: {}", icon.name());
-
-            let rgba32 = icon_rgba(icon);
-            assert_eq!(rgba32.len(), RGBA_LEN_32);
-            let visible32 = rgba32.chunks_exact(4).filter(|px| px[3] > 0).count();
-            assert!(
-                visible32 >= 60,
-                "{icon:?} 32x32 has too few visible pixels ({visible32})"
-            );
-            for px in rgba32.chunks_exact(4) {
-                let is_magenta = px[0] > 215 && px[2] > 215 && px[1] < 60 && px[3] > 200;
-                assert!(!is_magenta, "{icon:?} contains unkeyed magenta pixel {px:?}");
-            }
-
-            let rgba16 = icon_rgba_16(icon);
-            assert_eq!(rgba16.len(), RGBA_LEN_16);
-            let visible16 = rgba16.chunks_exact(4).filter(|px| px[3] > 0).count();
-            assert!(
-                visible16 >= 12,
-                "{icon:?} 16x16 has too few visible pixels ({visible16})"
-            );
-
-            let im32 = icon_image(icon);
-            assert_eq!(im32.resolution(), [SIZE_32, SIZE_32]);
-            let im16 = icon_image_16(icon);
-            assert_eq!(im16.resolution(), [SIZE_16, SIZE_16]);
         }
+
+        for pack in IconPack::ALL {
+            let (a32, a16) = pack_atlases(pack);
+            assert_eq!(a32.len(), ICON_COUNT * RGBA_LEN_32, "32px len for {pack:?}");
+            assert_eq!(a16.len(), ICON_COUNT * RGBA_LEN_16, "16px len for {pack:?}");
+            for &icon in PixelIcon::ALL {
+                let rgba32 = icon_rgba_for_pack(pack, icon);
+                assert_eq!(rgba32.len(), RGBA_LEN_32);
+                let visible32 = rgba32.chunks_exact(4).filter(|px| px[3] > 0).count();
+                assert!(
+                    visible32 >= 60,
+                    "{pack:?} {icon:?} 32x32 has too few visible pixels ({visible32})"
+                );
+                for px in rgba32.chunks_exact(4) {
+                    let is_magenta = px[0] > 215 && px[2] > 215 && px[1] < 60 && px[3] > 200;
+                    assert!(
+                        !is_magenta,
+                        "{pack:?} {icon:?} 32x32 contains unkeyed magenta pixel {px:?}"
+                    );
+                }
+
+                let rgba16 = icon_rgba_16_for_pack(pack, icon);
+                assert_eq!(rgba16.len(), RGBA_LEN_16);
+                let visible16 = rgba16.chunks_exact(4).filter(|px| px[3] > 0).count();
+                assert!(
+                    visible16 >= 12,
+                    "{pack:?} {icon:?} 16x16 has too few visible pixels ({visible16})"
+                );
+
+                let im32 = icon_image_for_pack(pack, icon);
+                assert_eq!(im32.resolution(), [SIZE_32, SIZE_32]);
+                let im16 = icon_image_16_for_pack(pack, icon);
+                assert_eq!(im16.resolution(), [SIZE_16, SIZE_16]);
+            }
+        }
+    }
+
+    #[test]
+    fn atlas_switches_packs_and_loads_previews() {
+        let ctx = egui::Context::default();
+        let mut atlas = PixelIconAtlas::default();
+        assert_eq!(atlas.active_pack(), IconPack::Win2kClassic);
+        atlas.ensure_loaded_pack(&ctx, IconPack::IsoBeos);
+        assert_eq!(atlas.active_pack(), IconPack::IsoBeos);
+        let t32 = atlas.get(PixelIcon::Logo).expect("beos logo should load");
+        assert_eq!(t32.name(), "ams_pixel_icon32_iso_beos_logo");
+
+        atlas.ensure_previews_loaded(&ctx);
+        assert_eq!(
+            atlas.preview_textures.len(),
+            IconPack::ALL.len() * PixelIconAtlas::PREVIEW_ICONS.len()
+        );
     }
 
     #[test]

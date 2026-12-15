@@ -14,7 +14,7 @@ mod theme;
 use std::sync::Arc;
 
 use ams_core::{
-    DetectedShell, OpenLocalRequest, OpenSshRequest, SessionHandle, SessionManager,
+    DetectedShell, IconPack, OpenLocalRequest, OpenSshRequest, SessionHandle, SessionManager,
     SessionSpawner, SessionTransport, ThemeName,
 };
 use async_trait::async_trait;
@@ -85,6 +85,31 @@ fn parse_theme_arg() -> Option<ThemeName> {
     None
 }
 
+fn parse_icons_arg() -> Option<IconPack> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--icons"
+            && let Some(val) = args.next()
+        {
+            return match val.to_ascii_lowercase().as_str() {
+                "win2k" | "win2k_classic" | "win2k-classic" | "classic" => {
+                    Some(IconPack::Win2kClassic)
+                }
+                "beos" | "iso" | "iso_beos" | "iso-beos" => Some(IconPack::IsoBeos),
+                "aseprite" | "indie" | "indie_aseprite" | "indie-aseprite" => {
+                    Some(IconPack::IndieAseprite)
+                }
+                "pc98" | "enamel" | "pc98_hardware" | "pc98-hardware" => {
+                    Some(IconPack::Pc98Hardware)
+                }
+                "crt" | "dither" | "crt_dither" | "crt-dither" => Some(IconPack::CrtDither),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
 fn main() -> eframe::Result<()> {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
@@ -95,6 +120,7 @@ fn main() -> eframe::Result<()> {
         .try_init();
 
     let theme_override = parse_theme_arg();
+    let icon_override = parse_icons_arg();
 
     let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
@@ -162,6 +188,7 @@ fn main() -> eframe::Result<()> {
                 runtime,
                 agent_port,
                 theme_override,
+                icon_override,
                 Some(on_exit_cb),
             )))
         }),

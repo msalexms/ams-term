@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use ams_core::{
-    AuthMethod, DetectedShell, SavedProtocol, SearchMatch, SessionHandle, SessionManager, ShellType,
-    ThemeName,
+    AuthMethod, DetectedShell, IconPack, SavedProtocol, SearchMatch, SessionHandle, SessionManager,
+    ShellType, ThemeName,
 };
 use egui::{
     Align2, Color32, Context, CornerRadius, CursorIcon, FontId, Pos2, Rect, Response, RichText,
@@ -755,6 +755,17 @@ fn build_palette_items(manager: &SessionManager, shells: &[DetectedShell]) -> Ve
             keywords: format!("theme appearance color {}", th.label()),
         });
     }
+    for pack in IconPack::ALL {
+        items.push(PaletteItem {
+            icon: PixelIcon::Logo,
+            label: format!("Icons: {}", pack.label()),
+            category: "Appearance".to_string(),
+            shortcut: None,
+            action: AppAction::SwitchIconPack(pack),
+            rank: 8,
+            keywords: format!("icons pixel art pack style {}", pack.label()),
+        });
+    }
 
     items
 }
@@ -848,6 +859,7 @@ pub fn render_settings_modal(
     ctx: &Context,
     modal: &mut SettingsModalState,
     manager: &Arc<SessionManager>,
+    atlas: &PixelIconAtlas,
     actions: &mut Vec<AppAction>,
 ) {
     if !modal.open {
@@ -864,14 +876,19 @@ pub fn render_settings_modal(
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-        .fixed_size(Vec2::new(436.0, 475.0))
+        .fixed_size(Vec2::new(456.0, 565.0))
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
 
             section_heading(ui, "Appearance", &current_theme);
+            ui.label(
+                RichText::new("Color Palette")
+                    .size(11.0)
+                    .color(current_theme.fg_muted),
+            );
             egui::ScrollArea::vertical()
                 .id_salt("ams_settings_theme_scroll")
-                .max_height(210.0)
+                .max_height(152.0)
                 .show(ui, |ui| {
                     egui::Grid::new("ams_settings_theme_grid")
                         .num_columns(2)
@@ -887,6 +904,27 @@ pub fn render_settings_modal(
                                 }
                             }
                         });
+                });
+
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Icon Pack")
+                    .size(11.0)
+                    .color(current_theme.fg_muted),
+            );
+            egui::Grid::new("ams_settings_icon_pack_grid")
+                .num_columns(2)
+                .spacing([8.0, 6.0])
+                .show(ui, |ui| {
+                    for (i, pack) in IconPack::ALL.into_iter().enumerate() {
+                        let selected = settings.icon_pack == pack;
+                        if icon_pack_card(ui, pack, selected, &current_theme, atlas).clicked() {
+                            actions.push(AppAction::SwitchIconPack(pack));
+                        }
+                        if i % 2 == 1 {
+                            ui.end_row();
+                        }
+                    }
                 });
 
             ui.add_space(2.0);
@@ -966,13 +1004,13 @@ fn section_heading(ui: &mut Ui, title: &str, theme: &AppTheme) {
     });
 }
 
-fn theme_swatch_card(
+fn paint_selectable_card_chrome(
     ui: &mut Ui,
-    th: ThemeName,
+    size: Vec2,
     selected: bool,
     current_theme: &AppTheme,
-) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(175.0, 36.0), Sense::click());
+) -> (Rect, Response) {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let hovered = response.hovered();
     let painter = ui.painter();
 
@@ -1002,6 +1040,18 @@ fn theme_swatch_card(
         );
         painter.rect_filled(stripe, CornerRadius::same(1), current_theme.accent);
     }
+    (rect, response)
+}
+
+fn theme_swatch_card(
+    ui: &mut Ui,
+    th: ThemeName,
+    selected: bool,
+    current_theme: &AppTheme,
+) -> Response {
+    let (rect, response) =
+        paint_selectable_card_chrome(ui, Vec2::new(200.0, 34.0), selected, current_theme);
+    let painter = ui.painter();
 
     let preview = AppTheme::from_name(th);
     let swatch_size = 10.0;
@@ -1033,6 +1083,52 @@ fn theme_swatch_card(
             current_theme.fg_primary.gamma_multiply(0.92)
         },
     );
+
+    response.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn icon_pack_card(
+    ui: &mut Ui,
+    pack: IconPack,
+    selected: bool,
+    current_theme: &AppTheme,
+    atlas: &PixelIconAtlas,
+) -> Response {
+    let (rect, response) =
+        paint_selectable_card_chrome(ui, Vec2::new(200.0, 46.0), selected, current_theme);
+    let painter = ui.painter();
+
+    painter.text(
+        Pos2::new(rect.left() + 10.0, rect.top() + 11.0),
+        Align2::LEFT_CENTER,
+        pack.label(),
+        FontId::proportional(11.5),
+        if selected {
+            current_theme.fg_primary
+        } else {
+            current_theme.fg_primary.gamma_multiply(0.92)
+        },
+    );
+
+    let strip_rect = Rect::from_min_size(
+        Pos2::new(rect.left() + 9.0, rect.top() + 20.0),
+        Vec2::new(100.0, 21.0),
+    );
+    painter.rect_filled(strip_rect, CornerRadius::same(2), current_theme.bg_ribbon);
+    painter.rect_stroke(
+        strip_rect,
+        CornerRadius::same(2),
+        Stroke::new(1.0, current_theme.border),
+        StrokeKind::Inside,
+    );
+
+    let mut ix = strip_rect.left() + 6.0;
+    let iy = strip_rect.center().y - 8.0;
+    for &icon in &PixelIconAtlas::PREVIEW_ICONS {
+        let icon_rect = Rect::from_min_size(Pos2::new(ix, iy), Vec2::splat(16.0));
+        atlas.paint_preview(painter, pack, icon, icon_rect);
+        ix += 22.0;
+    }
 
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
@@ -1460,6 +1556,12 @@ mod tests {
                     && i.label == format!("Theme: {}", th.label())
             }));
         }
+        for pack in IconPack::ALL {
+            assert!(items.iter().any(|i| {
+                matches!(&i.action, AppAction::SwitchIconPack(p) if *p == pack)
+                    && i.label == format!("Icons: {}", pack.label())
+            }));
+        }
 
         let filtered = filter_palette_items(build_palette_items(&manager, &shells), "split");
         assert!(filtered.len() >= 2);
@@ -1546,6 +1648,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut atlas = PixelIconAtlas::default();
         atlas.ensure_loaded(&ctx);
+        atlas.ensure_previews_loaded(&ctx);
         let theme = AppTheme::moba_graphite();
         theme.apply_egui_visuals(&ctx);
         let manager = SessionManager::new(SessionStore::default(), AppSettings::default());
@@ -1584,7 +1687,13 @@ mod tests {
                 &theme,
                 &mut actions,
             );
-            render_settings_modal(ui.ctx(), &mut settings_modal, &manager, &mut actions);
+            render_settings_modal(
+                ui.ctx(),
+                &mut settings_modal,
+                &manager,
+                &atlas,
+                &mut actions,
+            );
             render_session_editor_modal(
                 ui.ctx(),
                 &atlas,

@@ -80,6 +80,52 @@ impl ThemeName {
     ];
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum IconPack {
+    #[default]
+    Win2kClassic,
+    IsoBeos,
+    IndieAseprite,
+    Pc98Hardware,
+    CrtDither,
+}
+
+impl IconPack {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Win2kClassic => "Win2K Classic",
+            Self::IsoBeos => "Isometric BeOS",
+            Self::IndieAseprite => "Indie Aseprite",
+            Self::Pc98Hardware => "PC-98 Enamel",
+            Self::CrtDither => "CRT Dither",
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Win2kClassic => "win2k",
+            Self::IsoBeos => "iso_beos",
+            Self::IndieAseprite => "indie_aseprite",
+            Self::Pc98Hardware => "pc98_hardware",
+            Self::CrtDither => "crt_dither",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|&p| p == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+
+    pub const ALL: [IconPack; 5] = [
+        Self::Win2kClassic,
+        Self::IsoBeos,
+        Self::IndieAseprite,
+        Self::Pc98Hardware,
+        Self::CrtDither,
+    ];
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedSession {
     pub id: String,
@@ -266,6 +312,8 @@ impl SessionStore {
 #[serde(default)]
 pub struct AppSettings {
     pub theme: ThemeName,
+    #[serde(default)]
+    pub icon_pack: IconPack,
     pub font_size: f32,
     pub font_family: String,
     pub scrollback_lines: usize,
@@ -285,6 +333,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme: ThemeName::MobaGraphite,
+            icon_pack: IconPack::Win2kClassic,
             font_size: 14.0,
             font_family: "Cascadia Mono".to_string(),
             scrollback_lines: 10_000,
