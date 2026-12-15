@@ -1,0 +1,1127 @@
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use parking_lot::{Mutex, RwLock};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Notify, broadcast};
+use uuid::Uuid;
+
+use crate::ansi::strip_ansi;
+use crate::output_ring::{OutputRing, OutputSlice};
+use crate::sftp::SftpClient;
+use crate::storage::{AppSettings, AuthMethod, SavedProtocol, SavedSession, SessionStore};
+use crate::terminal::{ScreenSnapshot, TerminalState, WakeupHook};
+
+pub type SessionId = String;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShellType {
+    PowerShell,
+    Pwsh,
+    Cmd,
+    Wsl(String),
+    Bash,
+    PosixSsh,
+}
+
+impl ShellType {
+    pub fn display_name(&self) -> String {
+        match self {
+            Self::PowerShell => "Windows PowerShell".to_string(),
+            Self::Pwsh => "PowerShell 7".to_string(),
+            Self::Cmd => "Command Prompt".to_string(),
+            Self::Wsl(distro) => format!("WSL ({distro})"),
+            Self::Bash => "Git Bash".to_string(),
+            Self::PosixSsh => "SSH".to_string(),
+        }
+    }
+
+    pub fn from_shell_hint(hint: Option<&str>) -> Self {
+        let Some(h) = hint else {
+            return Self::PowerShell;
+        };
+        let lower = h.trim().to_ascii_lowercase();
+        if lower == "cmd" || lower.ends_with("cmd.exe") {
+            Self::Cmd
+        } else if lower == "pwsh" || lower.ends_with("pwsh.exe") {
+            Self::Pwsh
+        } else if lower == "bash" || lower.contains("git") {
+            Self::Bash
+        } else if let Some(rest) = lower.strip_prefix("wsl:") {
+            Self::Wsl(rest.trim().to_string())
+        } else if lower == "wsl" {
+            Self::Wsl("default".to_string())
+        } else {
+            Self::PowerShell
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DetectedShell {
+    pub id: String,
+    pub label: String,
+    pub shell_type: ShellType,
+    pub command: String,
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SessionKind {
+    Local {
+        shell: ShellType,
+        command: String,
+        cwd: Option<String>,
+    },
+    Ssh {
+        host: String,
+        port: u16,
+        username: String,
+        saved_id: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", content = "detail", rename_all = "snake_case")]
+pub enum SessionStatus {
+    Connecting,
+    Connected,
+    Exited(Option<i32>),
+    Error(String),
+}
+
+impl SessionStatus {
+    pub fn is_alive(&self) -> bool {
+        matches!(self, Self::Connecting | Self::Connected)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub id: SessionId,
+    pub title: String,
+    pub kind: SessionKind,
+    pub shell_type: ShellType,
+    pub status: SessionStatus,
+    pub cols: u16,
+    pub rows: u16,
+    pub output_seq: u64,
+    pub has_sftp: bool,
+    pub ai_active_recently: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenLocalRequest {
+    pub shell: Option<String>,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub cwd: Option<String>,
+    pub cols: Option<u16>,
+    pub rows: Option<u16>,
+    pub title: Option<String>,
+}
+
+impl Default for OpenLocalRequest {
+    fn default() -> Self {
+        Self {
+            shell: None,
+            command: None,
+            args: Vec::new(),
+            cwd: None,
+            cols: Some(120),
+            rows: Some(36),
+            title: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenSshRequest {
+    pub saved_id: Option<String>,
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub key_path: Option<String>,
+    pub passphrase: Option<String>,
+    pub auth_method: Option<AuthMethod>,
+    pub cols: Option<u16>,
+    pub rows: Option<u16>,
+    pub title: Option<String>,
+    pub strict_host_key: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandResult {
+    pub command: String,
+    pub output: String,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub truncated: bool,
+    pub duration_ms: u64,
+    pub next_seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WaitResult {
+    pub matched: bool,
+    pub timed_out: bool,
+    pub text: String,
+    pub next_seq: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentPermissionMode {
+    #[default]
+    FullAccess,
+    ReadOnly,
+    Paused,
+}
+
+impl AgentPermissionMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FullAccess => "Full Access",
+            Self::ReadOnly => "Read Only",
+            Self::Paused => "Paused",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentEvent {
+    pub id: String,
+    pub timestamp: DateTime<Utc>,
+    pub source: String,
+    pub tool: String,
+    pub session_id: Option<String>,
+    pub summary: String,
+    pub allowed: bool,
+}
+
+#[async_trait]
+pub trait SessionTransport: Send + Sync {
+    async fn write(&self, data: &[u8]) -> anyhow::Result<()>;
+    async fn resize(&self, cols: u16, rows: u16) -> anyhow::Result<()>;
+    async fn close(&self) -> anyhow::Result<()>;
+    fn sftp(&self) -> Option<Arc<dyn SftpClient>> {
+        None
+    }
+}
+
+#[async_trait]
+pub trait SessionSpawner: Send + Sync {
+    async fn spawn_local(
+        &self,
+        req: &OpenLocalRequest,
+        session: Arc<SessionHandle>,
+    ) -> anyhow::Result<Arc<dyn SessionTransport>>;
+
+    async fn spawn_ssh(
+        &self,
+        req: &OpenSshRequest,
+        session: Arc<SessionHandle>,
+    ) -> anyhow::Result<Arc<dyn SessionTransport>>;
+
+    fn detect_shells(&self) -> Vec<DetectedShell> {
+        Vec::new()
+    }
+}
+
+pub struct SessionHandle {
+    pub id: SessionId,
+    title: RwLock<String>,
+    pub kind: SessionKind,
+    pub shell_type: ShellType,
+    status: RwLock<SessionStatus>,
+    pub terminal: Arc<TerminalState>,
+    output_ring: Mutex<OutputRing>,
+    output_notify: Arc<Notify>,
+    transport: RwLock<Option<Arc<dyn SessionTransport>>>,
+    last_ai_activity: RwLock<Option<Instant>>,
+    pub created_at: DateTime<Utc>,
+}
+
+impl SessionHandle {
+    pub fn new(
+        id: SessionId,
+        title: String,
+        kind: SessionKind,
+        shell_type: ShellType,
+        cols: u16,
+        rows: u16,
+        scrollback_lines: usize,
+        wakeup_hook: Option<WakeupHook>,
+    ) -> Arc<Self> {
+        let terminal = Arc::new(TerminalState::new(cols, rows, scrollback_lines));
+        terminal.set_wakeup_hook(wakeup_hook);
+        Arc::new(Self {
+            id,
+            title: RwLock::new(title),
+            kind,
+            shell_type,
+            status: RwLock::new(SessionStatus::Connecting),
+            terminal,
+            output_ring: Mutex::new(OutputRing::default()),
+            output_notify: Arc::new(Notify::new()),
+            transport: RwLock::new(None),
+            last_ai_activity: RwLock::new(None),
+            created_at: Utc::now(),
+        })
+    }
+
+    pub fn set_transport(&self, transport: Arc<dyn SessionTransport>) {
+        *self.transport.write() = Some(transport);
+        *self.status.write() = SessionStatus::Connected;
+        self.terminal.bump_dirty();
+    }
+
+    pub fn set_status(&self, status: SessionStatus) {
+        *self.status.write() = status;
+        self.terminal.bump_dirty();
+        self.output_notify.notify_waiters();
+    }
+
+    pub fn status(&self) -> SessionStatus {
+        self.status.read().clone()
+    }
+
+    pub fn set_title(&self, title: impl Into<String>) {
+        *self.title.write() = title.into();
+    }
+
+    pub fn display_title(&self) -> String {
+        let term_title = self.terminal.title();
+        if !term_title.trim().is_empty() {
+            return term_title;
+        }
+        self.title.read().clone()
+    }
+
+    pub fn base_title(&self) -> String {
+        self.title.read().clone()
+    }
+
+    pub fn feed_output(&self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        {
+            let mut ring = self.output_ring.lock();
+            ring.push(bytes);
+        }
+        self.terminal.feed_bytes(bytes);
+        self.output_notify.notify_waiters();
+    }
+
+    pub fn current_seq(&self) -> u64 {
+        self.output_ring.lock().current_seq()
+    }
+
+    pub fn read_output_since(&self, since_seq: u64, max_bytes: usize, strip: bool) -> OutputSlice {
+        self.output_ring.lock().read_since(since_seq, max_bytes, strip)
+    }
+
+    pub fn read_screen(&self, tail_scrollback: usize) -> ScreenSnapshot {
+        self.terminal.snapshot_text(tail_scrollback)
+    }
+
+    pub fn sftp(&self) -> Option<Arc<dyn SftpClient>> {
+        self.transport.read().as_ref().and_then(|t| t.sftp())
+    }
+
+    pub fn touch_ai_activity(&self) {
+        *self.last_ai_activity.write() = Some(Instant::now());
+        self.terminal.bump_dirty();
+    }
+
+    pub fn is_ai_active_recently(&self) -> bool {
+        self.last_ai_activity
+            .read()
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+    }
+
+    pub fn summary(&self) -> SessionSummary {
+        let (cols, rows) = self.terminal.dimensions();
+        SessionSummary {
+            id: self.id.clone(),
+            title: self.display_title(),
+            kind: self.kind.clone(),
+            shell_type: self.shell_type.clone(),
+            status: self.status(),
+            cols,
+            rows,
+            output_seq: self.current_seq(),
+            has_sftp: self.sftp().is_some(),
+            ai_active_recently: self.is_ai_active_recently(),
+            created_at: self.created_at,
+        }
+    }
+
+    pub async fn send_bytes(&self, bytes: &[u8]) -> anyhow::Result<()> {
+        let transport = self
+            .transport
+            .read()
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("Session transport is not connected"))?;
+        transport.write(bytes).await
+    }
+
+    pub async fn send_input(&self, text: &str) -> anyhow::Result<()> {
+        self.send_bytes(text.as_bytes()).await
+    }
+
+    pub async fn send_keys(&self, keys: &[String]) -> anyhow::Result<()> {
+        let bytes = encode_keys(keys);
+        if !bytes.is_empty() {
+            self.send_bytes(&bytes).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn resize(&self, cols: u16, rows: u16) -> anyhow::Result<()> {
+        self.terminal.resize(cols, rows);
+        let transport = self.transport.read().clone();
+        if let Some(t) = transport {
+            t.resize(cols, rows).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn close(&self) -> anyhow::Result<()> {
+        let transport = self.transport.write().take();
+        if let Some(t) = transport {
+            t.close().await?;
+        }
+        self.set_status(SessionStatus::Exited(None));
+        Ok(())
+    }
+
+    /// Executes `command` inside the live interactive shell using non-echoing begin/end sentinel
+    /// wrappers so command output and exit code are extracted deterministically.
+    pub async fn run_command(
+        &self,
+        command: &str,
+        timeout_ms: u64,
+        max_bytes: usize,
+    ) -> anyhow::Result<CommandResult> {
+        let started = Instant::now();
+        let start_seq = self.current_seq();
+        let token = Uuid::new_v4().simple().to_string()[..12].to_string();
+        let start_marker = format!("__AMS_S_{token}__");
+        let end_prefix = format!("__AMS_E_{token}__:");
+
+        let wrapped = build_wrapped_command(&self.shell_type, command, &token);
+        self.send_bytes(wrapped.as_bytes()).await?;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms.max(200));
+        let mut cursor_seq = start_seq;
+        let mut collected = String::new();
+        let mut timed_out = false;
+
+        loop {
+            let slice = self.read_output_since(cursor_seq, 256 * 1024, true);
+            cursor_seq = slice.next_seq;
+            if !slice.text.is_empty() {
+                collected.push_str(&slice.text);
+                if let Some((output, exit_code)) =
+                    extract_marked_output(&collected, &start_marker, &end_prefix)
+                {
+                    let (final_out, truncated) = truncate_utf8_bytes(output, max_bytes);
+                    return Ok(CommandResult {
+                        command: command.to_string(),
+                        output: final_out,
+                        exit_code,
+                        timed_out: false,
+                        truncated,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        next_seq: cursor_seq,
+                    });
+                }
+            }
+
+            if !self.status().is_alive() {
+                break;
+            }
+
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                timed_out = true;
+                break;
+            }
+
+            let remaining = deadline - now;
+            let _ = tokio::time::timeout(remaining.min(Duration::from_millis(250)), self.output_notify.notified()).await;
+        }
+
+        // Drain anything remaining up to current seq
+        let tail_slice = self.read_output_since(cursor_seq, 256 * 1024, true);
+        cursor_seq = tail_slice.next_seq;
+        collected.push_str(&tail_slice.text);
+
+        let (output, exit_code) = extract_marked_output(&collected, &start_marker, &end_prefix)
+            .unwrap_or_else(|| (collected.trim().to_string(), None));
+        let (final_out, truncated) = truncate_utf8_bytes(output, max_bytes);
+
+        Ok(CommandResult {
+            command: command.to_string(),
+            output: final_out,
+            exit_code,
+            timed_out,
+            truncated,
+            duration_ms: started.elapsed().as_millis() as u64,
+            next_seq: cursor_seq,
+        })
+    }
+
+    pub async fn wait_for_output(
+        &self,
+        pattern: Option<&str>,
+        is_regex: bool,
+        idle_ms: Option<u64>,
+        timeout_ms: u64,
+        since_seq: Option<u64>,
+    ) -> anyhow::Result<WaitResult> {
+        let compiled_regex = if is_regex {
+            if let Some(p) = pattern {
+                Some(Regex::new(p)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut cursor_seq = since_seq.unwrap_or_else(|| self.current_seq());
+        let mut accumulated = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms.max(100));
+        let mut last_change = tokio::time::Instant::now();
+
+        loop {
+            let slice = self.read_output_since(cursor_seq, 256 * 1024, true);
+            cursor_seq = slice.next_seq;
+            if !slice.text.is_empty() {
+                accumulated.push_str(&slice.text);
+                last_change = tokio::time::Instant::now();
+            }
+
+            if let Some(ref re) = compiled_regex {
+                if re.is_match(&accumulated) {
+                    return Ok(WaitResult {
+                        matched: true,
+                        timed_out: false,
+                        text: accumulated,
+                        next_seq: cursor_seq,
+                    });
+                }
+            } else if let Some(pat) = pattern {
+                if !pat.is_empty() && accumulated.contains(pat) {
+                    return Ok(WaitResult {
+                        matched: true,
+                        timed_out: false,
+                        text: accumulated,
+                        next_seq: cursor_seq,
+                    });
+                }
+            } else if let Some(idle) = idle_ms
+                && !accumulated.is_empty()
+                && last_change.elapsed() >= Duration::from_millis(idle)
+            {
+                return Ok(WaitResult {
+                    matched: true,
+                    timed_out: false,
+                    text: accumulated,
+                    next_seq: cursor_seq,
+                });
+            }
+
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Ok(WaitResult {
+                    matched: false,
+                    timed_out: true,
+                    text: accumulated,
+                    next_seq: cursor_seq,
+                });
+            }
+
+            let mut step = (deadline - now).min(Duration::from_millis(150));
+            if let Some(idle) = idle_ms {
+                step = step.min(Duration::from_millis(idle.max(20)));
+            }
+            let _ = tokio::time::timeout(step, self.output_notify.notified()).await;
+        }
+    }
+}
+
+pub fn build_wrapped_command(shell: &ShellType, command: &str, token: &str) -> String {
+    let cmd = command.trim_end_matches(['\r', '\n']);
+    match shell {
+        ShellType::PowerShell | ShellType::Pwsh => {
+            format!(
+                "Write-Output ('__AMS_S_' + '{token}__'); $global:LASTEXITCODE = 0; $__ams_ec = 0; try {{ {cmd}; if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ $__ams_ec = [int]$LASTEXITCODE }} elseif (-not $?) {{ $__ams_ec = 1 }} }} catch {{ Write-Error $_; $__ams_ec = 1 }}; Write-Output ('__AMS_E_' + '{token}__:' + $__ams_ec)\r\n"
+            )
+        }
+        ShellType::Cmd => {
+            // `^` escapes the token in the echoed command line so the echo line never matches the rendered marker,
+            // while `call echo ...:%errorlevel%` expands `%errorlevel%` after the command runs.
+            format!(
+                "echo __AMS_^S_{token}__ & ({cmd}) & call echo __AMS_^E_{token}__:%errorlevel%\r\n"
+            )
+        }
+        ShellType::Wsl(_) | ShellType::Bash | ShellType::PosixSsh => {
+            format!(
+                "printf '\\n__AMS_S_%s__\\n' '{token}'; {cmd}; printf '\\n__AMS_E_%s__:%d\\n' '{token}' $?\n"
+            )
+        }
+    }
+}
+
+pub fn extract_marked_output(
+    raw_clean: &str,
+    start_marker: &str,
+    end_prefix: &str,
+) -> Option<(String, Option<i32>)> {
+    let lines: Vec<&str> = raw_clean.lines().collect();
+    let mut start_line_idx = None;
+    for (i, line) in lines.iter().enumerate() {
+        if line.trim() == start_marker {
+            start_line_idx = Some(i);
+            break;
+        }
+    }
+    let start_idx = start_line_idx?;
+
+    let mut end_line_idx = None;
+    let mut exit_code = None;
+    for (j, line) in lines.iter().enumerate().skip(start_idx + 1) {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix(end_prefix) {
+            end_line_idx = Some(j);
+            exit_code = rest.trim().parse::<i32>().ok();
+            break;
+        }
+    }
+    let end_idx = end_line_idx?;
+
+    let mut body = lines[(start_idx + 1)..end_idx].join("\n");
+    body = body.trim().to_string();
+    Some((body, exit_code))
+}
+
+fn truncate_utf8_bytes(s: String, max_bytes: usize) -> (String, bool) {
+    if s.len() <= max_bytes {
+        return (s, false);
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    (s[..cut].to_string(), true)
+}
+
+pub fn encode_keys(keys: &[String]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for key in keys {
+        let lower = key.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "enter" | "return" | "cr" => out.push(b'\r'),
+            "lf" => out.push(b'\n'),
+            "tab" => out.push(b'\t'),
+            "shift+tab" | "backtab" => out.extend_from_slice(b"\x1b[Z"),
+            "esc" | "escape" => out.push(0x1B),
+            "backspace" | "bs" => out.push(0x7F),
+            "space" => out.push(b' '),
+            "up" => out.extend_from_slice(b"\x1b[A"),
+            "down" => out.extend_from_slice(b"\x1b[B"),
+            "right" => out.extend_from_slice(b"\x1b[C"),
+            "left" => out.extend_from_slice(b"\x1b[D"),
+            "home" => out.extend_from_slice(b"\x1b[H"),
+            "end" => out.extend_from_slice(b"\x1b[F"),
+            "insert" => out.extend_from_slice(b"\x1b[2~"),
+            "delete" | "del" => out.extend_from_slice(b"\x1b[3~"),
+            "pgup" | "pageup" => out.extend_from_slice(b"\x1b[5~"),
+            "pgdn" | "pagedown" => out.extend_from_slice(b"\x1b[6~"),
+            "f1" => out.extend_from_slice(b"\x1bOP"),
+            "f2" => out.extend_from_slice(b"\x1bOQ"),
+            "f3" => out.extend_from_slice(b"\x1bOR"),
+            "f4" => out.extend_from_slice(b"\x1bOS"),
+            "f5" => out.extend_from_slice(b"\x1b[15~"),
+            "f6" => out.extend_from_slice(b"\x1b[17~"),
+            "f7" => out.extend_from_slice(b"\x1b[18~"),
+            "f8" => out.extend_from_slice(b"\x1b[19~"),
+            "f9" => out.extend_from_slice(b"\x1b[20~"),
+            "f10" => out.extend_from_slice(b"\x1b[21~"),
+            "f11" => out.extend_from_slice(b"\x1b[23~"),
+            "f12" => out.extend_from_slice(b"\x1b[24~"),
+            _ if lower.starts_with("ctrl+") || lower.starts_with("c-") => {
+                let rest = lower
+                    .strip_prefix("ctrl+")
+                    .or_else(|| lower.strip_prefix("c-"))
+                    .unwrap_or("");
+                if let Some(ch) = rest.chars().next() {
+                    let b = ch.to_ascii_lowercase() as u8;
+                    if b.is_ascii_lowercase() {
+                        out.push(b - b'a' + 1);
+                    } else if b == b'[' {
+                        out.push(0x1B);
+                    } else if b == b'\\' {
+                        out.push(0x1C);
+                    } else if b == b']' {
+                        out.push(0x1D);
+                    }
+                }
+            }
+            _ if lower.starts_with("alt+") || lower.starts_with("m-") => {
+                let rest = key
+                    .trim()
+                    .get(4..)
+                    .or_else(|| key.trim().get(2..))
+                    .unwrap_or("");
+                out.push(0x1B);
+                out.extend_from_slice(rest.as_bytes());
+            }
+            _ => {
+                out.extend_from_slice(key.as_bytes());
+            }
+        }
+    }
+    out
+}
+
+pub struct SessionManager {
+    sessions: RwLock<Vec<Arc<SessionHandle>>>,
+    saved_store: RwLock<SessionStore>,
+    settings: RwLock<AppSettings>,
+    spawner: RwLock<Option<Arc<dyn SessionSpawner>>>,
+    permission_mode: RwLock<AgentPermissionMode>,
+    agent_events: RwLock<VecDeque<AgentEvent>>,
+    event_tx: broadcast::Sender<AgentEvent>,
+    ui_wakeup: RwLock<Option<WakeupHook>>,
+    active_session_id: RwLock<Option<SessionId>>,
+}
+
+impl SessionManager {
+    pub fn new(saved_store: SessionStore, settings: AppSettings) -> Arc<Self> {
+        let (event_tx, _) = broadcast::channel(256);
+        Arc::new(Self {
+            sessions: RwLock::new(Vec::new()),
+            saved_store: RwLock::new(saved_store),
+            settings: RwLock::new(settings),
+            spawner: RwLock::new(None),
+            permission_mode: RwLock::new(AgentPermissionMode::FullAccess),
+            agent_events: RwLock::new(VecDeque::with_capacity(200)),
+            event_tx,
+            ui_wakeup: RwLock::new(None),
+            active_session_id: RwLock::new(None),
+        })
+    }
+
+    pub fn load_default() -> Arc<Self> {
+        Self::new(SessionStore::load_default(), AppSettings::load_default())
+    }
+
+    pub fn set_spawner(&self, spawner: Arc<dyn SessionSpawner>) {
+        *self.spawner.write() = Some(spawner);
+    }
+
+    pub fn set_ui_wakeup(&self, hook: WakeupHook) {
+        *self.ui_wakeup.write() = Some(hook.clone());
+        for s in self.sessions.read().iter() {
+            s.terminal.set_wakeup_hook(Some(hook.clone()));
+        }
+    }
+
+    pub fn wakeup_ui(&self) {
+        if let Some(hook) = self.ui_wakeup.read().as_ref() {
+            hook();
+        }
+    }
+
+    pub fn detect_shells(&self) -> Vec<DetectedShell> {
+        self.spawner
+            .read()
+            .as_ref()
+            .map(|s| s.detect_shells())
+            .unwrap_or_default()
+    }
+
+    pub fn list_sessions(&self) -> Vec<SessionSummary> {
+        self.sessions.read().iter().map(|s| s.summary()).collect()
+    }
+
+    pub fn get_session(&self, id: &str) -> Option<Arc<SessionHandle>> {
+        self.sessions.read().iter().find(|s| s.id == id).cloned()
+    }
+
+    pub fn active_session_id(&self) -> Option<SessionId> {
+        self.active_session_id.read().clone()
+    }
+
+    pub fn set_active_session_id(&self, id: Option<SessionId>) {
+        *self.active_session_id.write() = id;
+    }
+
+    pub fn saved_sessions(&self) -> Vec<SavedSession> {
+        self.saved_store.read().sessions.clone()
+    }
+
+    pub fn get_saved_session(&self, id: &str) -> Option<SavedSession> {
+        self.saved_store
+            .read()
+            .sessions
+            .iter()
+            .find(|s| s.id == id)
+            .cloned()
+    }
+
+    pub fn upsert_saved_session(&self, session: SavedSession) -> anyhow::Result<()> {
+        let mut store = self.saved_store.write();
+        store.upsert(session);
+        store.save_default()
+    }
+
+    pub fn delete_saved_session(&self, id: &str) -> anyhow::Result<bool> {
+        let mut store = self.saved_store.write();
+        let removed = store.remove(id);
+        if removed {
+            store.save_default()?;
+        }
+        Ok(removed)
+    }
+
+    pub fn merge_imported_saved(&self, imported: Vec<SavedSession>) -> anyhow::Result<usize> {
+        let mut store = self.saved_store.write();
+        let added = store.merge_imported(imported);
+        if added > 0 {
+            store.save_default()?;
+        }
+        Ok(added)
+    }
+
+    pub fn settings(&self) -> AppSettings {
+        self.settings.read().clone()
+    }
+
+    pub fn update_settings<F: FnOnce(&mut AppSettings)>(&self, f: F) {
+        let mut s = self.settings.write();
+        f(&mut s);
+        let _ = s.save_default();
+        self.wakeup_ui();
+    }
+
+    pub fn permission_mode(&self) -> AgentPermissionMode {
+        *self.permission_mode.read()
+    }
+
+    pub fn set_permission_mode(&self, mode: AgentPermissionMode) {
+        *self.permission_mode.write() = mode;
+        self.wakeup_ui();
+    }
+
+    pub fn check_agent_permission(&self, is_write: bool) -> Result<(), String> {
+        match *self.permission_mode.read() {
+            AgentPermissionMode::FullAccess => Ok(()),
+            AgentPermissionMode::ReadOnly => {
+                if is_write {
+                    Err("AI permission mode is set to Read Only (write/exec blocked)".to_string())
+                } else {
+                    Ok(())
+                }
+            }
+            AgentPermissionMode::Paused => Err("AI agent access is Paused by the user".to_string()),
+        }
+    }
+
+    pub fn record_agent_event(
+        &self,
+        source: impl Into<String>,
+        tool: impl Into<String>,
+        session_id: Option<String>,
+        summary: impl Into<String>,
+        allowed: bool,
+    ) -> AgentEvent {
+        let ev = AgentEvent {
+            id: Uuid::new_v4().simple().to_string()[..10].to_string(),
+            timestamp: Utc::now(),
+            source: source.into(),
+            tool: tool.into(),
+            session_id: session_id.clone(),
+            summary: summary.into(),
+            allowed,
+        };
+        if let Some(ref sid) = session_id
+            && let Some(sess) = self.get_session(sid)
+        {
+            sess.touch_ai_activity();
+        }
+        {
+            let mut log = self.agent_events.write();
+            if log.len() >= 200 {
+                log.pop_front();
+            }
+            log.push_back(ev.clone());
+        }
+        let _ = self.event_tx.send(ev.clone());
+        self.wakeup_ui();
+        ev
+    }
+
+    pub fn recent_agent_events(&self) -> Vec<AgentEvent> {
+        self.agent_events.read().iter().cloned().collect()
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<AgentEvent> {
+        self.event_tx.subscribe()
+    }
+
+    pub async fn open_local(&self, req: OpenLocalRequest) -> anyhow::Result<Arc<SessionHandle>> {
+        let spawner = self
+            .spawner
+            .read()
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("No SessionSpawner registered"))?;
+
+        let cols = req.cols.unwrap_or(120);
+        let rows = req.rows.unwrap_or(36);
+        let scrollback = self.settings.read().scrollback_lines;
+        let shell_type = ShellType::from_shell_hint(req.shell.as_deref());
+        let title = req
+            .title
+            .clone()
+            .unwrap_or_else(|| shell_type.display_name());
+        let cmd_desc = req
+            .command
+            .clone()
+            .or_else(|| req.shell.clone())
+            .unwrap_or_else(|| "powershell.exe".to_string());
+
+        let id = format!("loc-{}", &Uuid::new_v4().simple().to_string()[..6]);
+        let handle = SessionHandle::new(
+            id.clone(),
+            title,
+            SessionKind::Local {
+                shell: shell_type.clone(),
+                command: cmd_desc,
+                cwd: req.cwd.clone(),
+            },
+            shell_type,
+            cols,
+            rows,
+            scrollback,
+            self.ui_wakeup.read().clone(),
+        );
+
+        self.sessions.write().push(handle.clone());
+        if self.active_session_id.read().is_none() {
+            *self.active_session_id.write() = Some(id.clone());
+        }
+
+        match spawner.spawn_local(&req, handle.clone()).await {
+            Ok(transport) => {
+                handle.set_transport(transport);
+                self.wakeup_ui();
+                Ok(handle)
+            }
+            Err(e) => {
+                handle.set_status(SessionStatus::Error(e.to_string()));
+                self.sessions.write().retain(|s| s.id != id);
+                Err(e)
+            }
+        }
+    }
+
+    pub async fn open_ssh(&self, mut req: OpenSshRequest) -> anyhow::Result<Arc<SessionHandle>> {
+        let spawner = self
+            .spawner
+            .read()
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("No SessionSpawner registered"))?;
+
+        // Resolve saved session details if saved_id was passed
+        let mut startup_command = None;
+        if let Some(ref saved_id) = req.saved_id {
+            let saved = self
+                .get_saved_session(saved_id)
+                .ok_or_else(|| anyhow::anyhow!("Saved session '{saved_id}' not found"))?;
+            if saved.protocol != SavedProtocol::Ssh {
+                anyhow::bail!("Saved session '{saved_id}' is not an SSH profile");
+            }
+            if req.host.is_none() {
+                req.host = Some(saved.host.clone());
+            }
+            if req.port.is_none() {
+                req.port = Some(saved.port);
+            }
+            if req.username.is_none() {
+                req.username = Some(saved.username.clone());
+            }
+            if req.auth_method.is_none() {
+                req.auth_method = Some(saved.auth_method);
+            }
+            if req.key_path.is_none() {
+                req.key_path = saved.key_path.clone();
+            }
+            if req.title.is_none() {
+                req.title = Some(saved.name.clone());
+            }
+            if req.password.is_none() {
+                req.password = crate::storage::CredentialVault::get_secret(&saved.id);
+            }
+            startup_command = saved.startup_command.clone();
+        }
+
+        let host = req
+            .host
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| anyhow::anyhow!("SSH host is required"))?;
+        let port = req.port.unwrap_or(22);
+        let username = req
+            .username
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "root".to_string());
+        let title = req
+            .title
+            .clone()
+            .unwrap_or_else(|| format!("{username}@{host}"));
+
+        let cols = req.cols.unwrap_or(120);
+        let rows = req.rows.unwrap_or(36);
+        let scrollback = self.settings.read().scrollback_lines;
+        let id = format!("ssh-{}", &Uuid::new_v4().simple().to_string()[..6]);
+
+        let handle = SessionHandle::new(
+            id.clone(),
+            title,
+            SessionKind::Ssh {
+                host,
+                port,
+                username,
+                saved_id: req.saved_id.clone(),
+            },
+            ShellType::PosixSsh,
+            cols,
+            rows,
+            scrollback,
+            self.ui_wakeup.read().clone(),
+        );
+
+        self.sessions.write().push(handle.clone());
+        if self.active_session_id.read().is_none() {
+            *self.active_session_id.write() = Some(id.clone());
+        }
+
+        match spawner.spawn_ssh(&req, handle.clone()).await {
+            Ok(transport) => {
+                handle.set_transport(transport);
+                if let Some(cmd) = startup_command
+                    && !cmd.trim().is_empty()
+                {
+                    let line = format!("{cmd}\n");
+                    let _ = handle.send_input(&line).await;
+                }
+                self.wakeup_ui();
+                Ok(handle)
+            }
+            Err(e) => {
+                handle.set_status(SessionStatus::Error(e.to_string()));
+                self.wakeup_ui();
+                Err(e)
+            }
+        }
+    }
+
+    pub async fn close_session(&self, id: &str) -> anyhow::Result<bool> {
+        let removed = {
+            let mut list = self.sessions.write();
+            if let Some(pos) = list.iter().position(|s| s.id == id) {
+                Some(list.remove(pos))
+            } else {
+                None
+            }
+        };
+        if let Some(sess) = removed {
+            let _ = sess.close().await;
+            let mut active = self.active_session_id.write();
+            if active.as_deref() == Some(id) {
+                *active = self.sessions.read().first().map(|s| s.id.clone());
+            }
+            drop(active);
+            self.wakeup_ui();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub async fn close_all_sessions(&self) {
+        let list = {
+            let mut guard = self.sessions.write();
+            std::mem::take(&mut *guard)
+        };
+        for sess in list {
+            let _ = sess.close().await;
+        }
+    }
+}
+
+pub fn strip_ansi_clean(s: &str) -> String {
+    strip_ansi(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_special_keys_and_ctrl_combos() {
+        let keys = vec![
+            "Ctrl+C".to_string(),
+            "Enter".to_string(),
+            "Up".to_string(),
+            "Alt+x".to_string(),
+        ];
+        assert_eq!(encode_keys(&keys), b"\x03\r\x1b[A\x1bx");
+    }
+
+    #[test]
+    fn extracts_marked_output_cleanly_ignoring_echo() {
+        let token = "abc123def456";
+        let start = format!("__AMS_S_{token}__");
+        let end_pref = format!("__AMS_E_{token}__:");
+
+        // Simulated PowerShell echoed line followed by real markers
+        let simulated = format!(
+            "PS C:\\> Write-Output ('__AMS_S_' + '{token}__'); echo hi; Write-Output ('__AMS_E_' + '{token}__:' + 0)\n\
+             __AMS_S_{token}__\n\
+             hi\n\
+             line2\n\
+             __AMS_E_{token}__:0\n\
+             PS C:\\> "
+        );
+        let (out, code) = extract_marked_output(&simulated, &start, &end_pref).unwrap();
+        assert_eq!(out, "hi\nline2");
+        assert_eq!(code, Some(0));
+    }
+
+    #[test]
+    fn permission_mode_blocks_writes_when_readonly_or_paused() {
+        let mgr = SessionManager::new(SessionStore::default(), AppSettings::default());
+        assert!(mgr.check_agent_permission(true).is_ok());
+        mgr.set_permission_mode(AgentPermissionMode::ReadOnly);
+        assert!(mgr.check_agent_permission(false).is_ok());
+        assert!(mgr.check_agent_permission(true).is_err());
+        mgr.set_permission_mode(AgentPermissionMode::Paused);
+        assert!(mgr.check_agent_permission(false).is_err());
+    }
+}

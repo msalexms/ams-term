@@ -1,0 +1,504 @@
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Utc};
+use directories::ProjectDirs;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedProtocol {
+    #[default]
+    Ssh,
+    Local,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMethod {
+    #[default]
+    Auto,
+    Password,
+    KeyFile,
+    Agent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeName {
+    #[default]
+    Obsidian,
+    TokyoNight,
+    MobaDark,
+    PaperLight,
+}
+
+impl ThemeName {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Obsidian => "Obsidian",
+            Self::TokyoNight => "Tokyo Night",
+            Self::MobaDark => "Moba Minimal Dark",
+            Self::PaperLight => "Paper Light",
+        }
+    }
+
+    pub const ALL: [ThemeName; 4] = [
+        Self::Obsidian,
+        Self::TokyoNight,
+        Self::MobaDark,
+        Self::PaperLight,
+    ];
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedSession {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub folder: String,
+    #[serde(default)]
+    pub protocol: SavedProtocol,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default = "default_ssh_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub auth_method: AuthMethod,
+    #[serde(default)]
+    pub key_path: Option<String>,
+    #[serde(default)]
+    pub shell: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub startup_command: Option<String>,
+    #[serde(default = "Utc::now")]
+    pub created_at: DateTime<Utc>,
+}
+
+fn default_ssh_port() -> u16 {
+    22
+}
+
+impl SavedSession {
+    pub fn new_ssh(
+        name: impl Into<String>,
+        host: impl Into<String>,
+        port: u16,
+        username: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: short_id(),
+            name: name.into(),
+            folder: String::new(),
+            protocol: SavedProtocol::Ssh,
+            host: host.into(),
+            port,
+            username: username.into(),
+            auth_method: AuthMethod::Auto,
+            key_path: None,
+            shell: None,
+            cwd: None,
+            tags: Vec::new(),
+            startup_command: None,
+            created_at: Utc::now(),
+        }
+    }
+
+    pub fn new_local(name: impl Into<String>, shell: impl Into<String>) -> Self {
+        Self {
+            id: short_id(),
+            name: name.into(),
+            folder: "Local".to_string(),
+            protocol: SavedProtocol::Local,
+            host: "localhost".to_string(),
+            port: 0,
+            username: String::new(),
+            auth_method: AuthMethod::Auto,
+            key_path: None,
+            shell: Some(shell.into()),
+            cwd: None,
+            tags: Vec::new(),
+            startup_command: None,
+            created_at: Utc::now(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SessionStore {
+    #[serde(default)]
+    pub sessions: Vec<SavedSession>,
+}
+
+impl SessionStore {
+    pub fn load_default() -> Self {
+        let Some(path) = sessions_file_path() else {
+            return Self::default();
+        };
+        Self::load_from_path(&path).unwrap_or_default()
+    }
+
+    pub fn save_default(&self) -> anyhow::Result<()> {
+        let Some(path) = sessions_file_path() else {
+            anyhow::bail!("Could not resolve configuration directory");
+        };
+        self.save_to_path(&path)
+    }
+
+    pub fn load_from_path(path: &Path) -> anyhow::Result<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let text = std::fs::read_to_string(path)?;
+        let store = toml::from_str(&text)?;
+        Ok(store)
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> anyhow::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let text = toml::to_string_pretty(self)?;
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(tmp, path)?;
+        Ok(())
+    }
+
+    pub fn upsert(&mut self, session: SavedSession) {
+        if let Some(existing) = self.sessions.iter_mut().find(|s| s.id == session.id) {
+            *existing = session;
+        } else {
+            self.sessions.push(session);
+        }
+    }
+
+    pub fn remove(&mut self, id: &str) -> bool {
+        let before = self.sessions.len();
+        self.sessions.retain(|s| s.id != id);
+        self.sessions.len() != before
+    }
+
+    /// Merges parsed SSH hosts into the store, skipping duplicates by (host, port, username) or name.
+    pub fn merge_imported(&mut self, imported: Vec<SavedSession>) -> usize {
+        let mut seen_keys: HashSet<(String, u16, String)> = self
+            .sessions
+            .iter()
+            .filter(|s| s.protocol == SavedProtocol::Ssh)
+            .map(|s| (s.host.to_lowercase(), s.port, s.username.clone()))
+            .collect();
+        let mut seen_names: HashSet<String> = self
+            .sessions
+            .iter()
+            .map(|s| s.name.to_lowercase())
+            .collect();
+
+        let mut added = 0;
+        for entry in imported {
+            let key = (
+                entry.host.to_lowercase(),
+                entry.port,
+                entry.username.clone(),
+            );
+            if seen_keys.contains(&key) || seen_names.contains(&entry.name.to_lowercase()) {
+                continue;
+            }
+            seen_keys.insert(key);
+            seen_names.insert(entry.name.to_lowercase());
+            self.sessions.push(entry);
+            added += 1;
+        }
+        added
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    pub theme: ThemeName,
+    pub font_size: f32,
+    pub font_family: String,
+    pub scrollback_lines: usize,
+    pub agent_port: u16,
+    pub agent_enabled: bool,
+    pub agent_require_token: bool,
+    pub agent_token: String,
+    pub right_click_paste: bool,
+    pub copy_on_select: bool,
+    pub sidebar_visible: bool,
+    pub sidebar_width: f32,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            theme: ThemeName::Obsidian,
+            font_size: 14.0,
+            font_family: "Cascadia Mono".to_string(),
+            scrollback_lines: 10_000,
+            agent_port: 7878,
+            agent_enabled: true,
+            agent_require_token: false,
+            agent_token: Uuid::new_v4().simple().to_string(),
+            right_click_paste: true,
+            copy_on_select: false,
+            sidebar_visible: true,
+            sidebar_width: 268.0,
+        }
+    }
+}
+
+impl AppSettings {
+    pub fn load_default() -> Self {
+        let Some(path) = settings_file_path() else {
+            return Self::default();
+        };
+        if !path.exists() {
+            return Self::default();
+        }
+        std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| toml::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_default(&self) -> anyhow::Result<()> {
+        let Some(path) = settings_file_path() else {
+            anyhow::bail!("Could not resolve configuration directory");
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let text = toml::to_string_pretty(self)?;
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(tmp, path)?;
+        Ok(())
+    }
+}
+
+pub fn config_dir() -> Option<PathBuf> {
+    ProjectDirs::from("com", "amstech", "ams-term").map(|d| d.config_dir().to_path_buf())
+}
+
+pub fn sessions_file_path() -> Option<PathBuf> {
+    config_dir().map(|d| d.join("sessions.toml"))
+}
+
+pub fn settings_file_path() -> Option<PathBuf> {
+    config_dir().map(|d| d.join("settings.toml"))
+}
+
+pub fn known_hosts_file_path() -> Option<PathBuf> {
+    config_dir().map(|d| d.join("known_hosts.toml"))
+}
+
+pub fn short_id() -> String {
+    Uuid::new_v4().simple().to_string()[..10].to_string()
+}
+
+pub fn expand_tilde(path: &str) -> String {
+    let trimmed = path.trim().trim_matches('"');
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+        && let Some(home) = home_dir()
+    {
+        return home.join(rest).to_string_lossy().into_owned();
+    }
+    trimmed.to_string()
+}
+
+pub fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+}
+
+/// Imports non-wildcard Host blocks from `~/.ssh/config`.
+pub fn import_ssh_config() -> anyhow::Result<Vec<SavedSession>> {
+    let Some(home) = home_dir() else {
+        return Ok(Vec::new());
+    };
+    let path = home.join(".ssh").join("config");
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let content = std::fs::read_to_string(&path)?;
+    Ok(import_ssh_config_from_str(&content))
+}
+
+pub fn import_ssh_config_from_str(content: &str) -> Vec<SavedSession> {
+    #[derive(Default)]
+    struct Block {
+        aliases: Vec<String>,
+        hostname: Option<String>,
+        user: Option<String>,
+        port: Option<u16>,
+        identity_file: Option<String>,
+    }
+
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut current: Option<Block> = None;
+
+    for raw_line in content.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (key, val) = if let Some((k, v)) = line.split_once('=') {
+            (k.trim(), v.trim())
+        } else {
+            let mut parts = line.splitn(2, char::is_whitespace);
+            let k = parts.next().unwrap_or("").trim();
+            let v = parts.next().unwrap_or("").trim();
+            (k, v)
+        };
+        if key.is_empty() || val.is_empty() {
+            continue;
+        }
+
+        match key.to_ascii_lowercase().as_str() {
+            "host" => {
+                if let Some(prev) = current.take() {
+                    blocks.push(prev);
+                }
+                let aliases = val
+                    .split_whitespace()
+                    .map(|s| s.trim_matches('"').to_string())
+                    .collect();
+                current = Some(Block {
+                    aliases,
+                    ..Default::default()
+                });
+            }
+            "hostname" => {
+                if let Some(b) = current.as_mut() {
+                    b.hostname = Some(val.trim_matches('"').to_string());
+                }
+            }
+            "user" => {
+                if let Some(b) = current.as_mut() {
+                    b.user = Some(val.trim_matches('"').to_string());
+                }
+            }
+            "port" => {
+                if let Some(b) = current.as_mut()
+                    && let Ok(p) = val.parse::<u16>()
+                {
+                    b.port = Some(p);
+                }
+            }
+            "identityfile" => {
+                if let Some(b) = current.as_mut() && b.identity_file.is_none() {
+                    b.identity_file = Some(expand_tilde(val));
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(prev) = current {
+        blocks.push(prev);
+    }
+
+    let default_user = std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| "root".to_string());
+
+    let mut out = Vec::new();
+    for b in blocks {
+        for alias in &b.aliases {
+            if alias.contains('*') || alias.contains('?') || alias.starts_with('!') {
+                continue;
+            }
+            let host = b.hostname.clone().unwrap_or_else(|| alias.clone());
+            let port = b.port.unwrap_or(22);
+            let username = b.user.clone().unwrap_or_else(|| default_user.clone());
+            let mut s = SavedSession::new_ssh(alias.clone(), host, port, username);
+            s.folder = "SSH Config".to_string();
+            if let Some(ref key) = b.identity_file {
+                s.auth_method = AuthMethod::KeyFile;
+                s.key_path = Some(key.clone());
+            }
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// Thin wrapper over Windows Credential Manager via `keyring`.
+pub struct CredentialVault;
+
+impl CredentialVault {
+    const SERVICE: &'static str = "ams-term";
+
+    pub fn store_secret(key: &str, secret: &str) -> anyhow::Result<()> {
+        let entry = keyring::Entry::new(Self::SERVICE, key)?;
+        entry.set_password(secret)?;
+        Ok(())
+    }
+
+    pub fn get_secret(key: &str) -> Option<String> {
+        let entry = keyring::Entry::new(Self::SERVICE, key).ok()?;
+        entry.get_password().ok()
+    }
+
+    pub fn delete_secret(key: &str) -> anyhow::Result<()> {
+        let entry = keyring::Entry::new(Self::SERVICE, key)?;
+        let _ = entry.delete_credential();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ssh_config_and_skips_wildcards() {
+        let sample = r#"
+Host *
+    ServerAliveInterval 60
+
+Host prod-api
+    HostName 10.0.1.25
+    User ubuntu
+    Port 2222
+    IdentityFile ~/.ssh/id_ed25519
+
+Host staging
+    HostName staging.example.com
+    User deploy
+"#;
+        let parsed = import_ssh_config_from_str(sample);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].name, "prod-api");
+        assert_eq!(parsed[0].host, "10.0.1.25");
+        assert_eq!(parsed[0].port, 2222);
+        assert_eq!(parsed[0].username, "ubuntu");
+        assert_eq!(parsed[0].auth_method, AuthMethod::KeyFile);
+        assert_eq!(parsed[1].name, "staging");
+        assert_eq!(parsed[1].port, 22);
+    }
+
+    #[test]
+    fn session_store_toml_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("ams_core_test_{}", Uuid::new_v4().simple()));
+        let path = dir.join("sessions.toml");
+        let mut store = SessionStore::default();
+        store.upsert(SavedSession::new_ssh("Box", "192.168.1.10", 22, "admin"));
+        store.save_to_path(&path).unwrap();
+
+        let loaded = SessionStore::load_from_path(&path).unwrap();
+        assert_eq!(loaded.sessions.len(), 1);
+        assert_eq!(loaded.sessions[0].host, "192.168.1.10");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

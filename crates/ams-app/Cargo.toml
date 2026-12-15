@@ -1,0 +1,30 @@
+[package]
+name = "ams-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ams-term"
+path = "src/main.rs"
+
+[dependencies]
+ams-core.workspace = true
+ams-pty.workspace = true
+ams-ssh.workspace = true
+ams-agent.workspace = true
+alacritty_terminal.workspace = true
+anyhow.workspace = true
+arboard.workspace = true
+chrono.workspace = true
+eframe.workspace = true
+egui.workspace = true
+parking_lot.workspace = true
+rfd.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winresource.workspace = true
