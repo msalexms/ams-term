@@ -34,6 +34,13 @@ pub enum ThemeName {
     MobaClassic,
     CarbonMono,
     PaperLight,
+    GruvboxRetro,
+    Win2kSteel,
+    ThinkpadCrimson,
+    PhosphorMoss,
+    NordicSlate,
+    WarmParchment,
+    ObsidianCopper,
 }
 
 impl ThemeName {
@@ -43,23 +50,33 @@ impl ThemeName {
             Self::MobaClassic => "Moba Classic",
             Self::CarbonMono => "Carbon Mono",
             Self::PaperLight => "Paper Light",
+            Self::GruvboxRetro => "Gruvbox Retro",
+            Self::Win2kSteel => "Win2K Steel",
+            Self::ThinkpadCrimson => "ThinkPad Crimson",
+            Self::PhosphorMoss => "Phosphor Moss",
+            Self::NordicSlate => "Nordic Slate",
+            Self::WarmParchment => "Warm Parchment",
+            Self::ObsidianCopper => "Obsidian Copper",
         }
     }
 
     pub fn next(self) -> Self {
-        match self {
-            Self::MobaGraphite => Self::MobaClassic,
-            Self::MobaClassic => Self::CarbonMono,
-            Self::CarbonMono => Self::PaperLight,
-            Self::PaperLight => Self::MobaGraphite,
-        }
+        let idx = Self::ALL.iter().position(|&t| t == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
     }
 
-    pub const ALL: [ThemeName; 4] = [
+    pub const ALL: [ThemeName; 11] = [
         Self::MobaGraphite,
         Self::MobaClassic,
         Self::CarbonMono,
         Self::PaperLight,
+        Self::GruvboxRetro,
+        Self::Win2kSteel,
+        Self::ThinkpadCrimson,
+        Self::PhosphorMoss,
+        Self::NordicSlate,
+        Self::WarmParchment,
+        Self::ObsidianCopper,
     ];
 }
 

@@ -1907,18 +1907,72 @@ impl eframe::App for AmsTermApp {
                         });
 
                         ui.separator();
-                        if ui
-                            .selectable_label(
-                                false,
+                        ui.scope(|ui| {
+                            ui.spacing_mut().button_padding = Vec2::new(6.0, 1.0);
+                            let visuals = ui.visuals_mut();
+                            visuals.widgets.inactive.bg_fill = theme.bg_surface;
+                            visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, theme.border);
+                            visuals.widgets.inactive.corner_radius = CornerRadius::same(2);
+                            visuals.widgets.hovered.bg_fill = theme.bg_hover;
+                            visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, theme.accent);
+                            visuals.widgets.hovered.corner_radius = CornerRadius::same(2);
+                            visuals.widgets.active.bg_fill = theme.bg_hover;
+                            visuals.widgets.active.bg_stroke = Stroke::new(1.0, theme.accent);
+                            visuals.widgets.active.corner_radius = CornerRadius::same(2);
+                            let menu_resp = ui.menu_button(
                                 RichText::new(format!("Theme: {}", active_theme_name.label()))
                                     .size(11.0)
                                     .color(theme.fg_muted),
-                            )
-                            .on_hover_text("Click to switch MobaXterm theme")
-                            .clicked()
-                        {
-                            actions.push(AppAction::CycleTheme);
-                        }
+                                |ui| {
+                                    ui.set_min_width(184.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Select Palette ({})",
+                                            ThemeName::ALL.len()
+                                        ))
+                                        .size(10.5)
+                                        .color(theme.fg_muted),
+                                    );
+                                    ui.separator();
+                                    for th in ThemeName::ALL {
+                                        let th_data = AppTheme::from_name(th);
+                                        let is_cur = th == active_theme_name;
+                                        let mut job = egui::text::LayoutJob::default();
+                                        job.append(
+                                            "● ",
+                                            0.0,
+                                            egui::TextFormat::simple(
+                                                egui::FontId::proportional(11.5),
+                                                th_data.accent,
+                                            ),
+                                        );
+                                        job.append(
+                                            th.label(),
+                                            0.0,
+                                            egui::TextFormat::simple(
+                                                egui::FontId::proportional(11.5),
+                                                if is_cur {
+                                                    theme.accent
+                                                } else {
+                                                    theme.fg_primary
+                                                },
+                                            ),
+                                        );
+                                        if ui.selectable_label(is_cur, job).clicked() {
+                                            actions.push(AppAction::SwitchTheme(th));
+                                            ui.close();
+                                        }
+                                    }
+                                },
+                            );
+                            if menu_resp
+                                .response
+                                .on_hover_text("Click to choose palette · Right-click to cycle")
+                                .secondary_clicked()
+                            {
+                                actions.push(AppAction::CycleTheme);
+                            }
+                        });
 
                         ui.separator();
                         if ui.small_button("+").on_hover_text("Zoom In").clicked() {

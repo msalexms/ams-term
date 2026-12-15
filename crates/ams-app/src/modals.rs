@@ -864,24 +864,29 @@ pub fn render_settings_modal(
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-        .fixed_size(Vec2::new(430.0, 430.0))
+        .fixed_size(Vec2::new(436.0, 475.0))
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
 
             section_heading(ui, "Appearance", &current_theme);
-            egui::Grid::new("ams_settings_theme_grid")
-                .num_columns(2)
-                .spacing([8.0, 8.0])
+            egui::ScrollArea::vertical()
+                .id_salt("ams_settings_theme_scroll")
+                .max_height(210.0)
                 .show(ui, |ui| {
-                    for (i, th) in ThemeName::ALL.into_iter().enumerate() {
-                        let selected = settings.theme == th;
-                        if theme_swatch_card(ui, th, selected, &current_theme).clicked() {
-                            actions.push(AppAction::SwitchTheme(th));
-                        }
-                        if i % 2 == 1 {
-                            ui.end_row();
-                        }
-                    }
+                    egui::Grid::new("ams_settings_theme_grid")
+                        .num_columns(2)
+                        .spacing([8.0, 8.0])
+                        .show(ui, |ui| {
+                            for (i, th) in ThemeName::ALL.into_iter().enumerate() {
+                                let selected = settings.theme == th;
+                                if theme_swatch_card(ui, th, selected, &current_theme).clicked() {
+                                    actions.push(AppAction::SwitchTheme(th));
+                                }
+                                if i % 2 == 1 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
                 });
 
             ui.add_space(2.0);

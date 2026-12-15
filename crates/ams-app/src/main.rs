@@ -53,10 +53,31 @@ fn parse_theme_arg() -> Option<ThemeName> {
             && let Some(val) = args.next()
         {
             return match val.to_ascii_lowercase().as_str() {
-                "moba_graphite" | "graphite" | "dark" => Some(ThemeName::MobaGraphite),
-                "moba_classic" | "classic" | "moba" => Some(ThemeName::MobaClassic),
-                "carbon_mono" | "carbon" | "mono" => Some(ThemeName::CarbonMono),
-                "paper_light" | "light" => Some(ThemeName::PaperLight),
+                "moba_graphite" | "moba-graphite" | "graphite" | "dark" => {
+                    Some(ThemeName::MobaGraphite)
+                }
+                "moba_classic" | "moba-classic" | "classic" | "moba" => {
+                    Some(ThemeName::MobaClassic)
+                }
+                "carbon_mono" | "carbon-mono" | "carbon" | "mono" => Some(ThemeName::CarbonMono),
+                "paper_light" | "paper-light" | "light" => Some(ThemeName::PaperLight),
+                "gruvbox_retro" | "gruvbox-retro" | "gruvbox" => Some(ThemeName::GruvboxRetro),
+                "win2k_steel" | "win2k-steel" | "win2k" | "steel" => Some(ThemeName::Win2kSteel),
+                "thinkpad_crimson" | "thinkpad-crimson" | "thinkpad" | "crimson" => {
+                    Some(ThemeName::ThinkpadCrimson)
+                }
+                "phosphor_moss" | "phosphor-moss" | "phosphor" | "moss" => {
+                    Some(ThemeName::PhosphorMoss)
+                }
+                "nordic_slate" | "nordic-slate" | "nordic" | "nord" => {
+                    Some(ThemeName::NordicSlate)
+                }
+                "warm_parchment" | "warm-parchment" | "parchment" => {
+                    Some(ThemeName::WarmParchment)
+                }
+                "obsidian_copper" | "obsidian-copper" | "copper" | "amber" => {
+                    Some(ThemeName::ObsidianCopper)
+                }
                 _ => None,
             };
         }

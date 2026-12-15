@@ -38,6 +38,13 @@ impl AppTheme {
             ThemeName::MobaClassic => Self::moba_classic(),
             ThemeName::CarbonMono => Self::carbon_mono(),
             ThemeName::PaperLight => Self::paper_light(),
+            ThemeName::GruvboxRetro => Self::gruvbox_retro(),
+            ThemeName::Win2kSteel => Self::win2k_steel(),
+            ThemeName::ThinkpadCrimson => Self::thinkpad_crimson(),
+            ThemeName::PhosphorMoss => Self::phosphor_moss(),
+            ThemeName::NordicSlate => Self::nordic_slate(),
+            ThemeName::WarmParchment => Self::warm_parchment(),
+            ThemeName::ObsidianCopper => Self::obsidian_copper(),
         }
     }
 
@@ -317,6 +324,384 @@ impl AppTheme {
         }
         (fg_c, bg_opt)
     }
+
+    fn gruvbox_retro() -> Self {
+        Self::from_spec(ThemeSpec {
+            kind: ThemeName::GruvboxRetro,
+            is_dark_ui: true,
+            is_dark_term: true,
+            bg_ribbon: Color32::from_rgb(0x28, 0x28, 0x28),
+            bg_rail: Color32::from_rgb(0x1D, 0x20, 0x21),
+            bg_panel: Color32::from_rgb(0x24, 0x22, 0x20),
+            bg_surface: Color32::from_rgb(0x32, 0x30, 0x2F),
+            bg_hover: Color32::from_rgb(0x3C, 0x38, 0x36),
+            bg_terminal: Color32::from_rgb(0x18, 0x18, 0x17),
+            tab_active_bg: Color32::from_rgb(0x18, 0x18, 0x17),
+            tab_inactive_bg: Color32::from_rgb(0x24, 0x22, 0x20),
+            fg_primary: Color32::from_rgb(0xEB, 0xDB, 0xB2),
+            fg_muted: Color32::from_rgb(0xA8, 0x99, 0x84),
+            term_fg: Color32::from_rgb(0xEB, 0xDB, 0xB2),
+            term_muted: Color32::from_rgb(0x92, 0x83, 0x74),
+            accent: Color32::from_rgb(0xD7, 0x99, 0x21),
+            accent_secondary: Color32::from_rgb(0x83, 0xA5, 0x98),
+            border: Color32::from_rgb(0x46, 0x40, 0x3B),
+            status_ok: Color32::from_rgb(0x98, 0x97, 0x1A),
+            status_warn: Color32::from_rgb(0xFA, 0xBD, 0x2F),
+            status_err: Color32::from_rgb(0xFB, 0x49, 0x34),
+            cursor_bg: Color32::from_rgb(0xFA, 0xBD, 0x2F),
+            selection_bg: Color32::from_rgba_unmultiplied(0xD7, 0x99, 0x21, 76),
+            ansi: [
+                Color32::from_rgb(0x28, 0x28, 0x28),
+                Color32::from_rgb(0xCC, 0x24, 0x1D),
+                Color32::from_rgb(0x98, 0x97, 0x1A),
+                Color32::from_rgb(0xD7, 0x99, 0x21),
+                Color32::from_rgb(0x45, 0x85, 0x88),
+                Color32::from_rgb(0xB1, 0x62, 0x86),
+                Color32::from_rgb(0x68, 0x9D, 0x6A),
+                Color32::from_rgb(0xA8, 0x99, 0x84),
+                Color32::from_rgb(0x92, 0x83, 0x74),
+                Color32::from_rgb(0xFB, 0x49, 0x34),
+                Color32::from_rgb(0xB8, 0xBB, 0x26),
+                Color32::from_rgb(0xFA, 0xBD, 0x2F),
+                Color32::from_rgb(0x83, 0xA5, 0x98),
+                Color32::from_rgb(0xD3, 0x86, 0x9B),
+                Color32::from_rgb(0x8E, 0xC0, 0x7C),
+                Color32::from_rgb(0xEB, 0xDB, 0xB2),
+            ],
+        })
+    }
+
+    fn win2k_steel() -> Self {
+        Self::from_spec(ThemeSpec {
+            kind: ThemeName::Win2kSteel,
+            is_dark_ui: false,
+            is_dark_term: true,
+            bg_ribbon: Color32::from_rgb(0xD4, 0xD0, 0xC8),
+            bg_rail: Color32::from_rgb(0xC5, 0xC0, 0xB6),
+            bg_panel: Color32::from_rgb(0xDF, 0xDC, 0xD4),
+            bg_surface: Color32::from_rgb(0xED, 0xEB, 0xE6),
+            bg_hover: Color32::from_rgb(0xCC, 0xC7, 0xBC),
+            bg_terminal: Color32::from_rgb(0x0D, 0x0E, 0x10),
+            tab_active_bg: Color32::from_rgb(0x0D, 0x0E, 0x10),
+            tab_inactive_bg: Color32::from_rgb(0xC8, 0xC3, 0xB9),
+            fg_primary: Color32::from_rgb(0x1B, 0x1B, 0x1B),
+            fg_muted: Color32::from_rgb(0x55, 0x52, 0x4B),
+            term_fg: Color32::from_rgb(0xE4, 0xE4, 0xE0),
+            term_muted: Color32::from_rgb(0x8E, 0x8E, 0x88),
+            accent: Color32::from_rgb(0x2B, 0x4C, 0x7E),
+            accent_secondary: Color32::from_rgb(0x3F, 0x7C, 0xAC),
+            border: Color32::from_rgb(0x9E, 0x99, 0x8E),
+            status_ok: Color32::from_rgb(0x1E, 0x7A, 0x3E),
+            status_warn: Color32::from_rgb(0xB8, 0x6B, 0x14),
+            status_err: Color32::from_rgb(0xB8, 0x29, 0x25),
+            cursor_bg: Color32::from_rgb(0xE8, 0xB9, 0x54),
+            selection_bg: Color32::from_rgba_unmultiplied(0x2B, 0x4C, 0x7E, 108),
+            ansi: [
+                Color32::from_rgb(0x1B, 0x1D, 0x21),
+                Color32::from_rgb(0xC9, 0x3B, 0x36),
+                Color32::from_rgb(0x3C, 0xA3, 0x5B),
+                Color32::from_rgb(0xD4, 0x9A, 0x2A),
+                Color32::from_rgb(0x3B, 0x6C, 0xB7),
+                Color32::from_rgb(0x9E, 0x59, 0xB5),
+                Color32::from_rgb(0x2E, 0x9A, 0x9E),
+                Color32::from_rgb(0xC8, 0xC8, 0xC2),
+                Color32::from_rgb(0x6B, 0x6E, 0x75),
+                Color32::from_rgb(0xEF, 0x53, 0x50),
+                Color32::from_rgb(0x5F, 0xD3, 0x83),
+                Color32::from_rgb(0xF2, 0xC2, 0x4B),
+                Color32::from_rgb(0x5C, 0x96, 0xE8),
+                Color32::from_rgb(0xC4, 0x7E, 0xE0),
+                Color32::from_rgb(0x4C, 0xCA, 0xD0),
+                Color32::from_rgb(0xF4, 0xF4, 0xEE),
+            ],
+        })
+    }
+
+    fn thinkpad_crimson() -> Self {
+        Self::from_spec(ThemeSpec {
+            kind: ThemeName::ThinkpadCrimson,
+            is_dark_ui: true,
+            is_dark_term: true,
+            bg_ribbon: Color32::from_rgb(0x1E, 0x1F, 0x21),
+            bg_rail: Color32::from_rgb(0x14, 0x15, 0x17),
+            bg_panel: Color32::from_rgb(0x19, 0x1A, 0x1C),
+            bg_surface: Color32::from_rgb(0x28, 0x2A, 0x2E),
+            bg_hover: Color32::from_rgb(0x34, 0x37, 0x3C),
+            bg_terminal: Color32::from_rgb(0x0E, 0x0F, 0x10),
+            tab_active_bg: Color32::from_rgb(0x0E, 0x0F, 0x10),
+            tab_inactive_bg: Color32::from_rgb(0x19, 0x1A, 0x1C),
+            fg_primary: Color32::from_rgb(0xE4, 0xE5, 0xE7),
+            fg_muted: Color32::from_rgb(0x8E, 0x92, 0x99),
+            term_fg: Color32::from_rgb(0xE4, 0xE5, 0xE7),
+            term_muted: Color32::from_rgb(0x7C, 0x80, 0x88),
+            accent: Color32::from_rgb(0xD9, 0x38, 0x2E),
+            accent_secondary: Color32::from_rgb(0x7F, 0xA4, 0xC8),
+            border: Color32::from_rgb(0x33, 0x36, 0x3B),
+            status_ok: Color32::from_rgb(0x3F, 0xB9, 0x50),
+            status_warn: Color32::from_rgb(0xE0, 0x91, 0x32),
+            status_err: Color32::from_rgb(0xE8, 0x4A, 0x43),
+            cursor_bg: Color32::from_rgb(0xD9, 0x38, 0x2E),
+            selection_bg: Color32::from_rgba_unmultiplied(0xD9, 0x38, 0x2E, 78),
+            ansi: [
+                Color32::from_rgb(0x1E, 0x1F, 0x21),
+                Color32::from_rgb(0xD9, 0x38, 0x2E),
+                Color32::from_rgb(0x3F, 0xB9, 0x50),
+                Color32::from_rgb(0xE0, 0x91, 0x32),
+                Color32::from_rgb(0x52, 0x8B, 0xCC),
+                Color32::from_rgb(0xB8, 0x6B, 0xCB),
+                Color32::from_rgb(0x4C, 0xAE, 0xB8),
+                Color32::from_rgb(0xD0, 0xD2, 0xD6),
+                Color32::from_rgb(0x6A, 0x6D, 0x75),
+                Color32::from_rgb(0xF2, 0x5C, 0x54),
+                Color32::from_rgb(0x5C, 0xD6, 0x6C),
+                Color32::from_rgb(0xF4, 0xB0, 0x52),
+                Color32::from_rgb(0x78, 0xAA, 0xF0),
+                Color32::from_rgb(0xD4, 0x8C, 0xE6),
+                Color32::from_rgb(0x68, 0xCB, 0xD6),
+                Color32::from_rgb(0xF3, 0xF4, 0xF6),
+            ],
+        })
+    }
+
+    fn phosphor_moss() -> Self {
+        Self::from_spec(ThemeSpec {
+            kind: ThemeName::PhosphorMoss,
+            is_dark_ui: true,
+            is_dark_term: true,
+            bg_ribbon: Color32::from_rgb(0x20, 0x25, 0x21),
+            bg_rail: Color32::from_rgb(0x17, 0x1B, 0x18),
+            bg_panel: Color32::from_rgb(0x1B, 0x20, 0x1C),
+            bg_surface: Color32::from_rgb(0x29, 0x30, 0x2B),
+            bg_hover: Color32::from_rgb(0x33, 0x3D, 0x35),
+            bg_terminal: Color32::from_rgb(0x0E, 0x12, 0x0F),
+            tab_active_bg: Color32::from_rgb(0x0E, 0x12, 0x0F),
+            tab_inactive_bg: Color32::from_rgb(0x1B, 0x20, 0x1C),
+            fg_primary: Color32::from_rgb(0xDC, 0xE5, 0xDC),
+            fg_muted: Color32::from_rgb(0x8A, 0x99, 0x8C),
+            term_fg: Color32::from_rgb(0xDC, 0xE5, 0xDC),
+            term_muted: Color32::from_rgb(0x76, 0x87, 0x79),
+            accent: Color32::from_rgb(0x49, 0xC6, 0x6B),
+            accent_secondary: Color32::from_rgb(0x6F, 0xB8, 0x8F),
+            border: Color32::from_rgb(0x36, 0x40, 0x38),
+            status_ok: Color32::from_rgb(0x49, 0xC6, 0x6B),
+            status_warn: Color32::from_rgb(0xD6, 0xBA, 0x54),
+            status_err: Color32::from_rgb(0xE0, 0x60, 0x5A),
+            cursor_bg: Color32::from_rgb(0x49, 0xC6, 0x6B),
+            selection_bg: Color32::from_rgba_unmultiplied(0x49, 0xC6, 0x6B, 72),
+            ansi: [
+                Color32::from_rgb(0x17, 0x1C, 0x18),
+                Color32::from_rgb(0xD1, 0x5B, 0x56),
+                Color32::from_rgb(0x49, 0xC6, 0x6B),
+                Color32::from_rgb(0xD6, 0xBA, 0x54),
+                Color32::from_rgb(0x59, 0x98, 0xC5),
+                Color32::from_rgb(0xA8, 0x7B, 0xC7),
+                Color32::from_rgb(0x4B, 0xB8, 0xA6),
+                Color32::from_rgb(0xC5, 0xD1, 0xC5),
+                Color32::from_rgb(0x5C, 0x6E, 0x5F),
+                Color32::from_rgb(0xEC, 0x78, 0x72),
+                Color32::from_rgb(0x6E, 0xE2, 0x8D),
+                Color32::from_rgb(0xEC, 0xD3, 0x72),
+                Color32::from_rgb(0x7A, 0xB8, 0xE5),
+                Color32::from_rgb(0xC4, 0x98, 0xE0),
+                Color32::from_rgb(0x6F, 0xD4, 0xC3),
+                Color32::from_rgb(0xED, 0xF5, 0xED),
+            ],
+        })
+    }
+
+    fn nordic_slate() -> Self {
+        Self::from_spec(ThemeSpec {
+            kind: ThemeName::NordicSlate,
+            is_dark_ui: true,
+            is_dark_term: true,
+            bg_ribbon: Color32::from_rgb(0x2E, 0x34, 0x40),
+            bg_rail: Color32::from_rgb(0x23, 0x28, 0x31),
+            bg_panel: Color32::from_rgb(0x27, 0x2C, 0x36),
+            bg_surface: Color32::from_rgb(0x3B, 0x42, 0x52),
+            bg_hover: Color32::from_rgb(0x43, 0x4C, 0x5E),
+            bg_terminal: Color32::from_rgb(0x18, 0x1C, 0x23),
+            tab_active_bg: Color32::from_rgb(0x18, 0x1C, 0x23),
+            tab_inactive_bg: Color32::from_rgb(0x27, 0x2C, 0x36),
+            fg_primary: Color32::from_rgb(0xE5, 0xE9, 0xF0),
+            fg_muted: Color32::from_rgb(0x9A, 0xA5, 0xB8),
+            term_fg: Color32::from_rgb(0xE5, 0xE9, 0xF0),
+            term_muted: Color32::from_rgb(0x81, 0x8F, 0xA6),
+            accent: Color32::from_rgb(0xEB, 0xCB, 0x8B),
+            accent_secondary: Color32::from_rgb(0x88, 0xC0, 0xD0),
+            border: Color32::from_rgb(0x43, 0x4C, 0x5E),
+            status_ok: Color32::from_rgb(0xA3, 0xBE, 0x8C),
+            status_warn: Color32::from_rgb(0xD0, 0x87, 0x70),
+            status_err: Color32::from_rgb(0xBF, 0x61, 0x6A),
+            cursor_bg: Color32::from_rgb(0xEB, 0xCB, 0x8B),
+            selection_bg: Color32::from_rgba_unmultiplied(0x88, 0xC0, 0xD0, 68),
+            ansi: [
+                Color32::from_rgb(0x3B, 0x42, 0x52),
+                Color32::from_rgb(0xBF, 0x61, 0x6A),
+                Color32::from_rgb(0xA3, 0xBE, 0x8C),
+                Color32::from_rgb(0xEB, 0xCB, 0x8B),
+                Color32::from_rgb(0x81, 0xA1, 0xC1),
+                Color32::from_rgb(0xB4, 0x8E, 0xAD),
+                Color32::from_rgb(0x88, 0xC0, 0xD0),
+                Color32::from_rgb(0xE5, 0xE9, 0xF0),
+                Color32::from_rgb(0x4C, 0x56, 0x6A),
+                Color32::from_rgb(0xD0, 0x72, 0x7B),
+                Color32::from_rgb(0xB5, 0xCE, 0x9E),
+                Color32::from_rgb(0xF2, 0xD6, 0x9E),
+                Color32::from_rgb(0x93, 0xB3, 0xD3),
+                Color32::from_rgb(0xC6, 0xA0, 0xBF),
+                Color32::from_rgb(0x8F, 0xBC, 0xBB),
+                Color32::from_rgb(0xEC, 0xEF, 0xF4),
+            ],
+        })
+    }
+
+    fn warm_parchment() -> Self {
+        Self::from_spec(ThemeSpec {
+            kind: ThemeName::WarmParchment,
+            is_dark_ui: false,
+            is_dark_term: true,
+            bg_ribbon: Color32::from_rgb(0xEC, 0xE7, 0xDC),
+            bg_rail: Color32::from_rgb(0xDE, 0xD8, 0xCA),
+            bg_panel: Color32::from_rgb(0xF3, 0xEF, 0xE6),
+            bg_surface: Color32::from_rgb(0xFC, 0xFB, 0xF7),
+            bg_hover: Color32::from_rgb(0xDF, 0xD9, 0xCA),
+            bg_terminal: Color32::from_rgb(0x16, 0x15, 0x13),
+            tab_active_bg: Color32::from_rgb(0x16, 0x15, 0x13),
+            tab_inactive_bg: Color32::from_rgb(0xDF, 0xD9, 0xCA),
+            fg_primary: Color32::from_rgb(0x26, 0x23, 0x1F),
+            fg_muted: Color32::from_rgb(0x6B, 0x64, 0x5A),
+            term_fg: Color32::from_rgb(0xED, 0xE8, 0xDE),
+            term_muted: Color32::from_rgb(0x96, 0x8E, 0x82),
+            accent: Color32::from_rgb(0xC4, 0x6A, 0x1C),
+            accent_secondary: Color32::from_rgb(0x5F, 0x8B, 0x8B),
+            border: Color32::from_rgb(0xC5, 0xBE, 0xB0),
+            status_ok: Color32::from_rgb(0x2A, 0x82, 0x45),
+            status_warn: Color32::from_rgb(0xB8, 0x65, 0x16),
+            status_err: Color32::from_rgb(0xB8, 0x35, 0x30),
+            cursor_bg: Color32::from_rgb(0xE6, 0xB4, 0x50),
+            selection_bg: Color32::from_rgba_unmultiplied(0xC4, 0x6A, 0x1C, 90),
+            ansi: [
+                Color32::from_rgb(0x24, 0x22, 0x1E),
+                Color32::from_rgb(0xD4, 0x5B, 0x4E),
+                Color32::from_rgb(0x78, 0xB3, 0x64),
+                Color32::from_rgb(0xE6, 0xB4, 0x50),
+                Color32::from_rgb(0x6B, 0x99, 0xC4),
+                Color32::from_rgb(0xB8, 0x7E, 0xB5),
+                Color32::from_rgb(0x64, 0xB0, 0xA8),
+                Color32::from_rgb(0xDD, 0xD6, 0xC8),
+                Color32::from_rgb(0x6B, 0x65, 0x5B),
+                Color32::from_rgb(0xEE, 0x78, 0x6B),
+                Color32::from_rgb(0x93, 0xCC, 0x7F),
+                Color32::from_rgb(0xF4, 0xC9, 0x6C),
+                Color32::from_rgb(0x8A, 0xB4, 0xDE),
+                Color32::from_rgb(0xD1, 0x9A, 0xCF),
+                Color32::from_rgb(0x80, 0xC9, 0xC1),
+                Color32::from_rgb(0xF5, 0xF1, 0xE8),
+            ],
+        })
+    }
+
+    fn obsidian_copper() -> Self {
+        Self::from_spec(ThemeSpec {
+            kind: ThemeName::ObsidianCopper,
+            is_dark_ui: true,
+            is_dark_term: true,
+            bg_ribbon: Color32::from_rgb(0x15, 0x15, 0x17),
+            bg_rail: Color32::from_rgb(0x0E, 0x0E, 0x10),
+            bg_panel: Color32::from_rgb(0x11, 0x11, 0x13),
+            bg_surface: Color32::from_rgb(0x22, 0x21, 0x24),
+            bg_hover: Color32::from_rgb(0x2E, 0x2C, 0x30),
+            bg_terminal: Color32::from_rgb(0x09, 0x09, 0x0B),
+            tab_active_bg: Color32::from_rgb(0x09, 0x09, 0x0B),
+            tab_inactive_bg: Color32::from_rgb(0x11, 0x11, 0x13),
+            fg_primary: Color32::from_rgb(0xE2, 0xE0, 0xDC),
+            fg_muted: Color32::from_rgb(0x87, 0x84, 0x7E),
+            term_fg: Color32::from_rgb(0xE2, 0xE0, 0xDC),
+            term_muted: Color32::from_rgb(0x73, 0x70, 0x6B),
+            accent: Color32::from_rgb(0xD4, 0x7A, 0x3A),
+            accent_secondary: Color32::from_rgb(0x7A, 0xA8, 0x9F),
+            border: Color32::from_rgb(0x2C, 0x2B, 0x2F),
+            status_ok: Color32::from_rgb(0x46, 0xB5, 0x65),
+            status_warn: Color32::from_rgb(0xDF, 0xB0, 0x54),
+            status_err: Color32::from_rgb(0xDE, 0x59, 0x52),
+            cursor_bg: Color32::from_rgb(0xD4, 0x7A, 0x3A),
+            selection_bg: Color32::from_rgba_unmultiplied(0xD4, 0x7A, 0x3A, 82),
+            ansi: [
+                Color32::from_rgb(0x1D, 0x1C, 0x1F),
+                Color32::from_rgb(0xDE, 0x59, 0x52),
+                Color32::from_rgb(0x46, 0xB5, 0x65),
+                Color32::from_rgb(0xDF, 0xB0, 0x54),
+                Color32::from_rgb(0x5C, 0x8F, 0xD1),
+                Color32::from_rgb(0xB6, 0x78, 0xC9),
+                Color32::from_rgb(0x5A, 0xB2, 0xA8),
+                Color32::from_rgb(0xD1, 0xCE, 0xC8),
+                Color32::from_rgb(0x62, 0x60, 0x66),
+                Color32::from_rgb(0xF2, 0x78, 0x71),
+                Color32::from_rgb(0x62, 0xCF, 0x80),
+                Color32::from_rgb(0xF2, 0xC6, 0x6E),
+                Color32::from_rgb(0x7B, 0xAE, 0xED),
+                Color32::from_rgb(0xCD, 0x94, 0xDF),
+                Color32::from_rgb(0x75, 0xCC, 0xC2),
+                Color32::from_rgb(0xF2, 0xF0, 0xEC),
+            ],
+        })
+    }
+
+    fn from_spec(spec: ThemeSpec) -> Self {
+        Self {
+            kind: spec.kind,
+            is_dark_ui: spec.is_dark_ui,
+            is_dark_term: spec.is_dark_term,
+            bg_ribbon: spec.bg_ribbon,
+            bg_rail: spec.bg_rail,
+            bg_panel: spec.bg_panel,
+            bg_surface: spec.bg_surface,
+            bg_hover: spec.bg_hover,
+            bg_terminal: spec.bg_terminal,
+            tab_active_bg: spec.tab_active_bg,
+            tab_inactive_bg: spec.tab_inactive_bg,
+            fg_primary: spec.fg_primary,
+            fg_muted: spec.fg_muted,
+            term_fg: spec.term_fg,
+            term_muted: spec.term_muted,
+            accent: spec.accent,
+            accent_secondary: spec.accent_secondary,
+            border: spec.border,
+            status_ok: spec.status_ok,
+            status_warn: spec.status_warn,
+            status_err: spec.status_err,
+            cursor_bg: spec.cursor_bg,
+            selection_bg: spec.selection_bg,
+            ansi: spec.ansi,
+        }
+    }
+}
+
+struct ThemeSpec {
+    kind: ThemeName,
+    is_dark_ui: bool,
+    is_dark_term: bool,
+    bg_ribbon: Color32,
+    bg_rail: Color32,
+    bg_panel: Color32,
+    bg_surface: Color32,
+    bg_hover: Color32,
+    bg_terminal: Color32,
+    tab_active_bg: Color32,
+    tab_inactive_bg: Color32,
+    fg_primary: Color32,
+    fg_muted: Color32,
+    term_fg: Color32,
+    term_muted: Color32,
+    accent: Color32,
+    accent_secondary: Color32,
+    border: Color32,
+    status_ok: Color32,
+    status_warn: Color32,
+    status_err: Color32,
+    cursor_bg: Color32,
+    selection_bg: Color32,
+    ansi: [Color32; 16],
 }
 
 fn dim_color(c: Color32) -> Color32 {
@@ -326,4 +711,35 @@ fn dim_color(c: Color32) -> Color32 {
         (c.b() as u16 * 2 / 3) as u8,
         c.a(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_eleven_themes_construct_and_cycle_cleanly() {
+        assert_eq!(ThemeName::ALL.len(), 11);
+
+        let mut cur = ThemeName::MobaGraphite;
+        for expected in ThemeName::ALL {
+            assert_eq!(cur, expected);
+            let built = AppTheme::from_name(expected);
+            assert_eq!(built.kind, expected);
+            assert!(!expected.label().is_empty());
+            assert_eq!(
+                built.is_dark_ui,
+                !matches!(
+                    expected,
+                    ThemeName::PaperLight
+                        | ThemeName::MobaClassic
+                        | ThemeName::Win2kSteel
+                        | ThemeName::WarmParchment
+                )
+            );
+            assert_eq!(built.is_dark_term, expected != ThemeName::PaperLight);
+            cur = cur.next();
+        }
+        assert_eq!(cur, ThemeName::MobaGraphite);
+    }
 }
