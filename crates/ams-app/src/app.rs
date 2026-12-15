@@ -1442,7 +1442,7 @@ impl eframe::App for AmsTermApp {
         // ====================================================================
         // 1. MobaXterm Top Action Ribbon
         // ====================================================================
-        let ribbon_h = if settings.compact_toolbar { 34.0 } else { 52.0 };
+        let ribbon_h = if settings.compact_toolbar { 34.0 } else { 60.0 };
         let cur_preset = if !self.tabs.is_empty() && !self.show_home {
             let idx = self.active_tab_idx.min(self.tabs.len() - 1);
             Some(self.tabs[idx].root.current_preset())
@@ -1461,7 +1461,8 @@ impl eframe::App for AmsTermApp {
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    self.atlas.image(ui, PixelIcon::Logo, 22.0);
+                    let logo_sz = if settings.compact_toolbar { 20.0 } else { 32.0 };
+                    self.atlas.image(ui, PixelIcon::Logo, logo_sz);
                     ui.add_space(4.0);
                     ui.separator();
 
@@ -1829,10 +1830,10 @@ impl eframe::App for AmsTermApp {
             });
 
         // ====================================================================
-        // 3. Far-Left Vertical Pixel Activity Rail (42px)
+        // 3. Far-Left Vertical Pixel Activity Rail (44px)
         // ====================================================================
         egui::Panel::left("ams_activity_rail")
-            .exact_size(42.0)
+            .exact_size(44.0)
             .frame(
                 egui::Frame::new()
                     .fill(theme.bg_rail)
