@@ -558,28 +558,30 @@ fn render_ai_hub_tab(
         None
     };
 
+    let snippets = ams_agent::mcp_config_snippets(agent_port, token_opt);
+
     ui.horizontal_wrapped(|ui| {
         if ui.button("Claude Code").clicked() {
             actions.push(AppAction::CopyText {
-                text: build_claude_snippet(agent_port, token_opt),
+                text: snippets.claude_code.clone(),
                 toast: "Copied Claude Code MCP config".to_string(),
             });
         }
         if ui.button("OpenCode").clicked() {
             actions.push(AppAction::CopyText {
-                text: build_opencode_snippet(agent_port, token_opt),
+                text: snippets.opencode.clone(),
                 toast: "Copied OpenCode MCP config".to_string(),
             });
         }
         if ui.button("Cursor").clicked() {
             actions.push(AppAction::CopyText {
-                text: build_cursor_snippet(agent_port, token_opt),
+                text: snippets.cursor.clone(),
                 toast: "Copied Cursor MCP config".to_string(),
             });
         }
         if ui.button("HTTP URL").clicked() {
             actions.push(AppAction::CopyText {
-                text: format!("http://127.0.0.1:{agent_port}/mcp"),
+                text: snippets.http_url.clone(),
                 toast: "Copied MCP HTTP endpoint".to_string(),
             });
         }
@@ -622,43 +624,6 @@ fn render_ai_hub_tab(
                 }
             }
         });
-}
-
-fn build_claude_snippet(port: u16, token: Option<&str>) -> String {
-    let mut cfg = serde_json::json!({
-        "mcpServers": {
-            "ams-term": {
-                "type": "http",
-                "url": format!("http://127.0.0.1:{port}/mcp")
-            }
-        }
-    });
-    if let Some(tok) = token {
-        cfg["mcpServers"]["ams-term"]["headers"] =
-            serde_json::json!({ "Authorization": format!("Bearer {tok}") });
-    }
-    serde_json::to_string_pretty(&cfg).unwrap_or_default()
-}
-
-fn build_opencode_snippet(port: u16, token: Option<&str>) -> String {
-    let mut remote = serde_json::json!({
-        "type": "remote",
-        "url": format!("http://127.0.0.1:{port}/mcp"),
-        "enabled": true
-    });
-    if let Some(tok) = token {
-        remote["headers"] = serde_json::json!({ "Authorization": format!("Bearer {tok}") });
-    }
-    let cfg = serde_json::json!({
-        "mcp": {
-            "ams-term": remote
-        }
-    });
-    serde_json::to_string_pretty(&cfg).unwrap_or_default()
-}
-
-fn build_cursor_snippet(port: u16, token: Option<&str>) -> String {
-    build_claude_snippet(port, token)
 }
 
 fn parent_posix_path(path: &str) -> String {
