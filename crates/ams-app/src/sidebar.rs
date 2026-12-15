@@ -3,15 +3,22 @@ use std::sync::Arc;
 
 use ams_core::{
     AgentPermissionMode, DetectedShell, SavedProtocol, SavedSession, SavedSnippet, SessionKind,
-    SessionManager, ShellType,
+    SessionManager, SessionStatus, SessionSummary, ShellType,
 };
-use egui::{CornerRadius, RichText, Stroke, Ui, Vec2};
+use egui::{
+    Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, RichText, Sense, Stroke,
+    StrokeKind, Ui, Vec2,
+};
 
 use crate::actions::{AppAction, SftpBrowserState, SidebarTab};
 use crate::home::icon_for_shell_type;
 use crate::pixel_icons::{PixelIcon, PixelIconAtlas, icon_button, rail_button};
 use crate::split_pane::SplitDir;
 use crate::theme::AppTheme;
+
+const TREE_ROW_HEIGHT: f32 = 26.0;
+const COMPACT_ROW_HEIGHT: f32 = 24.0;
+const ROW_TRIGGER_SIZE: f32 = 18.0;
 
 #[derive(Debug, Clone)]
 pub struct TunnelDraftState {
@@ -42,6 +49,10 @@ pub struct SidebarState {
     pub quick_connect: String,
     pub sftp: SftpBrowserState,
     pub tunnel_draft: TunnelDraftState,
+    sftp_editing_path: bool,
+    sftp_focus_path: bool,
+    selected_snippet_cat: String,
+    ai_config_tab: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -162,7 +173,16 @@ pub fn render_sidebar_drawer(
 
     match state.active_tab {
         SidebarTab::Sessions => {
-            render_sessions_tab(ui, atlas, state, manager, shells, theme, actions);
+            render_sessions_tab(
+                ui,
+                atlas,
+                state,
+                manager,
+                shells,
+                active_session_id,
+                theme,
+                actions,
+            );
         }
         SidebarTab::Sftp => {
             render_sftp_tab(ui, atlas, state, manager, active_session_id, theme, actions);
@@ -174,17 +194,384 @@ pub fn render_sidebar_drawer(
             render_tunnels_tab(ui, atlas, state, manager, active_session_id, theme, actions);
         }
         SidebarTab::AiHub => {
-            render_ai_hub_tab(ui, atlas, manager, agent_port, theme, actions);
+            render_ai_hub_tab(ui, atlas, state, manager, agent_port, theme, actions);
         }
     }
 }
 
+fn paint_text_left(
+    painter: &egui::Painter,
+    x: f32,
+    center_y: f32,
+    max_width: f32,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) -> f32 {
+    if text.is_empty() || max_width <= 2.0 {
+        return 0.0;
+    }
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_width.max(1.0));
+    let galley = painter.layout_job(job);
+    let width = galley.size().x;
+    painter.galley(
+        Pos2::new(x, (center_y - galley.size().y * 0.5).round()),
+        galley,
+        color,
+    );
+    width
+}
+
+fn paint_text_right(
+    painter: &egui::Painter,
+    right: f32,
+    center_y: f32,
+    max_width: f32,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) {
+    if text.is_empty() || max_width <= 2.0 {
+        return;
+    }
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_width.max(1.0));
+    let galley = painter.layout_job(job);
+    painter.galley(
+        Pos2::new(
+            (right - galley.size().x).round(),
+            (center_y - galley.size().y * 0.5).round(),
+        ),
+        galley,
+        color,
+    );
+}
+
+fn paint_compact_trigger(
+    ui: &Ui,
+    atlas: &PixelIconAtlas,
+    rect: Rect,
+    icon: PixelIcon,
+    icon_size: f32,
+    hovered: bool,
+    theme: &AppTheme,
+) {
+    let painter = ui.painter();
+    if hovered {
+        painter.rect_filled(rect, CornerRadius::same(2), theme.bg_surface);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(2),
+            Stroke::new(1.0, theme.accent),
+            StrokeKind::Inside,
+        );
+    }
+    let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(icon_size));
+    atlas.paint(painter, icon, icon_rect, Color32::WHITE);
+}
+
+fn pill_button(ui: &mut Ui, label: &str, selected: bool, theme: &AppTheme) -> bool {
+    let font = FontId::proportional(10.0);
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), theme.fg_primary)
+        .size()
+        .x;
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(text_w + 14.0, 20.0), Sense::click());
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    let hovered = response.hovered();
+    let painter = ui.painter();
+    let (fill, stroke_color, text_color) = if selected {
+        (theme.bg_surface, theme.accent, theme.fg_primary)
+    } else if hovered {
+        (theme.bg_hover, theme.accent, theme.fg_primary)
+    } else {
+        (Color32::TRANSPARENT, theme.border, theme.fg_muted)
+    };
+    if fill != Color32::TRANSPARENT {
+        painter.rect_filled(rect, CornerRadius::same(2), fill);
+    }
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(2),
+        Stroke::new(1.0, stroke_color),
+        StrokeKind::Inside,
+    );
+    painter.text(rect.center(), Align2::CENTER_CENTER, label, font, text_color);
+    response.clicked()
+}
+
+fn compact_copy_button(
+    ui: &mut Ui,
+    atlas: &PixelIconAtlas,
+    label: &str,
+    theme: &AppTheme,
+) -> bool {
+    let font = FontId::proportional(10.0);
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), theme.fg_primary)
+        .size()
+        .x;
+    let icon_size = 10.0;
+    let width = 7.0 + icon_size + 3.0 + text_w + 7.0;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::click());
+    let response = response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text("Copy to clipboard");
+    let hovered = response.hovered();
+    let painter = ui.painter();
+    painter.rect_filled(
+        rect,
+        CornerRadius::same(2),
+        if hovered {
+            theme.bg_hover
+        } else {
+            theme.bg_surface
+        },
+    );
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(2),
+        Stroke::new(1.0, if hovered { theme.accent } else { theme.border }),
+        StrokeKind::Inside,
+    );
+    let icon_rect = Rect::from_min_size(
+        Pos2::new(rect.left() + 7.0, rect.center().y - icon_size * 0.5),
+        Vec2::splat(icon_size),
+    );
+    atlas.paint(painter, PixelIcon::Copy, icon_rect, Color32::WHITE);
+    painter.text(
+        Pos2::new(icon_rect.right() + 3.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        font,
+        if hovered {
+            theme.fg_primary
+        } else {
+            theme.fg_muted
+        },
+    );
+    response.clicked()
+}
+
+fn snippet_category(sn: &SavedSnippet) -> String {
+    let category = sn.category.trim();
+    if category.is_empty() {
+        "General".to_string()
+    } else {
+        category.to_string()
+    }
+}
+
+fn path_crumbs(path: &str) -> Vec<(String, String)> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        return vec![(".".to_string(), ".".to_string())];
+    }
+    if trimmed == ".." {
+        return vec![("..".to_string(), "..".to_string())];
+    }
+    if let Some(rest) = trimmed.strip_prefix('/') {
+        let mut crumbs = vec![("/".to_string(), "/".to_string())];
+        let mut acc = String::new();
+        for part in rest.split('/').filter(|p| !p.is_empty()) {
+            acc.push('/');
+            acc.push_str(part);
+            crumbs.push((part.to_string(), acc.clone()));
+        }
+        return crumbs;
+    }
+    let mut crumbs = Vec::new();
+    let mut acc = String::new();
+    for part in trimmed.split('/').filter(|p| !p.is_empty()) {
+        if acc.is_empty() {
+            acc = part.to_string();
+        } else {
+            acc.push('/');
+            acc.push_str(part);
+        }
+        crumbs.push((part.to_string(), acc.clone()));
+    }
+    if crumbs.is_empty() {
+        crumbs.push((trimmed.to_string(), trimmed.to_string()));
+    }
+    crumbs
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_breadcrumbs(
+    ui: &mut Ui,
+    content_rect: Rect,
+    path: &str,
+    sid: &str,
+    theme: &AppTheme,
+    actions: &mut Vec<AppAction>,
+) {
+    let crumbs = path_crumbs(path);
+    let font = FontId::proportional(11.0);
+    let sep_font = FontId::proportional(11.0);
+    let height = content_rect.height().max(16.0);
+    let max_width = content_rect.width().max(20.0);
+
+    let (sep_w, ellipsis_w, display, widths) = {
+        let btn_w = |label: &str| {
+            ui.painter()
+                .layout_no_wrap(label.to_string(), font.clone(), theme.fg_primary)
+                .size()
+                .x
+                + 10.0
+        };
+        let sep_w = ui
+            .painter()
+            .layout_no_wrap("›".to_string(), sep_font.clone(), theme.fg_muted)
+            .size()
+            .x
+            + 6.0;
+        let ellipsis_w = ui
+            .painter()
+            .layout_no_wrap("…".to_string(), font.clone(), theme.fg_muted)
+            .size()
+            .x
+            + 8.0;
+        let width_of = |entries: &[(String, Option<String>)]| -> f32 {
+            let mut total = 0.0;
+            for (i, (label, _)) in entries.iter().enumerate() {
+                if i > 0 {
+                    total += sep_w;
+                }
+                total += if label == "…" {
+                    ellipsis_w
+                } else {
+                    btn_w(label)
+                };
+            }
+            total
+        };
+
+        let full: Vec<(String, Option<String>)> = crumbs
+            .iter()
+            .map(|(label, p)| (label.clone(), Some(p.clone())))
+            .collect();
+        let mut display = Vec::new();
+        if width_of(&full) <= max_width {
+            display = full;
+        } else if crumbs.len() > 1 {
+            let root = if crumbs[0].0 == "/" {
+                Some((crumbs[0].0.clone(), Some(crumbs[0].1.clone())))
+            } else {
+                None
+            };
+            let tail = if root.is_some() {
+                &crumbs[1..]
+            } else {
+                &crumbs[..]
+            };
+            for k in (0..=tail.len()).rev() {
+                let mut candidate: Vec<(String, Option<String>)> = Vec::new();
+                if let Some(root_crumb) = &root {
+                    candidate.push(root_crumb.clone());
+                }
+                candidate.push(("…".to_string(), None));
+                for (label, p) in &tail[tail.len() - k..] {
+                    candidate.push((label.clone(), Some(p.clone())));
+                }
+                if width_of(&candidate) <= max_width || k == 0 {
+                    display = candidate;
+                    break;
+                }
+            }
+        } else if let Some((label, p)) = crumbs.first() {
+            display.push((label.clone(), Some(p.clone())));
+        }
+        let widths: Vec<f32> = display
+            .iter()
+            .map(|(label, target)| {
+                if target.is_none() && label == "…" {
+                    ellipsis_w
+                } else {
+                    btn_w(label)
+                }
+            })
+            .collect();
+        (sep_w, ellipsis_w, display, widths)
+    };
+    let _ = ellipsis_w;
+
+    let mut x = content_rect.left();
+    for (i, ((label, target), width)) in display.iter().zip(widths.iter()).enumerate() {
+        if i > 0 {
+            let sep_rect = Rect::from_min_size(
+                Pos2::new(x, content_rect.top()),
+                Vec2::new(sep_w, height),
+            );
+            ui.painter().text(
+                sep_rect.center(),
+                Align2::CENTER_CENTER,
+                "›",
+                sep_font.clone(),
+                theme.fg_muted,
+            );
+            x += sep_w;
+        }
+        let rect = Rect::from_min_size(Pos2::new(x, content_rect.top()), Vec2::new(*width, height));
+        if let Some(target_path) = target {
+            let response = ui
+                .interact(
+                    rect,
+                    ui.scope_id().with(("sftp_crumb", sid, target_path.as_str())),
+                    Sense::click(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let hovered = response.hovered();
+            if hovered {
+                ui.painter()
+                    .rect_filled(rect, CornerRadius::same(2), theme.bg_hover);
+            }
+            let is_current = target_path == path;
+            let color = if hovered {
+                theme.accent
+            } else if is_current {
+                theme.fg_primary
+            } else {
+                theme.fg_muted
+            };
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                label,
+                font.clone(),
+                color,
+            );
+            if response.clicked() {
+                actions.push(AppAction::SftpNavigate {
+                    session_id: sid.to_string(),
+                    path: target_path.clone(),
+                });
+            }
+        } else {
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "…",
+                font.clone(),
+                theme.fg_muted,
+            );
+        }
+        x += width;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_sessions_tab(
     ui: &mut Ui,
     atlas: &PixelIconAtlas,
     state: &mut SidebarState,
     manager: &Arc<SessionManager>,
     shells: &[DetectedShell],
+    active_session_id: Option<&str>,
     theme: &AppTheme,
     actions: &mut Vec<AppAction>,
 ) {
@@ -227,10 +614,30 @@ fn render_sessions_tab(
     let filter = state.filter.trim().to_lowercase();
     let saved = manager.saved_sessions();
     let favorites: Vec<SavedSession> = saved.iter().filter(|s| s.favorite).cloned().collect();
+    let sessions = manager.list_sessions();
 
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            // Active Sessions (live)
+            if !sessions.is_empty() {
+                egui::CollapsingHeader::new(
+                    RichText::new(format!("Active Sessions ({})", sessions.len()))
+                        .size(11.5)
+                        .strong()
+                        .color(theme.accent),
+                )
+                .id_salt("active_sessions_section")
+                .default_open(true)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    for sess in &sessions {
+                        let is_active = active_session_id == Some(sess.id.as_str());
+                        render_active_session_row(ui, atlas, sess, is_active, theme, actions);
+                    }
+                });
+            }
+
             // Favorites
             if !favorites.is_empty() {
                 egui::CollapsingHeader::new(
@@ -241,6 +648,7 @@ fn render_sessions_tab(
                 )
                 .default_open(true)
                 .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
                     for fav in &favorites {
                         if !filter.is_empty()
                             && !fav.name.to_lowercase().contains(&filter)
@@ -262,26 +670,47 @@ fn render_sessions_tab(
             )
             .default_open(true)
             .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
                 for sh in shells {
                     if !filter.is_empty() && !sh.label.to_lowercase().contains(&filter) {
                         continue;
                     }
+                    let (rect, response) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), TREE_ROW_HEIGHT),
+                        Sense::click(),
+                    );
+                    let response = response
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(sh.id.as_str());
+                    if ui.rect_contains_pointer(rect) {
+                        ui.painter().rect_filled(
+                            rect,
+                            CornerRadius::same(2),
+                            theme.bg_hover,
+                        );
+                    }
                     let icon = icon_for_shell_type(&sh.shell_type);
-                    ui.horizontal(|ui| {
-                        atlas.image(ui, icon, 15.0);
-                        if ui
-                            .selectable_label(
-                                false,
-                                RichText::new(&sh.label).size(12.0).color(theme.fg_primary),
-                            )
-                            .clicked()
-                        {
-                            actions.push(AppAction::OpenLocalShell {
-                                shell: sh.id.clone(),
-                                title: Some(sh.label.clone()),
-                            });
-                        }
-                    });
+                    let icon_rect = Rect::from_min_size(
+                        Pos2::new(rect.left() + 5.0, rect.center().y - 8.0),
+                        Vec2::splat(16.0),
+                    );
+                    atlas.paint(ui.painter(), icon, icon_rect, Color32::WHITE);
+                    let text_x = icon_rect.right() + 6.0;
+                    paint_text_left(
+                        ui.painter(),
+                        text_x,
+                        rect.center().y,
+                        (rect.right() - 6.0 - text_x).max(20.0),
+                        &sh.label,
+                        FontId::proportional(12.0),
+                        theme.fg_primary,
+                    );
+                    if response.clicked() || response.double_clicked() {
+                        actions.push(AppAction::OpenLocalShell {
+                            shell: sh.id.clone(),
+                            title: Some(sh.label.clone()),
+                        });
+                    }
                 }
             });
 
@@ -318,6 +747,7 @@ fn render_sessions_tab(
                     )
                     .default_open(true)
                     .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
                         for item in items {
                             render_saved_session_row(ui, atlas, &item, theme, actions);
                         }
@@ -325,6 +755,118 @@ fn render_sessions_tab(
                 }
             }
         });
+}
+
+fn render_active_session_row(
+    ui: &mut Ui,
+    atlas: &PixelIconAtlas,
+    sess: &SessionSummary,
+    is_active: bool,
+    theme: &AppTheme,
+    actions: &mut Vec<AppAction>,
+) {
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), COMPACT_ROW_HEIGHT),
+        Sense::click(),
+    );
+    let row_id = response.id;
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    let row_hovered = ui.rect_contains_pointer(rect);
+    let painter = ui.painter();
+
+    let fill = if row_hovered {
+        theme.bg_hover
+    } else if is_active {
+        theme.bg_surface
+    } else {
+        Color32::TRANSPARENT
+    };
+    if fill != Color32::TRANSPARENT {
+        painter.rect_filled(rect, CornerRadius::same(2), fill);
+    }
+    if is_active {
+        let accent_bar = Rect::from_min_max(
+            Pos2::new(rect.left(), rect.top() + 1.0),
+            Pos2::new(rect.left() + 2.5, rect.bottom() - 1.0),
+        );
+        painter.rect_filled(accent_bar, CornerRadius::same(1), theme.accent);
+    }
+
+    let dot_color = match sess.status {
+        SessionStatus::Connected => theme.status_ok,
+        SessionStatus::Connecting => theme.status_warn,
+        SessionStatus::Exited(_) | SessionStatus::Error(_) => theme.status_err,
+    };
+    let dot_center = Pos2::new(rect.left() + 10.5, rect.center().y);
+    painter.circle_filled(dot_center, 3.0, dot_color);
+
+    let icon = match &sess.kind {
+        SessionKind::Ssh { .. } => PixelIcon::SshServer,
+        SessionKind::Local { .. } => icon_for_shell_type(&sess.shell_type),
+    };
+    let icon_rect = Rect::from_min_size(
+        Pos2::new(rect.left() + 17.0, rect.center().y - 7.5),
+        Vec2::splat(15.0),
+    );
+    atlas.paint(painter, icon, icon_rect, Color32::WHITE);
+
+    let close_rect = Rect::from_center_size(
+        Pos2::new(
+            rect.right() - 2.0 - ROW_TRIGGER_SIZE * 0.5,
+            rect.center().y,
+        ),
+        Vec2::splat(ROW_TRIGGER_SIZE),
+    );
+    let close_response = ui
+        .interact(close_rect, row_id.with("close"), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text("Close session");
+    let close_hovered = close_response.hovered();
+    let close_clicked = close_response.clicked();
+
+    let spark_rect = if sess.ai_active_recently {
+        Some(Rect::from_min_size(
+            Pos2::new(close_rect.left() - 4.0 - 12.0, rect.center().y - 6.0),
+            Vec2::splat(12.0),
+        ))
+    } else {
+        None
+    };
+    let text_right = spark_rect
+        .map(|r| r.left() - 4.0)
+        .unwrap_or(close_rect.left() - 4.0);
+    let active_title =
+        crate::app::shorten_windows_title(&sess.title, &sess.shell_type.display_name());
+    let text_x = icon_rect.right() + 5.0;
+    paint_text_left(
+        painter,
+        text_x,
+        rect.center().y,
+        (text_right - text_x).max(20.0),
+        &active_title,
+        FontId::proportional(12.0),
+        theme.fg_primary,
+    );
+    if let Some(spark) = spark_rect {
+        atlas.paint(painter, PixelIcon::AiSpark, spark, Color32::WHITE);
+    }
+    if row_hovered || close_hovered {
+        paint_compact_trigger(
+            ui,
+            atlas,
+            close_rect,
+            PixelIcon::Close,
+            11.0,
+            close_hovered,
+            theme,
+        );
+    }
+
+    if close_clicked {
+        actions.push(AppAction::CloseSession(sess.id.clone()));
+    } else if response.clicked() {
+        actions.push(AppAction::FocusSession(sess.id.clone()));
+    }
 }
 
 fn render_saved_session_row(
@@ -345,79 +887,203 @@ fn render_saved_session_row(
         item.shell.clone().unwrap_or_else(|| "local".to_string())
     };
 
-    ui.horizontal(|ui| {
-        atlas.image(ui, icon, 15.0);
-        let resp = ui
-            .selectable_label(
-                false,
-                RichText::new(&item.name).size(12.0).color(theme.fg_primary),
-            )
-            .on_hover_text(&hover);
-        if resp.clicked() || resp.double_clicked() {
-            actions.push(AppAction::LaunchSavedSession(item.id.clone()));
-        }
-        resp.context_menu(|ui| {
-            if ui.button("Connect in New Tab").clicked() {
-                actions.push(AppAction::LaunchSavedSession(item.id.clone()));
-                ui.close();
-            }
-            if ui.button("Open in Horizontal Split").clicked() {
-                actions.push(AppAction::LaunchSavedInSplit {
-                    saved_id: item.id.clone(),
-                    dir: SplitDir::Horizontal,
-                });
-                ui.close();
-            }
-            if ui.button("Open in Vertical Split").clicked() {
-                actions.push(AppAction::LaunchSavedInSplit {
-                    saved_id: item.id.clone(),
-                    dir: SplitDir::Vertical,
-                });
-                ui.close();
-            }
-            ui.separator();
-            if ui
-                .button(if item.favorite {
-                    "Unstar Favorite"
-                } else {
-                    "Pin to Favorites"
-                })
-                .clicked()
-            {
-                actions.push(AppAction::ToggleFavorite(item.id.clone()));
-                ui.close();
-            }
-            if ui.button("Edit Session...").clicked() {
-                actions.push(AppAction::OpenSessionEditor(Some(item.clone())));
-                ui.close();
-            }
-            if ui.button("Duplicate").clicked() {
-                actions.push(AppAction::DuplicateSavedSession(item.id.clone()));
-                ui.close();
-            }
-            ui.separator();
-            if ui.button("Delete").clicked() {
-                actions.push(AppAction::DeleteSavedSession(item.id.clone()));
-                ui.close();
-            }
-        });
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), TREE_ROW_HEIGHT),
+        Sense::click(),
+    );
+    let row_id = response.id;
+    let response = response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(hover.as_str());
+    let row_hovered = ui.rect_contains_pointer(rect);
 
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if icon_button(ui, atlas, PixelIcon::Trash, 12.0, "Delete").clicked() {
-                actions.push(AppAction::DeleteSavedSession(item.id.clone()));
-            }
-            if icon_button(ui, atlas, PixelIcon::Edit, 12.0, "Edit").clicked() {
-                actions.push(AppAction::OpenSessionEditor(Some(item.clone())));
-            }
-            let star = if item.favorite {
-                PixelIcon::StarFilled
-            } else {
-                PixelIcon::StarOutline
-            };
-            if icon_button(ui, atlas, star, 12.0, "Toggle Favorite").clicked() {
-                actions.push(AppAction::ToggleFavorite(item.id.clone()));
-            }
+    if row_hovered {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(2), theme.bg_hover);
+    }
+
+    let trash_rect = Rect::from_center_size(
+        Pos2::new(
+            rect.right() - 2.0 - ROW_TRIGGER_SIZE * 0.5,
+            rect.center().y,
+        ),
+        Vec2::splat(ROW_TRIGGER_SIZE),
+    );
+    let edit_rect = Rect::from_center_size(
+        Pos2::new(
+            trash_rect.left() - 2.0 - ROW_TRIGGER_SIZE * 0.5,
+            rect.center().y,
+        ),
+        Vec2::splat(ROW_TRIGGER_SIZE),
+    );
+    let star_rect = Rect::from_center_size(
+        Pos2::new(
+            edit_rect.left() - 2.0 - ROW_TRIGGER_SIZE * 0.5,
+            rect.center().y,
+        ),
+        Vec2::splat(ROW_TRIGGER_SIZE),
+    );
+
+    let star_response = ui
+        .interact(star_rect, row_id.with("star"), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(if item.favorite {
+            "Unstar Favorite"
+        } else {
+            "Pin to Favorites"
         });
+    let edit_response = ui
+        .interact(edit_rect, row_id.with("edit"), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text("Edit Session");
+    let trash_response = ui
+        .interact(trash_rect, row_id.with("trash"), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text("Delete");
+    let star_clicked = star_response.clicked();
+    let edit_clicked = edit_response.clicked();
+    let trash_clicked = trash_response.clicked();
+
+    let icon_rect = Rect::from_min_size(
+        Pos2::new(rect.left() + 5.0, rect.center().y - 8.0),
+        Vec2::splat(16.0),
+    );
+    atlas.paint(ui.painter(), icon, icon_rect, Color32::WHITE);
+    let text_x = icon_rect.right() + 6.0;
+    let text_max_w = (star_rect.left() - 6.0 - text_x).max(20.0);
+    let subtitle = if item.protocol == SavedProtocol::Ssh && !item.host.trim().is_empty() {
+        let host = item.host.trim();
+        let user = item.username.trim();
+        Some(if user.is_empty() {
+            host.to_string()
+        } else {
+            format!("{user}@{host}")
+        })
+    } else {
+        None
+    };
+    if let Some(subtitle) = subtitle.as_deref().filter(|_| text_max_w >= 84.0) {
+        paint_text_left(
+            ui.painter(),
+            text_x,
+            rect.center().y - 5.0,
+            text_max_w,
+            &item.name,
+            FontId::proportional(12.0),
+            theme.fg_primary,
+        );
+        paint_text_left(
+            ui.painter(),
+            text_x,
+            rect.center().y + 5.5,
+            text_max_w,
+            subtitle,
+            FontId::proportional(9.5),
+            theme.fg_muted,
+        );
+    } else {
+        paint_text_left(
+            ui.painter(),
+            text_x,
+            rect.center().y,
+            text_max_w,
+            &item.name,
+            FontId::proportional(12.0),
+            theme.fg_primary,
+        );
+    }
+
+    let star_icon = if item.favorite {
+        PixelIcon::StarFilled
+    } else {
+        PixelIcon::StarOutline
+    };
+    if item.favorite || row_hovered {
+        paint_compact_trigger(
+            ui,
+            atlas,
+            star_rect,
+            star_icon,
+            12.0,
+            star_response.hovered(),
+            theme,
+        );
+    }
+    if row_hovered {
+        paint_compact_trigger(
+            ui,
+            atlas,
+            edit_rect,
+            PixelIcon::Edit,
+            12.0,
+            edit_response.hovered(),
+            theme,
+        );
+        paint_compact_trigger(
+            ui,
+            atlas,
+            trash_rect,
+            PixelIcon::Trash,
+            12.0,
+            trash_response.hovered(),
+            theme,
+        );
+    }
+
+    if star_clicked {
+        actions.push(AppAction::ToggleFavorite(item.id.clone()));
+    } else if edit_clicked {
+        actions.push(AppAction::OpenSessionEditor(Some(item.clone())));
+    } else if trash_clicked {
+        actions.push(AppAction::DeleteSavedSession(item.id.clone()));
+    } else if response.clicked() || response.double_clicked() {
+        actions.push(AppAction::LaunchSavedSession(item.id.clone()));
+    }
+
+    response.context_menu(|ui| {
+        if ui.button("Connect in New Tab").clicked() {
+            actions.push(AppAction::LaunchSavedSession(item.id.clone()));
+            ui.close();
+        }
+        if ui.button("Open in Horizontal Split").clicked() {
+            actions.push(AppAction::LaunchSavedInSplit {
+                saved_id: item.id.clone(),
+                dir: SplitDir::Horizontal,
+            });
+            ui.close();
+        }
+        if ui.button("Open in Vertical Split").clicked() {
+            actions.push(AppAction::LaunchSavedInSplit {
+                saved_id: item.id.clone(),
+                dir: SplitDir::Vertical,
+            });
+            ui.close();
+        }
+        ui.separator();
+        if ui
+            .button(if item.favorite {
+                "Unstar Favorite"
+            } else {
+                "Pin to Favorites"
+            })
+            .clicked()
+        {
+            actions.push(AppAction::ToggleFavorite(item.id.clone()));
+            ui.close();
+        }
+        if ui.button("Edit Session...").clicked() {
+            actions.push(AppAction::OpenSessionEditor(Some(item.clone())));
+            ui.close();
+        }
+        if ui.button("Duplicate").clicked() {
+            actions.push(AppAction::DuplicateSavedSession(item.id.clone()));
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Delete").clicked() {
+            actions.push(AppAction::DeleteSavedSession(item.id.clone()));
+            ui.close();
+        }
     });
 }
 
@@ -464,6 +1130,8 @@ fn render_sftp_tab(
         state.sftp.path_input = ".".to_string();
         state.sftp.entries.clear();
         state.sftp.error = None;
+        state.sftp_editing_path = false;
+        state.sftp_focus_path = false;
         actions.push(AppAction::SftpNavigate {
             session_id: sid.to_string(),
             path: ".".to_string(),
@@ -472,6 +1140,7 @@ fn render_sftp_tab(
 
     // Path bar
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
         if icon_button(ui, atlas, PixelIcon::FileParent, 14.0, "Parent directory (..)").clicked() {
             let parent = parent_posix_path(&state.sftp.current_path);
             actions.push(AppAction::SftpNavigate {
@@ -479,16 +1148,119 @@ fn render_sftp_tab(
                 path: parent,
             });
         }
-        let resp = ui.add(
-            egui::TextEdit::singleline(&mut state.sftp.path_input)
-                .desired_width((ui.available_width() - 32.0).max(80.0)),
+
+        let trailing_w = 24.0 + ui.spacing().item_spacing.x;
+        let bar_w = (ui.available_width() - trailing_w).max(80.0);
+        let (bar_rect, bar_response) =
+            ui.allocate_exact_size(Vec2::new(bar_w, 24.0), Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(bar_rect, CornerRadius::same(2), theme.bg_surface);
+        painter.rect_stroke(
+            bar_rect,
+            CornerRadius::same(2),
+            Stroke::new(1.0, theme.border),
+            StrokeKind::Inside,
         );
-        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-            actions.push(AppAction::SftpNavigate {
-                session_id: sid.to_string(),
-                path: state.sftp.path_input.trim().to_string(),
-            });
+
+        let action_rect = Rect::from_center_size(
+            Pos2::new(
+                bar_rect.right() - 3.0 - ROW_TRIGGER_SIZE * 0.5,
+                bar_rect.center().y,
+            ),
+            Vec2::splat(ROW_TRIGGER_SIZE),
+        );
+        let action_response = ui
+            .interact(
+                action_rect,
+                bar_response.id.with("path_toggle"),
+                Sense::click(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let content_rect = Rect::from_min_max(
+            Pos2::new(bar_rect.left() + 4.0, bar_rect.top() + 2.0),
+            Pos2::new(action_rect.left() - 2.0, bar_rect.bottom() - 2.0),
+        );
+
+        if state.sftp_editing_path {
+            let action_hovered = action_response.hovered();
+            let action_clicked = action_response.clicked();
+            let _ = action_response.on_hover_text("Cancel path edit (Esc)");
+            paint_compact_trigger(
+                ui,
+                atlas,
+                action_rect,
+                PixelIcon::Close,
+                12.0,
+                action_hovered,
+                theme,
+            );
+
+            let focus_now = std::mem::take(&mut state.sftp_focus_path);
+            let mut edit_submit = false;
+            let mut edit_cancel = action_clicked;
+            let mut child_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt(("sftp_path_editor", sid))
+                    .max_rect(content_rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            let edit_response = child_ui.add(
+                egui::TextEdit::singleline(&mut state.sftp.path_input)
+                    .id(egui::Id::unique(("sftp_path_input", sid)))
+                    .frame(egui::Frame::NONE)
+                    .margin(egui::Margin::symmetric(1, 0))
+                    .font(FontId::monospace(11.0))
+                    .desired_width(content_rect.width().max(40.0))
+                    .hint_text("/remote/path"),
+            );
+            if focus_now {
+                edit_response.request_focus();
+            }
+            let has_focus = edit_response.has_focus();
+            let lost_focus = edit_response.lost_focus();
+            let enter_pressed = child_ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let escape_pressed = child_ui.input(|i| i.key_pressed(egui::Key::Escape));
+            if escape_pressed {
+                edit_cancel = true;
+            } else if enter_pressed && (has_focus || lost_focus) {
+                edit_submit = true;
+            }
+
+            if edit_submit {
+                let path = state.sftp.path_input.trim().to_string();
+                if !path.is_empty() {
+                    actions.push(AppAction::SftpNavigate {
+                        session_id: sid.to_string(),
+                        path,
+                    });
+                }
+                state.sftp_editing_path = false;
+            } else if edit_cancel {
+                state.sftp_editing_path = false;
+                state.sftp.path_input = state.sftp.current_path.clone();
+            }
+        } else {
+            let edit_hovered = action_response.hovered();
+            let edit_clicked = action_response.clicked();
+            let _ = action_response.on_hover_text("Edit path");
+            paint_compact_trigger(
+                ui,
+                atlas,
+                action_rect,
+                PixelIcon::Edit,
+                12.0,
+                edit_hovered,
+                theme,
+            );
+            if edit_clicked {
+                state.sftp.path_input = state.sftp.current_path.clone();
+                state.sftp_editing_path = true;
+                state.sftp_focus_path = true;
+            }
+            let current_path = state.sftp.current_path.clone();
+            render_breadcrumbs(ui, content_rect, &current_path, sid, theme, actions);
         }
+
         if icon_button(ui, atlas, PixelIcon::Refresh, 14.0, "Refresh").clicked() {
             actions.push(AppAction::SftpRefresh(sid.to_string()));
         }
@@ -566,69 +1338,197 @@ fn render_sftp_tab(
 
     ui.separator();
 
+    // Table sub-header
+    let (header_rect, _) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), Sense::hover());
+    let header_painter = ui.painter();
+    header_painter.text(
+        Pos2::new(header_rect.left() + 22.0, header_rect.center().y),
+        Align2::LEFT_CENTER,
+        "Name",
+        FontId::proportional(10.0),
+        theme.fg_muted,
+    );
+    header_painter.text(
+        Pos2::new(header_rect.right() - 6.0, header_rect.center().y),
+        Align2::RIGHT_CENTER,
+        "Size",
+        FontId::proportional(10.0),
+        theme.fg_muted,
+    );
+    header_painter.line_segment(
+        [
+            Pos2::new(header_rect.left(), header_rect.bottom() - 0.5),
+            Pos2::new(header_rect.right(), header_rect.bottom() - 0.5),
+        ],
+        Stroke::new(1.0, theme.border),
+    );
+
     let file_filter = state.sftp.filter.trim().to_lowercase();
     let entries = state.sftp.entries.clone();
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
+        .id_salt("sftp_file_list")
         .show(ui, |ui| {
-            for entry in entries {
-                if !file_filter.is_empty() && !entry.name.to_lowercase().contains(&file_filter) {
-                    continue;
+            let visible: Vec<_> = entries
+                .iter()
+                .filter(|entry| {
+                    entry.name == ".."
+                        || file_filter.is_empty()
+                        || entry.name.to_lowercase().contains(&file_filter)
+                })
+                .collect();
+            if visible.is_empty() {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("No files match this filter.")
+                        .size(11.5)
+                        .color(theme.fg_muted),
+                );
+                return;
+            }
+
+            for entry in visible {
+                let (rect, response) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), COMPACT_ROW_HEIGHT),
+                    Sense::click(),
+                );
+                let row_id = response.id;
+                let perms_str = entry
+                    .permissions
+                    .map(|p| format!("{:04o}", p & 0o7777))
+                    .unwrap_or_default();
+                let response = response
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(format!("{}  {}", entry.path, perms_str));
+                let row_hovered = ui.rect_contains_pointer(rect);
+
+                if row_hovered {
+                    ui.painter()
+                        .rect_filled(rect, CornerRadius::same(2), theme.bg_hover);
                 }
                 let icon = PixelIconAtlas::file_icon_for_name(&entry.name, entry.is_dir);
-                ui.horizontal(|ui| {
-                    atlas.image(ui, icon, 15.0);
-                    let name_col = if entry.is_dir {
-                        theme.accent
-                    } else {
-                        theme.fg_primary
-                    };
-                    let perms_str = entry
-                        .permissions
-                        .map(|p| format!("{:04o}", p & 0o7777))
-                        .unwrap_or_default();
-                    let resp = ui
-                        .selectable_label(
-                            false,
-                            RichText::new(&entry.name).size(12.0).color(name_col),
-                        )
-                        .on_hover_text(format!("{}  {}", entry.path, perms_str));
-                    if resp.clicked() || resp.double_clicked() {
-                        if entry.is_dir {
-                            actions.push(AppAction::SftpNavigate {
-                                session_id: sid.to_string(),
-                                path: entry.path.clone(),
-                            });
-                        } else {
-                            actions.push(AppAction::SftpOpenPreview {
-                                session_id: sid.to_string(),
-                                remote_path: entry.path.clone(),
-                                file_name: entry.name.clone(),
-                            });
-                        }
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if icon_button(ui, atlas, PixelIcon::Trash, 12.0, "Delete").clicked() {
-                            state.sftp.pending_delete = Some((entry.path.clone(), entry.is_dir));
-                        }
-                        if !entry.is_dir {
-                            if icon_button(ui, atlas, PixelIcon::Download, 12.0, "Download")
-                                .clicked()
-                            {
-                                actions.push(AppAction::SftpDownload {
-                                    session_id: sid.to_string(),
-                                    remote_path: entry.path.clone(),
-                                    file_name: entry.name.clone(),
-                                });
-                            }
-                            ui.label(
-                                RichText::new(format_bytes(entry.size))
-                                    .size(10.5)
-                                    .color(theme.fg_muted),
-                            );
-                        }
-                    });
+                let icon_rect = Rect::from_min_size(
+                    Pos2::new(rect.left() + 4.0, rect.center().y - 7.5),
+                    Vec2::splat(15.0),
+                );
+                atlas.paint(ui.painter(), icon, icon_rect, Color32::WHITE);
+
+                let del_rect = Rect::from_center_size(
+                    Pos2::new(
+                        rect.right() - 2.0 - ROW_TRIGGER_SIZE * 0.5,
+                        rect.center().y,
+                    ),
+                    Vec2::splat(ROW_TRIGGER_SIZE),
+                );
+                let dl_rect = if entry.is_dir {
+                    None
+                } else {
+                    Some(Rect::from_center_size(
+                        Pos2::new(
+                            del_rect.left() - 2.0 - ROW_TRIGGER_SIZE * 0.5,
+                            rect.center().y,
+                        ),
+                        Vec2::splat(ROW_TRIGGER_SIZE),
+                    ))
+                };
+                let del_response = ui
+                    .interact(del_rect, row_id.with("delete"), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text("Delete");
+                let del_hovered = del_response.hovered();
+                let del_clicked = del_response.clicked();
+                let dl_response = dl_rect.map(|r| {
+                    ui.interact(r, row_id.with("download"), Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text("Download")
                 });
+                let dl_hovered = dl_response.as_ref().is_some_and(|r| r.hovered());
+                let dl_clicked = dl_response.as_ref().is_some_and(|r| r.clicked());
+
+                let reserved_right = if entry.is_dir {
+                    ROW_TRIGGER_SIZE + 4.0
+                } else {
+                    ROW_TRIGGER_SIZE * 2.0 + 6.0
+                };
+                let size_right = rect.right() - reserved_right;
+                if !entry.is_dir {
+                    paint_text_right(
+                        ui.painter(),
+                        size_right,
+                        rect.center().y,
+                        52.0,
+                        &format_bytes(entry.size),
+                        FontId::monospace(10.0),
+                        theme.fg_muted,
+                    );
+                }
+                let name_right = if entry.is_dir {
+                    size_right
+                } else {
+                    size_right - 56.0
+                };
+                let name_x = icon_rect.right() + 5.0;
+                let name_color = if entry.is_dir {
+                    theme.accent
+                } else {
+                    theme.fg_primary
+                };
+                paint_text_left(
+                    ui.painter(),
+                    name_x,
+                    rect.center().y,
+                    (name_right - name_x).max(20.0),
+                    &entry.name,
+                    FontId::proportional(12.0),
+                    name_color,
+                );
+
+                if row_hovered {
+                    if let (Some(dl_rect), Some(_)) = (dl_rect, dl_response.as_ref()) {
+                        paint_compact_trigger(
+                            ui,
+                            atlas,
+                            dl_rect,
+                            PixelIcon::Download,
+                            12.0,
+                            dl_hovered,
+                            theme,
+                        );
+                    }
+                    paint_compact_trigger(
+                        ui,
+                        atlas,
+                        del_rect,
+                        PixelIcon::Trash,
+                        12.0,
+                        del_hovered,
+                        theme,
+                    );
+                }
+
+                if del_clicked {
+                    state.sftp.pending_delete = Some((entry.path.clone(), entry.is_dir));
+                } else if dl_clicked {
+                    actions.push(AppAction::SftpDownload {
+                        session_id: sid.to_string(),
+                        remote_path: entry.path.clone(),
+                        file_name: entry.name.clone(),
+                    });
+                } else if response.clicked() || response.double_clicked() {
+                    if entry.is_dir {
+                        actions.push(AppAction::SftpNavigate {
+                            session_id: sid.to_string(),
+                            path: entry.path.clone(),
+                        });
+                    } else {
+                        actions.push(AppAction::SftpOpenPreview {
+                            session_id: sid.to_string(),
+                            remote_path: entry.path.clone(),
+                            file_name: entry.name.clone(),
+                        });
+                    }
+                }
             }
         });
 }
@@ -651,28 +1551,74 @@ fn render_snippets_tab(
             actions.push(AppAction::OpenSnippetEditor(None));
         }
     });
-    ui.separator();
 
     let filter = state.snippet_filter.trim().to_lowercase();
     let snippets = manager.snippets();
+
+    let mut categories: Vec<String> = Vec::new();
+    for sn in &snippets {
+        let cat = snippet_category(sn);
+        if !categories.iter().any(|c| c.eq_ignore_ascii_case(&cat)) {
+            categories.push(cat);
+        }
+    }
+    categories.sort_by_key(|a| a.to_lowercase());
+
+    if !state.selected_snippet_cat.is_empty()
+        && !categories
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(&state.selected_snippet_cat))
+    {
+        state.selected_snippet_cat.clear();
+    }
+
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+        if pill_button(ui, "All", state.selected_snippet_cat.is_empty(), theme) {
+            state.selected_snippet_cat.clear();
+        }
+        for cat in &categories {
+            let selected = state.selected_snippet_cat.eq_ignore_ascii_case(cat);
+            if pill_button(ui, cat, selected, theme) {
+                if selected {
+                    state.selected_snippet_cat.clear();
+                } else {
+                    state.selected_snippet_cat = cat.clone();
+                }
+            }
+        }
+    });
+    ui.separator();
+
     let mut grouped: BTreeMap<String, Vec<SavedSnippet>> = BTreeMap::new();
     for sn in snippets {
+        let cat = snippet_category(&sn);
+        if !state.selected_snippet_cat.is_empty()
+            && !cat.eq_ignore_ascii_case(&state.selected_snippet_cat)
+        {
+            continue;
+        }
         let hay = format!("{} {} {} {}", sn.name, sn.category, sn.command, sn.description)
             .to_lowercase();
         if !filter.is_empty() && !hay.contains(&filter) {
             continue;
         }
-        let cat = if sn.category.trim().is_empty() {
-            "General".to_string()
-        } else {
-            sn.category.clone()
-        };
         grouped.entry(cat).or_default().push(sn);
     }
 
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            if grouped.is_empty() {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("No snippets match the active filter.")
+                        .size(11.5)
+                        .color(theme.fg_muted),
+                );
+                return;
+            }
             for (cat, items) in grouped {
                 egui::CollapsingHeader::new(
                     RichText::new(format!("{cat} ({})", items.len()))
@@ -757,8 +1703,14 @@ fn render_snippets_tab(
                                         },
                                     );
                                 });
+                                let cmd_preview = if sn.command.chars().count() > 64 {
+                                    let t: String = sn.command.chars().take(63).collect();
+                                    format!("{t}…")
+                                } else {
+                                    sn.command.clone()
+                                };
                                 ui.label(
-                                    RichText::new(&sn.command)
+                                    RichText::new(cmd_preview)
                                         .size(10.5)
                                         .monospace()
                                         .color(theme.fg_muted),
@@ -955,6 +1907,7 @@ fn render_tunnels_tab(
 fn render_ai_hub_tab(
     ui: &mut Ui,
     atlas: &PixelIconAtlas,
+    state: &mut SidebarState,
     manager: &Arc<SessionManager>,
     agent_port: u16,
     theme: &AppTheme,
@@ -994,32 +1947,65 @@ fn render_ai_hub_tab(
 
     ui.add_space(6.0);
     ui.label(
-        RichText::new("Permission Guard")
-            .size(11.0)
+        RichText::new("PERMISSION GUARD")
+            .size(10.5)
+            .strong()
             .color(theme.fg_muted),
     );
-    ui.horizontal(|ui| {
-        for mode in [
-            AgentPermissionMode::FullAccess,
-            AgentPermissionMode::ReadOnly,
-            AgentPermissionMode::Paused,
-        ] {
-            let selected = perm == mode;
-            if ui
-                .selectable_label(
-                    selected,
-                    RichText::new(mode.label()).size(11.5).color(if selected {
-                        theme.accent
+    ui.add_space(3.0);
+
+    // 3-segment framed guard selector
+    egui::Frame::new()
+        .fill(theme.bg_rail)
+        .stroke(Stroke::new(1.0, theme.border))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(egui::Margin::same(2))
+        .show(ui, |ui| {
+            let modes = [
+                (AgentPermissionMode::FullAccess, "Full", theme.status_ok),
+                (AgentPermissionMode::ReadOnly, "Read", theme.status_warn),
+                (AgentPermissionMode::Paused, "Paused", theme.status_err),
+            ];
+            let seg_w = ((ui.available_width() - 4.0) / 3.0).max(48.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (mode, short_lbl, tone) in modes {
+                    let selected = perm == mode;
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(seg_w, 22.0), Sense::click());
+                    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                    let fill = if selected {
+                        theme.bg_surface
+                    } else if resp.hovered() {
+                        theme.bg_hover
                     } else {
-                        theme.fg_primary
-                    }),
-                )
-                .clicked()
-            {
-                actions.push(AppAction::SetPermissionMode(mode));
-            }
-        }
-    });
+                        Color32::TRANSPARENT
+                    };
+                    if fill != Color32::TRANSPARENT {
+                        ui.painter().rect_filled(rect, CornerRadius::same(2), fill);
+                    }
+                    if selected {
+                        ui.painter().rect_stroke(
+                            rect,
+                            CornerRadius::same(2),
+                            Stroke::new(1.0, tone),
+                            StrokeKind::Inside,
+                        );
+                    }
+                    let txt_col = if selected { tone } else { theme.fg_muted };
+                    ui.painter().text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        short_lbl,
+                        FontId::proportional(11.0),
+                        txt_col,
+                    );
+                    if resp.clicked() {
+                        actions.push(AppAction::SetPermissionMode(mode));
+                    }
+                }
+            });
+        });
 
     ui.add_space(4.0);
     let mut require_tok = settings.agent_require_token;
@@ -1052,52 +2038,94 @@ fn render_ai_hub_tab(
 
     ui.add_space(6.0);
     ui.label(
-        RichText::new("One-Click MCP Config")
-            .size(11.0)
+        RichText::new("CLIENT MCP CONFIG")
+            .size(10.5)
+            .strong()
             .color(theme.fg_muted),
     );
+    ui.add_space(3.0);
+
     let token_opt = if settings.agent_require_token {
         Some(settings.agent_token.as_str())
     } else {
         None
     };
     let snippets = ams_agent::mcp_config_snippets(agent_port, token_opt);
+    let tabs = [
+        ("OpenCode", snippets.opencode.as_str(), "Copied OpenCode MCP config"),
+        ("Claude", snippets.claude_code.as_str(), "Copied Claude Code MCP config"),
+        ("Cursor", snippets.cursor.as_str(), "Copied Cursor MCP config"),
+        ("HTTP", snippets.http_url.as_str(), "Copied MCP HTTP endpoint"),
+    ];
+    state.ai_config_tab = state.ai_config_tab.min(tabs.len() - 1);
 
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-        if ui.button("Claude Code").clicked() {
-            actions.push(AppAction::CopyText {
-                text: snippets.claude_code.clone(),
-                toast: "Copied Claude Code MCP config".to_string(),
-            });
-        }
-        if ui.button("OpenCode").clicked() {
-            actions.push(AppAction::CopyText {
-                text: snippets.opencode.clone(),
-                toast: "Copied OpenCode MCP config".to_string(),
-            });
-        }
-        if ui.button("Cursor").clicked() {
-            actions.push(AppAction::CopyText {
-                text: snippets.cursor.clone(),
-                toast: "Copied Cursor MCP config".to_string(),
-            });
-        }
-        if ui.button("HTTP URL").clicked() {
-            actions.push(AppAction::CopyText {
-                text: snippets.http_url.clone(),
-                toast: "Copied MCP HTTP endpoint".to_string(),
-            });
+        for (idx, (lbl, _, _)) in tabs.iter().enumerate() {
+            let active = state.ai_config_tab == idx;
+            let btn = egui::Button::new(
+                RichText::new(*lbl)
+                    .size(10.5)
+                    .color(if active { theme.fg_primary } else { theme.fg_muted }),
+            )
+            .fill(if active { theme.bg_surface } else { theme.bg_panel })
+            .stroke(Stroke::new(1.0, if active { theme.accent } else { theme.border }))
+            .corner_radius(CornerRadius::same(2));
+            if ui.add(btn).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                state.ai_config_tab = idx;
+            }
         }
     });
+
+    let (client_lbl, cfg_text, copy_toast) = tabs[state.ai_config_tab];
+    ui.add_space(4.0);
+    egui::Frame::new()
+        .fill(theme.bg_terminal)
+        .stroke(Stroke::new(1.0, theme.border))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(egui::Margin::same(6))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(client_lbl)
+                        .size(10.0)
+                        .strong()
+                        .color(theme.fg_muted),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if compact_copy_button(ui, atlas, "Copy", theme) {
+                        actions.push(AppAction::CopyText {
+                            text: cfg_text.to_string(),
+                            toast: copy_toast.to_string(),
+                        });
+                    }
+                });
+            });
+            egui::ScrollArea::vertical()
+                .max_height(88.0)
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(cfg_text)
+                            .size(10.0)
+                            .monospace()
+                            .color(if theme.is_dark_term {
+                                theme.term_fg
+                            } else {
+                                theme.fg_primary
+                            }),
+                    );
+                });
+        });
 
     ui.add_space(6.0);
     ui.separator();
     ui.label(
-        RichText::new("Live AI Activity Feed")
-            .size(11.0)
+        RichText::new("RECENT AGENT ACTIVITY")
+            .size(10.5)
+            .strong()
             .color(theme.fg_muted),
     );
+    ui.add_space(3.0);
 
     let events = manager.recent_agent_events();
     egui::ScrollArea::vertical()
@@ -1106,35 +2134,74 @@ fn render_ai_hub_tab(
             if events.is_empty() {
                 ui.label(
                     RichText::new(
-                        "No agent calls yet. Copy an MCP config above to connect Claude Code, OpenCode, or Cursor.",
+                        "No agent calls yet. Copy a client config above to connect OpenCode, Claude Code, or Cursor.",
                     )
                     .size(11.5)
                     .color(theme.fg_muted),
                 );
             } else {
                 for ev in events.iter().rev() {
-                    let badge_col = if ev.allowed {
-                        theme.accent_secondary
+                    let (badge_txt, badge_col) = if ev.allowed {
+                        ("OK", theme.status_ok)
                     } else {
-                        theme.status_err
+                        ("BLOCK", theme.status_err)
                     };
                     let ts = ev.timestamp.format("%H:%M:%S");
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(format!("[{ts}]"))
-                                .size(10.5)
-                                .color(theme.fg_muted)
-                                .monospace(),
-                        );
-                        ui.label(RichText::new(&ev.tool).size(11.0).color(badge_col).strong());
-                    });
-                    if !ev.summary.is_empty() {
-                        ui.label(
-                            RichText::new(&ev.summary)
-                                .size(11.0)
-                                .color(theme.fg_muted),
-                        );
-                    }
+                    egui::Frame::new()
+                        .fill(theme.bg_surface)
+                        .stroke(Stroke::new(1.0, theme.border))
+                        .corner_radius(CornerRadius::same(2))
+                        .inner_margin(egui::Margin::symmetric(6, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                egui::Frame::new()
+                                    .fill(badge_col.gamma_multiply(0.18))
+                                    .stroke(Stroke::new(1.0, badge_col.gamma_multiply(0.7)))
+                                    .corner_radius(CornerRadius::same(2))
+                                    .inner_margin(egui::Margin::symmetric(4, 1))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(badge_txt)
+                                                .size(9.5)
+                                                .strong()
+                                                .color(badge_col),
+                                        );
+                                    });
+                                ui.label(
+                                    RichText::new(&ev.tool)
+                                        .size(11.0)
+                                        .strong()
+                                        .color(theme.fg_primary),
+                                );
+                                if let Some(ref sid) = ev.session_id {
+                                    ui.label(
+                                        RichText::new(sid)
+                                            .size(10.0)
+                                            .monospace()
+                                            .color(theme.accent),
+                                    );
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{ts}"))
+                                                .size(10.0)
+                                                .monospace()
+                                                .color(theme.fg_muted),
+                                        );
+                                    },
+                                );
+                            });
+                            if !ev.summary.is_empty() {
+                                ui.label(
+                                    RichText::new(&ev.summary)
+                                        .size(10.5)
+                                        .color(theme.fg_muted),
+                                );
+                            }
+                        });
                     ui.add_space(3.0);
                 }
             }

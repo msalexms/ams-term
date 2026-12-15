@@ -7,7 +7,7 @@ use ams_core::{
     SavedProtocol, SavedSession, SavedSnippet, SessionHandle, SessionId, SessionManager,
     SessionStatus, SftpEntry, ShellType, ThemeName, TunnelInfo,
 };
-use egui::{CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
+use egui::{Color32, CornerRadius, FontId, Pos2, Rect, RichText, Stroke, Vec2};
 use tokio::sync::mpsc;
 
 use crate::actions::{
@@ -21,7 +21,7 @@ use crate::modals::{
     render_search_overlay, render_session_editor_modal, render_settings_modal,
     render_sftp_preview_modal, render_snippet_editor_modal,
 };
-use crate::pixel_icons::{PixelIcon, PixelIconAtlas, icon_button, toolbar_button};
+use crate::pixel_icons::{PixelIcon, PixelIconAtlas, toolbar_button};
 use crate::sidebar::{SidebarState, render_activity_rail, render_sidebar_drawer};
 use crate::split_pane::{LayoutPreset, PaneId, PaneNode, SplitDir};
 use crate::terminal_widget::{TerminalPaneOpts, TerminalViewState, render_terminal_pane};
@@ -86,6 +86,8 @@ pub struct AmsTermApp {
     atlas: PixelIconAtlas,
     tabs: Vec<TabWorkspace>,
     active_tab_idx: usize,
+    tab_custom_titles: HashMap<u64, String>,
+    renaming_tab: Option<(u64, String)>,
     show_home: bool,
     next_tab_id: u64,
     next_pane_id: u64,
@@ -141,6 +143,8 @@ impl AmsTermApp {
             atlas: PixelIconAtlas::default(),
             tabs: Vec::new(),
             active_tab_idx: 0,
+            tab_custom_titles: HashMap::new(),
+            renaming_tab: None,
             show_home: false,
             next_tab_id: 1,
             next_pane_id: 1,
@@ -183,6 +187,9 @@ impl AmsTermApp {
 
     fn set_toast(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), Instant::now()));
+        if let Some(ctx) = &self.egui_ctx {
+            ctx.request_repaint();
+        }
     }
 
     fn copy_to_clipboard(&mut self, text: &str, toast_msg: Option<&str>) {
@@ -445,6 +452,14 @@ impl AmsTermApp {
             return;
         }
         let tab = self.tabs.remove(tab_idx);
+        self.tab_custom_titles.remove(&tab.id);
+        if self
+            .renaming_tab
+            .as_ref()
+            .is_some_and(|(id, _)| *id == tab.id)
+        {
+            self.renaming_tab = None;
+        }
         let mut sids = Vec::new();
         tab.root.collect_session_ids(&mut sids);
         let manager = self.manager.clone();
@@ -1142,8 +1157,20 @@ impl AmsTermApp {
                     if keep_idx < self.tabs.len() {
                         let keep = self.tabs.remove(keep_idx);
                         let mut to_close = Vec::new();
+                        let mut closed_tab_ids = Vec::new();
                         for t in self.tabs.drain(..) {
+                            closed_tab_ids.push(t.id);
                             t.root.collect_session_ids(&mut to_close);
+                        }
+                        for id in closed_tab_ids {
+                            self.tab_custom_titles.remove(&id);
+                            if self
+                                .renaming_tab
+                                .as_ref()
+                                .is_some_and(|(rid, _)| *rid == id)
+                            {
+                                self.renaming_tab = None;
+                            }
                         }
                         self.tabs.push(keep);
                         self.active_tab_idx = 0;
@@ -1378,6 +1405,9 @@ impl AmsTermApp {
                     actions.push(AppAction::AdjustFontSize(1.0));
                 } else if i.key_pressed(egui::Key::Minus) {
                     actions.push(AppAction::AdjustFontSize(-1.0));
+                } else if let Some(idx) = ctrl_digit_tab_index(i, self.tabs.len()) {
+                    self.active_tab_idx = idx;
+                    self.show_home = false;
                 } else if i.key_pressed(egui::Key::Tab) && self.tabs.len() > 1 {
                     self.active_tab_idx = (self.active_tab_idx + 1) % self.tabs.len();
                     self.show_home = false;
@@ -1387,6 +1417,8 @@ impl AmsTermApp {
                     actions.push(AppAction::SplitActivePane(SplitDir::Horizontal));
                 } else if i.key_pressed(egui::Key::E) {
                     actions.push(AppAction::SplitActivePane(SplitDir::Vertical));
+                } else if i.key_pressed(egui::Key::T) {
+                    actions.push(AppAction::DuplicateTab(self.active_tab_idx));
                 } else if i.key_pressed(egui::Key::Tab) && self.tabs.len() > 1 {
                     self.active_tab_idx = if self.active_tab_idx == 0 {
                         self.tabs.len() - 1
@@ -1431,7 +1463,7 @@ impl eframe::App for AmsTermApp {
         let theme = AppTheme::from_name(active_theme_name);
 
         if let Some((_, at)) = &self.toast
-            && at.elapsed() > Duration::from_secs(3)
+            && at.elapsed() > Duration::from_millis(3200)
         {
             self.toast = None;
         }
@@ -1761,6 +1793,23 @@ impl eframe::App for AmsTermApp {
                         ui.label(RichText::new("Home").size(11.0).color(theme.fg_muted));
                     }
 
+                    let split_leaf_count = if self.show_home {
+                        0
+                    } else {
+                        self.tabs
+                            .get(self.active_tab_idx)
+                            .map(|t| t.root.leaf_count())
+                            .unwrap_or(0)
+                    };
+                    if split_leaf_count > 1 {
+                        ui.separator();
+                        ui.label(
+                            RichText::new(format!("{} panes", split_leaf_count))
+                                .size(11.0)
+                                .color(theme.fg_muted),
+                        );
+                    }
+
                     if self.multi_exec {
                         ui.separator();
                         ui.colored_label(
@@ -1771,11 +1820,6 @@ impl eframe::App for AmsTermApp {
                         );
                     }
 
-                    if let Some((ref msg, _)) = self.toast {
-                        ui.separator();
-                        ui.colored_label(theme.accent, RichText::new(msg).size(11.0));
-                    }
-
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let perm = self.manager.permission_mode();
                         let dot_col = match perm {
@@ -1783,21 +1827,84 @@ impl eframe::App for AmsTermApp {
                             AgentPermissionMode::ReadOnly => theme.status_warn,
                             AgentPermissionMode::Paused => theme.status_err,
                         };
-                        if ui
-                            .selectable_label(
-                                false,
+                        ui.scope(|ui| {
+                            ui.spacing_mut().button_padding = Vec2::new(6.0, 1.0);
+                            let visuals = ui.visuals_mut();
+                            visuals.widgets.inactive.bg_fill = theme.bg_surface;
+                            visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, theme.border);
+                            visuals.widgets.inactive.corner_radius = CornerRadius::same(2);
+                            visuals.widgets.hovered.bg_fill = theme.bg_hover;
+                            visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, theme.accent);
+                            visuals.widgets.hovered.corner_radius = CornerRadius::same(2);
+                            visuals.widgets.active.bg_fill = theme.bg_hover;
+                            visuals.widgets.active.bg_stroke = Stroke::new(1.0, theme.accent);
+                            visuals.widgets.active.corner_radius = CornerRadius::same(2);
+                            let _ = ui.menu_button(
                                 RichText::new(format!(
-                                    "MCP :{} ({})",
+                                    "● MCP :{} ({})",
                                     self.agent_port,
                                     perm.label()
                                 ))
                                 .size(11.0)
                                 .color(dot_col),
-                            )
-                            .clicked()
-                        {
-                            actions.push(AppAction::SelectSidebarTab(SidebarTab::AiHub));
-                        }
+                                |ui| {
+                                    ui.set_min_width(196.0);
+                                    ui.horizontal(|ui| {
+                                        self.atlas.image(ui, PixelIcon::AiRobot, 14.0);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "MCP Server :{}",
+                                                self.agent_port
+                                            ))
+                                            .size(11.5)
+                                            .strong(),
+                                        );
+                                    });
+                                    ui.separator();
+                                    ui.label(
+                                        RichText::new("Agent permission mode")
+                                            .size(10.5)
+                                            .color(theme.fg_muted),
+                                    );
+                                    for mode in [
+                                        AgentPermissionMode::FullAccess,
+                                        AgentPermissionMode::ReadOnly,
+                                        AgentPermissionMode::Paused,
+                                    ] {
+                                        let is_cur = perm == mode;
+                                        let mode_col = match mode {
+                                            AgentPermissionMode::FullAccess => theme.status_ok,
+                                            AgentPermissionMode::ReadOnly => theme.status_warn,
+                                            AgentPermissionMode::Paused => theme.status_err,
+                                        };
+                                        let mark = if is_cur { "●" } else { "○" };
+                                        if ui
+                                            .selectable_label(
+                                                is_cur,
+                                                RichText::new(format!("{mark}  {}", mode.label()))
+                                                    .size(11.5)
+                                                    .color(if is_cur {
+                                                        mode_col
+                                                    } else {
+                                                        theme.fg_primary
+                                                    }),
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.push(AppAction::SetPermissionMode(mode));
+                                            ui.close();
+                                        }
+                                    }
+                                    ui.separator();
+                                    if ui.button("Open AI Hub").clicked() {
+                                        actions.push(AppAction::SelectSidebarTab(
+                                            SidebarTab::AiHub,
+                                        ));
+                                        ui.close();
+                                    }
+                                },
+                            );
+                        });
 
                         ui.separator();
                         if ui
@@ -1891,72 +1998,175 @@ impl eframe::App for AmsTermApp {
             || self.settings_modal.open
             || self.sidebar.sftp.preview.is_some();
 
+        let mut toast_anchor: Option<Pos2> = None;
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme.bg_terminal))
             .show(ui, |ui| {
-                // Dedicated Document Tab Strip (31px)
+                ui.spacing_mut().item_spacing.y = 0.0;
+                // Custom-painted, strictly flush 32px Document Tab Strip.
                 let tab_strip_rect = Rect::from_min_size(
                     ui.available_rect_before_wrap().min,
-                    Vec2::new(ui.available_width(), 31.0),
+                    Vec2::new(ui.available_width(), 32.0),
                 );
-                ui.painter()
-                    .rect_filled(tab_strip_rect, 0.0, theme.bg_ribbon);
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(tab_strip_rect.left(), tab_strip_rect.bottom()),
-                        Pos2::new(tab_strip_rect.right(), tab_strip_rect.bottom()),
-                    ],
-                    Stroke::new(1.0, theme.border),
-                );
+                {
+                    let mut strip_ui =
+                        ui.new_child(egui::UiBuilder::new().max_rect(tab_strip_rect));
+                    let strip_painter = strip_ui.painter().with_clip_rect(tab_strip_rect);
+                    strip_painter.rect_filled(tab_strip_rect, 0.0, theme.bg_ribbon);
+                    strip_painter.line_segment(
+                        [
+                            Pos2::new(tab_strip_rect.left(), tab_strip_rect.bottom() - 0.5),
+                            Pos2::new(tab_strip_rect.right(), tab_strip_rect.bottom() - 0.5),
+                        ],
+                        Stroke::new(1.0, theme.border),
+                    );
 
-                ui.scope_builder(egui::UiBuilder::new().max_rect(tab_strip_rect), |ui| {
-                    ui.horizontal_centered(|ui| {
-                        ui.spacing_mut().item_spacing.x = 3.0;
-                        ui.add_space(4.0);
+                    let tab_radius = CornerRadius {
+                        nw: 2,
+                        ne: 2,
+                        sw: 0,
+                        se: 0,
+                    };
 
-                        // Home button tab
-                        let home_fill = if self.show_home {
-                            theme.bg_surface
-                        } else {
-                            theme.tab_inactive_bg
-                        };
-                        let home_resp = egui::Frame::new()
-                            .fill(home_fill)
-                            .stroke(Stroke::new(1.0, theme.border))
-                            .corner_radius(CornerRadius::same(2))
-                            .inner_margin(egui::Margin::symmetric(8, 4))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    self.atlas.image(ui, PixelIcon::Home, 14.0);
-                                    if ui
-                                        .selectable_label(
-                                            false,
-                                            RichText::new("Home").size(11.5).color(
-                                                if self.show_home {
-                                                    theme.fg_primary
-                                                } else {
-                                                    theme.fg_muted
-                                                },
-                                            ),
-                                        )
-                                        .clicked()
-                                    {
-                                        actions.push(AppAction::ToggleHomeView(!self.show_home));
-                                    }
-                                });
-                            })
-                            .response;
-                        if home_resp.clicked() {
-                            actions.push(AppAction::ToggleHomeView(!self.show_home));
-                        }
+                    // ---- Home tab (28px tall, flush with the strip bottom) ----
+                    let home_font = FontId::proportional(11.5);
+                    let home_galley = strip_painter.layout_no_wrap(
+                        "Home".to_owned(),
+                        home_font,
+                        theme.fg_muted,
+                    );
+                    let home_w = 8.0 + 14.0 + 5.0 + home_galley.size().x + 9.0;
+                    let home_left = (tab_strip_rect.left() + 4.0).round();
+                    let home_rect = Rect::from_min_max(
+                        Pos2::new(home_left, tab_strip_rect.bottom() - 28.0),
+                        Pos2::new(home_left + home_w, tab_strip_rect.bottom()),
+                    );
+                    let home_resp = strip_ui
+                        .interact(
+                            home_rect,
+                            egui::Id::unique("ams_home_tab"),
+                            egui::Sense::click(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let home_hovered = home_resp.hovered();
+                    let home_fill = if self.show_home {
+                        theme.bg_surface
+                    } else if home_hovered {
+                        theme.bg_hover
+                    } else {
+                        theme.tab_inactive_bg
+                    };
+                    strip_painter.rect_filled(home_rect, tab_radius, home_fill);
+                    if self.show_home {
+                        strip_painter.rect_stroke(
+                            home_rect,
+                            tab_radius,
+                            Stroke::new(1.0, theme.border),
+                            egui::StrokeKind::Inside,
+                        );
+                        let accent_bar = Rect::from_min_max(
+                            Pos2::new(home_rect.left() + 1.0, home_rect.top()),
+                            Pos2::new(home_rect.right() - 1.0, home_rect.top() + 2.0),
+                        );
+                        strip_painter.rect_filled(
+                            accent_bar,
+                            CornerRadius {
+                                nw: 1,
+                                ne: 1,
+                                sw: 0,
+                                se: 0,
+                            },
+                            theme.accent,
+                        );
+                    } else {
+                        strip_painter.rect_stroke(
+                            home_rect,
+                            tab_radius,
+                            Stroke::new(1.0, theme.border.gamma_multiply(0.55)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    // Open bottom edge so the tab sits flush on the strip baseline.
+                    let home_bottom = Rect::from_min_max(
+                        Pos2::new(home_rect.left() + 1.0, home_rect.bottom() - 1.0),
+                        Pos2::new(home_rect.right() - 1.0, home_rect.bottom()),
+                    );
+                    strip_painter.rect_filled(home_bottom, 0.0, home_fill);
 
-                        // Session tabs
-                        let mut tab_to_close = None;
-                        let mut tab_to_focus = None;
+                    let home_text_col = if self.show_home || home_hovered {
+                        theme.fg_primary
+                    } else {
+                        theme.fg_muted
+                    };
+                    let home_icon_rect = Rect::from_min_size(
+                        Pos2::new(
+                            (home_rect.left() + 8.0).round(),
+                            (home_rect.center().y - 7.0).round(),
+                        ),
+                        Vec2::splat(14.0),
+                    );
+                    self.atlas.paint(
+                        &strip_painter,
+                        PixelIcon::Home,
+                        home_icon_rect,
+                        Color32::WHITE,
+                    );
+                    let home_text_galley = strip_painter.layout_no_wrap(
+                        "Home".to_owned(),
+                        FontId::proportional(11.5),
+                        home_text_col,
+                    );
+                    strip_painter.galley(
+                        Pos2::new(
+                            (home_icon_rect.right() + 5.0).round(),
+                            (home_rect.center().y - home_text_galley.size().y * 0.5).round(),
+                        ),
+                        home_text_galley,
+                        home_text_col,
+                    );
+                    if home_resp.clicked() {
+                        actions.push(AppAction::ToggleHomeView(!self.show_home));
+                    }
 
+                    // ---- '+ new tab' trigger rect (26x26, anchored top-right) ----
+                    let plus_rect = Rect::from_min_size(
+                        Pos2::new(
+                            (tab_strip_rect.right() - 6.0 - 26.0).round(),
+                            (tab_strip_rect.top() + 3.0).round(),
+                        ),
+                        Vec2::splat(26.0),
+                    );
+                    let scroll_left = home_rect.right() + 4.0;
+                    let scroll_right = (plus_rect.left() - 4.0).max(scroll_left);
+                    let scroll_rect = Rect::from_min_max(
+                        Pos2::new(scroll_left, tab_strip_rect.top()),
+                        Pos2::new(scroll_right, tab_strip_rect.bottom()),
+                    );
+
+                    let mut renaming = self.renaming_tab.take();
+                    let mut pending_rename: Option<(u64, String)> = None;
+                    let mut pending_reset_title: Option<u64> = None;
+                    let mut pending_commit_rename: Option<(u64, String)> = None;
+                    let mut tab_to_focus: Option<usize> = None;
+                    let mut tab_to_close: Option<usize> = None;
+
+                    if scroll_rect.width() > 8.0 {
+                        let overlay_painter =
+                            strip_ui.painter().with_clip_rect(Rect::from_min_max(
+                                Pos2::new(scroll_rect.left(), tab_strip_rect.top()),
+                                Pos2::new(scroll_rect.right(), tab_strip_rect.bottom() + 0.5),
+                            ));
+                        let mut scroll_ui = strip_ui
+                            .new_child(egui::UiBuilder::new().max_rect(scroll_rect));
                         egui::ScrollArea::horizontal()
-                            .max_width((ui.available_width() - 40.0).max(120.0))
-                            .show(ui, |ui| {
+                            .id_salt("ams_doc_tabs_scroll")
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                            )
+                            .auto_shrink([false, false])
+                            .max_width(scroll_rect.width())
+                            .max_height(scroll_rect.height())
+                            .show(&mut scroll_ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 2.0;
                                     for (idx, tab) in self.tabs.iter().enumerate() {
@@ -1966,8 +2176,16 @@ impl eframe::App for AmsTermApp {
                                         let sess_opt = sid_opt
                                             .as_deref()
                                             .and_then(|s| self.manager.get_session(s));
-                                        let title = tab.tab_title(&self.manager);
-                                        let short_title = if title.chars().count() > 22 {
+                                        let leaf_count = tab.root.leaf_count();
+                                        let base_title = tab.tab_title(&self.manager);
+                                        let custom_title =
+                                            self.tab_custom_titles.get(&tab.id).cloned();
+                                        let is_custom = custom_title.is_some();
+                                        let initial_edit_title =
+                                            custom_title.clone().unwrap_or_else(|| base_title.clone());
+                                        let title =
+                                            custom_title.unwrap_or_else(|| base_title.clone());
+                                        let display_title = if title.chars().count() > 22 {
                                             let t: String = title.chars().take(21).collect();
                                             format!("{t}…")
                                         } else {
@@ -1991,166 +2209,498 @@ impl eframe::App for AmsTermApp {
                                             None => (PixelIcon::ShellCmd, theme.fg_muted, false),
                                         };
 
-                                        let fill = if is_active {
+                                        let is_renaming = renaming
+                                            .as_ref()
+                                            .is_some_and(|(id, _)| *id == tab.id);
+
+                                        let title_font = FontId::proportional(11.5);
+                                        let title_w = if is_renaming {
+                                            112.0
+                                        } else {
+                                            let g = ui.painter().layout_no_wrap(
+                                                display_title.clone(),
+                                                title_font.clone(),
+                                                theme.fg_primary,
+                                            );
+                                            g.size().x.clamp(24.0, 132.0)
+                                        };
+                                        let badge_text = if leaf_count > 1 {
+                                            Some(format!("{}×", leaf_count))
+                                        } else {
+                                            None
+                                        };
+                                        let badge_galley = badge_text.as_ref().map(|b| {
+                                            ui.painter().layout_no_wrap(
+                                                b.clone(),
+                                                FontId::proportional(9.5),
+                                                theme.fg_muted,
+                                            )
+                                        });
+                                        let badge_w = badge_galley
+                                            .as_ref()
+                                            .map(|g| g.size().x + 6.0)
+                                            .unwrap_or(0.0);
+
+                                        let gap = 5.0;
+                                        let pad_l = 7.0;
+                                        let pad_r = 4.0;
+                                        let mut tab_w = pad_l
+                                            + 14.0
+                                            + gap
+                                            + 6.0
+                                            + gap
+                                            + title_w
+                                            + gap
+                                            + 16.0
+                                            + pad_r;
+                                        if badge_galley.is_some() {
+                                            tab_w += gap + badge_w;
+                                        }
+                                        if ai_live {
+                                            tab_w += gap + 12.0;
+                                        }
+
+                                        let (alloc_rect, _) = ui.allocate_exact_size(
+                                            Vec2::new(tab_w, 32.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        let tab_h = if is_active { 28.0 } else { 26.0 };
+                                        let tab_rect = Rect::from_min_max(
+                                            Pos2::new(
+                                                alloc_rect.left(),
+                                                tab_strip_rect.bottom() - tab_h,
+                                            ),
+                                            Pos2::new(alloc_rect.right(), tab_strip_rect.bottom()),
+                                        );
+                                        let tab_resp = ui
+                                            .interact(
+                                                tab_rect,
+                                                egui::Id::unique(("ams_tab", tab.id)),
+                                                egui::Sense::click(),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        let hovered = tab_resp.hovered();
+                                        let painter = ui.painter().with_clip_rect(
+                                            ui.clip_rect().intersect(scroll_rect),
+                                        );
+
+                                        let tab_fill = if is_active {
                                             theme.tab_active_bg
+                                        } else if hovered {
+                                            theme.bg_hover
                                         } else {
                                             theme.tab_inactive_bg
                                         };
-
-                                        let frame_resp = egui::Frame::new()
-                                            .fill(fill)
-                                            .stroke(Stroke::new(
-                                                1.0,
-                                                if is_active {
-                                                    theme.border
-                                                } else {
-                                                    theme.border.gamma_multiply(0.6)
-                                                },
-                                            ))
-                                            .corner_radius(CornerRadius::same(2))
-                                            .inner_margin(egui::Margin::symmetric(7, 4))
-                                            .show(ui, |ui| {
-                                                ui.horizontal(|ui| {
-                                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                                    self.atlas.image(ui, proto_icon, 14.0);
-                                                    ui.label(
-                                                        RichText::new("●").size(8.0).color(dot_col),
-                                                    );
-                                                    let lbl = ui.selectable_label(
-                                                        false,
-                                                        RichText::new(&short_title)
-                                                            .size(11.5)
-                                                            .color(if is_active {
-                                                                if theme.is_dark_term {
-                                                                    theme.term_fg
-                                                                } else {
-                                                                    theme.fg_primary
-                                                                }
-                                                            } else {
-                                                                theme.fg_muted
-                                                            }),
-                                                    );
-                                                    if lbl.clicked() {
-                                                        tab_to_focus = Some(idx);
-                                                    }
-                                                    if lbl.middle_clicked() {
-                                                        tab_to_close = Some(idx);
-                                                    }
-                                                    lbl.context_menu(|ui| {
-                                                        if ui.button("Duplicate Tab").clicked() {
-                                                            actions
-                                                                .push(AppAction::DuplicateTab(idx));
-                                                            ui.close();
-                                                        }
-                                                        if ui.button("Split Horizontal").clicked() {
-                                                            tab_to_focus = Some(idx);
-                                                            actions.push(
-                                                                AppAction::SplitActivePane(
-                                                                    SplitDir::Horizontal,
-                                                                ),
-                                                            );
-                                                            ui.close();
-                                                        }
-                                                        if ui.button("Split Vertical").clicked() {
-                                                            tab_to_focus = Some(idx);
-                                                            actions.push(
-                                                                AppAction::SplitActivePane(
-                                                                    SplitDir::Vertical,
-                                                                ),
-                                                            );
-                                                            ui.close();
-                                                        }
-                                                        ui.separator();
-                                                        if ui.button("Close Other Tabs").clicked() {
-                                                            actions.push(AppAction::CloseOtherTabs(
-                                                                idx,
-                                                            ));
-                                                            ui.close();
-                                                        }
-                                                        if ui.button("Close Tab").clicked() {
-                                                            tab_to_close = Some(idx);
-                                                            ui.close();
-                                                        }
-                                                    });
-
-                                                    if ai_live {
-                                                        self.atlas.image(
-                                                            ui,
-                                                            PixelIcon::AiSpark,
-                                                            12.0,
-                                                        );
-                                                    }
-                                                    if icon_button(
-                                                        ui,
-                                                        &self.atlas,
-                                                        PixelIcon::Close,
-                                                        10.0,
-                                                        "Close Tab",
-                                                    )
-                                                    .clicked()
-                                                    {
-                                                        tab_to_close = Some(idx);
-                                                    }
-                                                });
-                                            });
-
+                                        painter.rect_filled(tab_rect, tab_radius, tab_fill);
                                         if is_active {
-                                            let r = frame_resp.response.rect;
-                                            ui.painter().line_segment(
-                                                [
-                                                    Pos2::new(r.left() + 1.0, r.top() + 1.0),
-                                                    Pos2::new(r.right() - 1.0, r.top() + 1.0),
-                                                ],
-                                                Stroke::new(2.0, theme.accent),
+                                            painter.rect_stroke(
+                                                tab_rect,
+                                                tab_radius,
+                                                Stroke::new(1.0, theme.border),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            let accent_bar = Rect::from_min_max(
+                                                Pos2::new(tab_rect.left() + 1.0, tab_rect.top()),
+                                                Pos2::new(
+                                                    tab_rect.right() - 1.0,
+                                                    tab_rect.top() + 2.0,
+                                                ),
+                                            );
+                                            painter.rect_filled(
+                                                accent_bar,
+                                                CornerRadius {
+                                                    nw: 1,
+                                                    ne: 1,
+                                                    sw: 0,
+                                                    se: 0,
+                                                },
+                                                theme.accent,
+                                            );
+                                            // Seamlessly connect the active tab down into the terminal.
+                                            let connect_rect = Rect::from_min_max(
+                                                Pos2::new(
+                                                    tab_rect.left() + 1.0,
+                                                    tab_rect.bottom() - 1.0,
+                                                ),
+                                                Pos2::new(
+                                                    tab_rect.right() - 1.0,
+                                                    tab_rect.bottom() + 0.5,
+                                                ),
+                                            );
+                                            overlay_painter.rect_filled(
+                                                connect_rect,
+                                                0.0,
+                                                theme.tab_active_bg,
+                                            );
+                                        } else {
+                                            painter.rect_stroke(
+                                                tab_rect,
+                                                tab_radius,
+                                                Stroke::new(
+                                                    1.0,
+                                                    theme.border.gamma_multiply(0.55),
+                                                ),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            let bottom_clear = Rect::from_min_max(
+                                                Pos2::new(
+                                                    tab_rect.left() + 1.0,
+                                                    tab_rect.bottom() - 1.0,
+                                                ),
+                                                Pos2::new(
+                                                    tab_rect.right() - 1.0,
+                                                    tab_rect.bottom(),
+                                                ),
+                                            );
+                                            painter.rect_filled(bottom_clear, 0.0, tab_fill);
+                                        }
+
+                                        let content_cy = tab_rect.center().y;
+                                        let title_col = if is_active {
+                                            if theme.is_dark_term {
+                                                theme.term_fg
+                                            } else {
+                                                theme.fg_primary
+                                            }
+                                        } else if hovered {
+                                            theme.fg_primary
+                                        } else {
+                                            theme.fg_muted
+                                        };
+
+                                        let mut x = tab_rect.left() + pad_l;
+                                        let icon_rect = Rect::from_min_size(
+                                            Pos2::new(x.round(), (content_cy - 7.0).round()),
+                                            Vec2::splat(14.0),
+                                        );
+                                        self.atlas.paint(
+                                            &painter,
+                                            proto_icon,
+                                            icon_rect,
+                                            Color32::WHITE,
+                                        );
+                                        x += 14.0 + gap;
+
+                                        painter.circle_filled(
+                                            Pos2::new((x + 3.0).round(), content_cy.round()),
+                                            3.0,
+                                            dot_col,
+                                        );
+                                        x += 6.0 + gap;
+
+                                        if is_renaming {
+                                            let edit_id = tab_rename_id(tab.id);
+                                            let edit_rect = Rect::from_min_size(
+                                                Pos2::new(x.round(), (content_cy - 9.0).round()),
+                                                Vec2::new(112.0, 18.0),
+                                            );
+                                            let mut commit_now: Option<String> = None;
+                                            let mut cancel_now = false;
+                                            if let Some((_, buf)) = renaming.as_mut() {
+                                                let edit_frame = egui::Frame::new()
+                                                    .fill(theme.bg_surface)
+                                                    .stroke(Stroke::new(1.0, theme.accent))
+                                                    .corner_radius(CornerRadius::same(2))
+                                                    .inner_margin(egui::Margin::symmetric(4, 1));
+                                                let edit_resp = ui.place(
+                                                    edit_rect,
+                                                    egui::TextEdit::singleline(buf)
+                                                        .id(edit_id)
+                                                        .font(FontId::proportional(11.5))
+                                                        .text_color(theme.fg_primary)
+                                                        .background_color(theme.bg_surface)
+                                                        .frame(edit_frame)
+                                                        .margin(egui::Margin::symmetric(4, 1))
+                                                        .desired_width(112.0),
+                                                );
+                                                let enter_pressed = ui.input(|i| {
+                                                    i.key_pressed(egui::Key::Enter)
+                                                });
+                                                let escape_pressed = ui.input(|i| {
+                                                    i.key_pressed(egui::Key::Escape)
+                                                });
+                                                if escape_pressed {
+                                                    cancel_now = true;
+                                                } else if enter_pressed || edit_resp.lost_focus() {
+                                                    commit_now = Some(buf.trim().to_string());
+                                                }
+                                            }
+                                            if cancel_now {
+                                                ui.ctx()
+                                                    .memory_mut(|m| m.surrender_focus(edit_id));
+                                                renaming = None;
+                                            } else if let Some(trimmed) = commit_now {
+                                                pending_commit_rename = Some((tab.id, trimmed));
+                                                renaming = None;
+                                            }
+                                        } else {
+                                            let title_galley = painter.layout_no_wrap(
+                                                display_title,
+                                                title_font,
+                                                title_col,
+                                            );
+                                            let title_pos = Pos2::new(
+                                                x.round(),
+                                                (content_cy - title_galley.size().y * 0.5).round(),
+                                            );
+                                            let title_clip = Rect::from_min_max(
+                                                Pos2::new(x, tab_rect.top() + 2.0),
+                                                Pos2::new(x + title_w, tab_rect.bottom()),
+                                            );
+                                            let title_painter = painter.with_clip_rect(
+                                                title_clip.intersect(painter.clip_rect()),
+                                            );
+                                            title_painter.galley(
+                                                title_pos,
+                                                title_galley,
+                                                title_col,
                                             );
                                         }
+                                        x += title_w + gap;
+
+                                        if let Some(badge_galley) = badge_galley {
+                                            let badge_pill = Rect::from_min_max(
+                                                Pos2::new(x.round(), (content_cy - 7.0).round()),
+                                                Pos2::new(
+                                                    (x + badge_w).round(),
+                                                    (content_cy + 7.0).round(),
+                                                ),
+                                            );
+                                            painter.rect_filled(
+                                                badge_pill,
+                                                CornerRadius::same(2),
+                                                with_alpha(theme.fg_muted, 0.16),
+                                            );
+                                            let badge_col = if is_active && theme.is_dark_term {
+                                                theme.term_muted
+                                            } else {
+                                                theme.fg_muted
+                                            };
+                                            painter.galley(
+                                                Pos2::new(
+                                                    (x + 3.0).round(),
+                                                    (content_cy - badge_galley.size().y * 0.5)
+                                                        .round(),
+                                                ),
+                                                badge_galley,
+                                                badge_col,
+                                            );
+                                            x += badge_w + gap;
+                                        }
+
+                                        if ai_live {
+                                            let spark_rect = Rect::from_min_size(
+                                                Pos2::new(x.round(), (content_cy - 6.0).round()),
+                                                Vec2::splat(12.0),
+                                            );
+                                            self.atlas.paint(
+                                                &painter,
+                                                PixelIcon::AiSpark,
+                                                spark_rect,
+                                                Color32::WHITE,
+                                            );
+                                            x += 12.0 + gap;
+                                        }
+
+                                        let close_rect = Rect::from_min_size(
+                                            Pos2::new(x.round(), (content_cy - 8.0).round()),
+                                            Vec2::splat(16.0),
+                                        );
+                                        let close_resp = ui
+                                            .interact(
+                                                close_rect,
+                                                egui::Id::unique(("ams_tab_close", tab.id)),
+                                                egui::Sense::click(),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        let over_close = close_resp.hovered();
+                                        if over_close {
+                                            painter.rect_filled(
+                                                close_rect,
+                                                CornerRadius::same(2),
+                                                theme.bg_hover,
+                                            );
+                                        }
+                                        if close_resp.clicked() {
+                                            tab_to_close = Some(idx);
+                                        }
+                                        let close_icon_rect = Rect::from_min_size(
+                                            Pos2::new(
+                                                (close_rect.center().x - 5.0).round(),
+                                                (close_rect.center().y - 5.0).round(),
+                                            ),
+                                            Vec2::splat(10.0),
+                                        );
+                                        self.atlas.paint(
+                                            &painter,
+                                            PixelIcon::Close,
+                                            close_icon_rect,
+                                            Color32::WHITE,
+                                        );
+
+                                        if !over_close && !is_renaming {
+                                            if tab_resp.clicked() {
+                                                tab_to_focus = Some(idx);
+                                            }
+                                            if tab_resp.double_clicked() {
+                                                tab_to_focus = Some(idx);
+                                                pending_rename =
+                                                    Some((tab.id, initial_edit_title.clone()));
+                                            }
+                                            if tab_resp.middle_clicked() {
+                                                tab_to_close = Some(idx);
+                                            }
+                                        }
+
+                                        tab_resp.context_menu(|ui| {
+                                            if ui.button("Duplicate Tab").clicked() {
+                                                actions.push(AppAction::DuplicateTab(idx));
+                                                ui.close();
+                                            }
+                                            if ui.button("Rename Tab").clicked() {
+                                                tab_to_focus = Some(idx);
+                                                pending_rename =
+                                                    Some((tab.id, initial_edit_title.clone()));
+                                                ui.close();
+                                            }
+                                            if is_custom
+                                                && ui.button("Reset Tab Name").clicked()
+                                            {
+                                                pending_reset_title = Some(tab.id);
+                                                ui.close();
+                                            }
+                                            ui.separator();
+                                            if ui.button("Split Horizontal").clicked() {
+                                                tab_to_focus = Some(idx);
+                                                actions.push(AppAction::SplitActivePane(
+                                                    SplitDir::Horizontal,
+                                                ));
+                                                ui.close();
+                                            }
+                                            if ui.button("Split Vertical").clicked() {
+                                                tab_to_focus = Some(idx);
+                                                actions.push(AppAction::SplitActivePane(
+                                                    SplitDir::Vertical,
+                                                ));
+                                                ui.close();
+                                            }
+                                            ui.separator();
+                                            if ui.button("Close Other Tabs").clicked() {
+                                                actions.push(AppAction::CloseOtherTabs(idx));
+                                                ui.close();
+                                            }
+                                            if ui.button("Close Tab").clicked() {
+                                                tab_to_close = Some(idx);
+                                                ui.close();
+                                            }
+                                        });
                                     }
                                 });
                             });
+                    }
 
-                        if let Some(idx) = tab_to_focus {
-                            self.active_tab_idx = idx;
-                            self.show_home = false;
-                            let sid = self.active_session_id();
-                            self.manager.set_active_session_id(sid);
+                    // Apply rename / reset events.
+                    if let Some(id) = pending_reset_title {
+                        self.tab_custom_titles.remove(&id);
+                    }
+                    if let Some((id, title)) = pending_commit_rename {
+                        if title.is_empty() {
+                            self.tab_custom_titles.remove(&id);
+                        } else {
+                            self.tab_custom_titles.insert(id, title);
                         }
-                        if let Some(idx) = tab_to_close {
-                            self.close_tab(idx);
-                        }
+                    }
+                    self.renaming_tab = renaming;
+                    if let Some((id, title)) = pending_rename {
+                        self.renaming_tab = Some((id, title));
+                        strip_ui
+                            .ctx()
+                            .memory_mut(|m| m.request_focus(tab_rename_id(id)));
+                    }
 
-                        ui.menu_button(RichText::new(" + ").strong().size(13.0), |ui| {
-                            for sh in &self.shells {
-                                ui.horizontal(|ui| {
-                                    self.atlas.image(
-                                        ui,
-                                        icon_for_shell_type(&sh.shell_type),
-                                        14.0,
-                                    );
-                                    if ui.button(&sh.label).clicked() {
-                                        actions.push(AppAction::OpenLocalShell {
-                                            shell: sh.id.clone(),
-                                            title: Some(sh.label.clone()),
-                                        });
-                                        ui.close();
-                                    }
-                                });
-                            }
-                            ui.separator();
+                    if let Some(idx) = tab_to_focus {
+                        self.active_tab_idx = idx;
+                        self.show_home = false;
+                        let sid = self.active_session_id();
+                        self.manager.set_active_session_id(sid);
+                    }
+                    if let Some(idx) = tab_to_close {
+                        self.close_tab(idx);
+                    }
+
+                    // ---- '+' new tab menu trigger (26x26) ----
+                    let plus_resp = strip_ui
+                        .interact(
+                            plus_rect,
+                            egui::Id::unique("ams_tab_plus_btn"),
+                            egui::Sense::click(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("New tab");
+                    let plus_hovered = plus_resp.hovered();
+                    if plus_hovered {
+                        strip_painter.rect_filled(
+                            plus_rect,
+                            CornerRadius::same(2),
+                            theme.bg_hover,
+                        );
+                        strip_painter.rect_stroke(
+                            plus_rect,
+                            CornerRadius::same(2),
+                            Stroke::new(1.0, theme.border),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    let plus_col = if plus_hovered {
+                        theme.fg_primary
+                    } else {
+                        theme.fg_muted
+                    };
+                    let plus_center = plus_rect.center();
+                    strip_painter.line_segment(
+                        [
+                            Pos2::new(plus_center.x - 4.5, plus_center.y),
+                            Pos2::new(plus_center.x + 4.5, plus_center.y),
+                        ],
+                        Stroke::new(1.4, plus_col),
+                    );
+                    strip_painter.line_segment(
+                        [
+                            Pos2::new(plus_center.x, plus_center.y - 4.5),
+                            Pos2::new(plus_center.x, plus_center.y + 4.5),
+                        ],
+                        Stroke::new(1.4, plus_col),
+                    );
+                    let _ = egui::Popup::menu(&plus_resp).show(|ui| {
+                        ui.set_min_width(190.0);
+                        for sh in &self.shells {
                             ui.horizontal(|ui| {
-                                self.atlas.image(ui, PixelIcon::SshServer, 14.0);
-                                if ui.button("New SSH Session...").clicked() {
-                                    actions.push(AppAction::OpenSessionEditor(None));
+                                self.atlas.image(ui, icon_for_shell_type(&sh.shell_type), 14.0);
+                                if ui.button(&sh.label).clicked() {
+                                    actions.push(AppAction::OpenLocalShell {
+                                        shell: sh.id.clone(),
+                                        title: Some(sh.label.clone()),
+                                    });
                                     ui.close();
                                 }
                             });
+                        }
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            self.atlas.image(ui, PixelIcon::SshServer, 14.0);
+                            if ui.button("New SSH Session...").clicked() {
+                                actions.push(AppAction::OpenSessionEditor(None));
+                                ui.close();
+                            }
                         });
                     });
-                });
+                }
 
-                // Advance cursor below the 31px tab strip
-                ui.allocate_space(Vec2::new(ui.available_width(), 31.0));
+                // Advance layout cursor cleanly past the 32px tab strip.
+                ui.allocate_space(Vec2::new(ui.available_width(), 32.0));
 
                 let content_rect = ui.available_rect_before_wrap();
+                toast_anchor = Some(content_rect.max - Vec2::new(14.0, 14.0));
                 if self.show_home || self.tabs.is_empty() {
                     ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
                         render_home_dashboard(
@@ -2306,6 +2856,24 @@ impl eframe::App for AmsTermApp {
                 );
             });
 
+        // Floating toast pill anchored bottom-right of the workspace content.
+        if let Some(anchor) = toast_anchor
+            && let Some((msg, at)) = &self.toast
+        {
+            let elapsed = at.elapsed().as_secs_f32();
+            let total = 3.2_f32;
+            if elapsed < total {
+                let fade = 0.4_f32;
+                let remaining = total - elapsed;
+                let alpha = if remaining < fade {
+                    (remaining / fade).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                render_toast_pill(&ctx, anchor, msg, alpha, &theme);
+            }
+        }
+
         // ====================================================================
         // 6. Floating Modals
         // ====================================================================
@@ -2332,6 +2900,7 @@ impl eframe::App for AmsTermApp {
 
         self.process_actions(actions, &ctx);
 
+        let mut next_repaint: Option<Duration> = None;
         if self.toast.is_some()
             || self
                 .manager
@@ -2339,7 +2908,27 @@ impl eframe::App for AmsTermApp {
                 .iter()
                 .any(|s| s.ai_active_recently)
         {
-            ctx.request_repaint_after(Duration::from_millis(500));
+            next_repaint = Some(Duration::from_millis(500));
+        }
+        if let Some((_, at)) = &self.toast {
+            let total = Duration::from_millis(3200);
+            let fade = Duration::from_millis(400);
+            let elapsed = at.elapsed();
+            if elapsed < total {
+                let remaining = total - elapsed;
+                let wait = if remaining <= fade {
+                    Duration::from_millis(16)
+                } else {
+                    remaining - fade
+                };
+                next_repaint = Some(match next_repaint {
+                    Some(current) => current.min(wait),
+                    None => wait,
+                });
+            }
+        }
+        if let Some(wait) = next_repaint {
+            ctx.request_repaint_after(wait);
         }
     }
 
@@ -2355,7 +2944,7 @@ impl eframe::App for AmsTermApp {
     }
 }
 
-fn shorten_windows_title(raw: &str, base: &str) -> String {
+pub(crate) fn shorten_windows_title(raw: &str, base: &str) -> String {
     let lower = raw.to_ascii_lowercase();
     if lower.ends_with("powershell.exe") {
         return "PowerShell".to_string();
@@ -2435,4 +3024,102 @@ fn parse_quick_connect(spec: &str) -> Option<OpenSshRequest> {
         title: None,
         strict_host_key: None,
     })
+}
+
+fn ctrl_digit_tab_index(input: &egui::InputState, tab_count: usize) -> Option<usize> {
+    if tab_count == 0 {
+        return None;
+    }
+    const DIGIT_KEYS: [(egui::Key, usize); 9] = [
+        (egui::Key::Num1, 1),
+        (egui::Key::Num2, 2),
+        (egui::Key::Num3, 3),
+        (egui::Key::Num4, 4),
+        (egui::Key::Num5, 5),
+        (egui::Key::Num6, 6),
+        (egui::Key::Num7, 7),
+        (egui::Key::Num8, 8),
+        (egui::Key::Num9, 9),
+    ];
+    let digit = DIGIT_KEYS
+        .iter()
+        .find_map(|(key, digit)| input.key_pressed(*key).then_some(*digit))?;
+    if digit == 9 {
+        if tab_count > 9 {
+            Some(tab_count - 1)
+        } else if tab_count > 8 {
+            Some(8)
+        } else {
+            None
+        }
+    } else if tab_count > digit - 1 {
+        Some(digit - 1)
+    } else {
+        None
+    }
+}
+
+fn tab_rename_id(tab_id: u64) -> egui::Id {
+    egui::Id::unique(("ams_tab_rename", tab_id))
+}
+
+fn with_alpha(color: Color32, alpha: f32) -> Color32 {
+    let a = (color.a() as f32 * alpha.clamp(0.0, 1.0)).round() as u8;
+    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), a)
+}
+
+fn render_toast_pill(ctx: &egui::Context, anchor: Pos2, msg: &str, alpha: f32, theme: &AppTheme) {
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::unique("ams_toast_pill"),
+    ));
+    let font = FontId::proportional(11.5);
+    let text_color = with_alpha(theme.fg_primary, alpha);
+    let stripe_w = 3.0;
+    let pad_left = 10.0;
+    let pad_right = 12.0;
+    let pad_y = 5.0;
+    let max_text_w = (anchor.x - 28.0 - stripe_w - pad_left - pad_right).max(120.0);
+    let galley = painter.layout(msg.to_owned(), font, text_color, max_text_w);
+    let text_size = galley.size();
+    let w = (stripe_w + pad_left + text_size.x + pad_right)
+        .min(max_text_w + stripe_w + pad_left + pad_right);
+    let h = (text_size.y + pad_y * 2.0).max(26.0);
+    let pill_rect = Rect::from_min_max(Pos2::new(anchor.x - w, anchor.y - h), anchor);
+
+    painter.rect_filled(
+        pill_rect.translate(Vec2::new(0.0, 1.0)),
+        CornerRadius::same(4),
+        with_alpha(Color32::BLACK, 0.22 * alpha),
+    );
+    painter.rect_filled(
+        pill_rect,
+        CornerRadius::same(4),
+        with_alpha(theme.bg_surface, alpha),
+    );
+    painter.rect_stroke(
+        pill_rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0, with_alpha(theme.border, alpha)),
+        egui::StrokeKind::Inside,
+    );
+    let stripe_rect = Rect::from_min_max(
+        pill_rect.min,
+        Pos2::new(pill_rect.left() + stripe_w, pill_rect.bottom()),
+    );
+    painter.rect_filled(
+        stripe_rect,
+        CornerRadius {
+            nw: 4,
+            ne: 0,
+            sw: 4,
+            se: 0,
+        },
+        with_alpha(theme.accent, alpha),
+    );
+    let text_pos = Pos2::new(
+        (pill_rect.left() + stripe_w + pad_left).round(),
+        (pill_rect.center().y - text_size.y * 0.5).round(),
+    );
+    painter.galley(text_pos, galley, text_color);
 }

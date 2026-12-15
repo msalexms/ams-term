@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
@@ -8,17 +8,23 @@ use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::CursorShape;
-use ams_core::{SearchMatch, SessionHandle, ThemeName};
+use ams_core::{SearchMatch, SessionHandle, SessionStatus, ThemeName};
 use egui::text::LayoutJob;
 use egui::{
-    Color32, FontId, Galley, Key, Modifiers, Pos2, Rect, RichText, Sense, Stroke, TextFormat, Vec2,
+    Color32, CornerRadius, FontId, Galley, Key, Modifiers, Pos2, Rect, Sense, Stroke, TextFormat,
+    Vec2,
 };
 
 use crate::actions::AppAction;
 use crate::home::icon_for_shell_type;
-use crate::pixel_icons::{PixelIcon, PixelIconAtlas, icon_button};
+use crate::pixel_icons::{PixelIcon, PixelIconAtlas};
 use crate::split_pane::{PaneId, SplitDir};
 use crate::theme::AppTheme;
+
+#[derive(Clone, Copy)]
+struct ScrollbarDrag {
+    grab_dy: f32,
+}
 
 #[derive(Default)]
 pub struct TerminalViewState {
@@ -31,6 +37,8 @@ pub struct TerminalViewState {
     selecting: bool,
     last_click_at: Option<Instant>,
     click_streak: u8,
+    scrollbar_drag: Option<ScrollbarDrag>,
+    copied_flash_at: Option<Instant>,
 }
 
 pub struct TerminalPaneOpts<'a> {
@@ -102,9 +110,8 @@ pub fn render_terminal_pane(
     // Mini header strip when multiple split panes exist in this tab
     let mut term_rect = rect;
     if opts.is_split && rect.height() > 64.0 {
-        let header_h = 22.0;
-        let header_rect =
-            Rect::from_min_size(rect.min, Vec2::new(rect.width(), header_h));
+        let header_h = 26.0;
+        let header_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), header_h));
         painter.rect_filled(
             header_rect,
             0.0,
@@ -114,6 +121,16 @@ pub fn render_terminal_pane(
                 theme.bg_panel
             },
         );
+        if opts.is_focused {
+            painter.rect_filled(
+                Rect::from_min_max(
+                    header_rect.min,
+                    Pos2::new(header_rect.max.x, header_rect.min.y + 2.0),
+                ),
+                0.0,
+                theme.accent,
+            );
+        }
         painter.line_segment(
             [
                 Pos2::new(header_rect.left(), header_rect.bottom()),
@@ -122,45 +139,146 @@ pub fn render_terminal_pane(
             Stroke::new(1.0, theme.border),
         );
 
-        ui.scope_builder(egui::UiBuilder::new().max_rect(header_rect), |ui| {
-            ui.horizontal(|ui| {
-                ui.add_space(6.0);
-                atlas.image(ui, icon_for_shell_type(&session.shell_type), 13.0);
-                ui.label(
-                    RichText::new(session.display_title())
-                        .size(11.0)
-                        .color(if opts.is_focused {
-                            theme.fg_primary
-                        } else {
-                            theme.fg_muted
-                        }),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add_space(4.0);
-                    if icon_button(ui, atlas, PixelIcon::Close, 11.0, "Close pane").clicked() {
-                        actions.push(AppAction::ClosePane(opts.pane_id));
-                    }
-                    if icon_button(ui, atlas, PixelIcon::SplitV, 11.0, "Split Vertical").clicked()
-                    {
-                        actions.push(AppAction::SplitActivePane(SplitDir::Vertical));
-                    }
-                    if icon_button(ui, atlas, PixelIcon::SplitH, 11.0, "Split Horizontal")
-                        .clicked()
-                    {
-                        actions.push(AppAction::SplitActivePane(SplitDir::Horizontal));
-                    }
-                });
-            });
-        });
-
-        term_rect = Rect::from_min_max(
-            Pos2::new(rect.min.x, rect.min.y + header_h),
-            rect.max,
+        // Right-side pane controls: three 18x18 hit boxes.
+        let btn_y = header_rect.min.y + (header_h - 18.0) * 0.5;
+        let close_rect = Rect::from_min_size(
+            Pos2::new(header_rect.max.x - 5.0 - 18.0, btn_y),
+            Vec2::splat(18.0),
         );
+        let split_v_rect = Rect::from_min_size(
+            Pos2::new(close_rect.min.x - 3.0 - 18.0, btn_y),
+            Vec2::splat(18.0),
+        );
+        let split_h_rect = Rect::from_min_size(
+            Pos2::new(split_v_rect.min.x - 3.0 - 18.0, btn_y),
+            Vec2::splat(18.0),
+        );
+        let controls_left = split_h_rect.min.x - 6.0;
+
+        let mid_y = header_rect.center().y + 1.0;
+        let mut cursor_x = header_rect.min.x + 8.0;
+
+        // Session status dot (6px)
+        let status_color = match session.status() {
+            SessionStatus::Connected => theme.status_ok,
+            SessionStatus::Connecting => theme.status_warn,
+            SessionStatus::Exited(_) | SessionStatus::Error(_) => theme.status_err,
+        };
+        painter.circle_filled(Pos2::new(cursor_x + 3.0, mid_y), 3.0, status_color);
+        cursor_x += 6.0 + 6.0;
+
+        // 14px shell / protocol icon
+        atlas.paint(
+            &painter,
+            icon_for_shell_type(&session.shell_type),
+            Rect::from_min_size(Pos2::new(cursor_x, mid_y - 7.0), Vec2::splat(14.0)),
+            Color32::WHITE,
+        );
+        cursor_x += 14.0 + 5.0;
+
+        let ai_recent = session.is_ai_active_recently();
+        let spark_space = if ai_recent { 4.0 + 12.0 } else { 0.0 };
+        let max_title_w = (controls_left - cursor_x - spark_space).max(0.0);
+        let title_font = FontId::proportional(11.0);
+        let title_color = if opts.is_focused {
+            theme.fg_primary
+        } else {
+            theme.fg_muted
+        };
+        if max_title_w > 1.0 {
+            let short =
+                crate::app::shorten_windows_title(&session.display_title(), &session.base_title());
+            let title = elide_text(ui, &short, &title_font, max_title_w);
+            let title_galley =
+                ui.fonts_mut(|f| f.layout_no_wrap(title, title_font, title_color));
+            let title_w = title_galley.size().x.min(max_title_w);
+            painter.galley_with_override_text_color(
+                Pos2::new(cursor_x, mid_y - title_galley.size().y * 0.5),
+                title_galley,
+                title_color,
+            );
+            cursor_x += title_w;
+        }
+        if ai_recent {
+            let spark_x = cursor_x + 4.0;
+            if spark_x + 12.0 <= controls_left {
+                atlas.paint(
+                    &painter,
+                    PixelIcon::AiSpark,
+                    Rect::from_min_size(Pos2::new(spark_x, mid_y - 6.0), Vec2::splat(12.0)),
+                    Color32::WHITE,
+                );
+            }
+        }
+
+        let close_id = ui.make_persistent_id(("ams_term_hdr_close", &session.id));
+        let split_v_id = ui.make_persistent_id(("ams_term_hdr_split_v", &session.id));
+        let split_h_id = ui.make_persistent_id(("ams_term_hdr_split_h", &session.id));
+
+        if pane_header_icon_btn(
+            ui,
+            close_id,
+            close_rect,
+            atlas,
+            PixelIcon::Close,
+            "Close pane",
+            theme,
+        )
+        .clicked()
+        {
+            actions.push(AppAction::ClosePane(opts.pane_id));
+        }
+        if pane_header_icon_btn(
+            ui,
+            split_v_id,
+            split_v_rect,
+            atlas,
+            PixelIcon::SplitV,
+            "Split Vertical",
+            theme,
+        )
+        .clicked()
+        {
+            actions.push(AppAction::SplitActivePane(SplitDir::Vertical));
+        }
+        if pane_header_icon_btn(
+            ui,
+            split_h_id,
+            split_h_rect,
+            atlas,
+            PixelIcon::SplitH,
+            "Split Horizontal",
+            theme,
+        )
+        .clicked()
+        {
+            actions.push(AppAction::SplitActivePane(SplitDir::Horizontal));
+        }
+
+        term_rect = Rect::from_min_max(Pos2::new(rect.min.x, rect.min.y + header_h), rect.max);
     }
 
     let pad = Vec2::new(8.0, 6.0);
-    let inner = term_rect.shrink2(pad);
+    let (has_history, alt_screen) = {
+        let term = session.terminal.term.lock();
+        (
+            term.grid().history_size() > 0,
+            term.mode().contains(TermMode::ALT_SCREEN),
+        )
+    };
+    let show_scrollbar = has_history && !alt_screen;
+    let scrollbar_zone_w = 10.0;
+    let inner = if show_scrollbar {
+        Rect::from_min_max(
+            Pos2::new(term_rect.min.x + pad.x, term_rect.min.y + pad.y),
+            Pos2::new(
+                term_rect.max.x - pad.x - scrollbar_zone_w,
+                term_rect.max.y - pad.y,
+            ),
+        )
+    } else {
+        term_rect.shrink2(pad)
+    };
     if inner.width() <= 16.0 || inner.height() <= 16.0 {
         return result;
     }
@@ -261,12 +379,13 @@ pub fn render_terminal_pane(
         });
     }
 
-    let (term_mode, display_offset, cols, rows) = {
+    let (term_mode, display_offset, cols, rows, history_size, hovered_url) = {
         let mut term = session.terminal.term.lock();
         let grid = term.grid();
         let cols = grid.columns();
         let rows = grid.screen_lines();
         let display_offset = grid.display_offset();
+        let history_size = grid.history_size();
         let mode = *term.mode();
 
         if (view_state.cached_font_size - opts.font_size).abs() > f32::EPSILON
@@ -298,12 +417,26 @@ pub fn render_terminal_pane(
             (col, row, side)
         };
 
-        if response.clicked() && mods.ctrl
+        let ctrl_held = mods.ctrl || mods.command;
+        let hovered_url = if ctrl_held
+            && !response.dragged()
+            && let Some(pos) = pointer_pos
+            && inner.contains(pos)
+        {
+            let (col, row, _) = pos_to_cell(pos);
+            let grid_line = Line(row as i32 - display_offset as i32);
+            extract_url_span_at(&term, grid_line, col, cols)
+                .map(|(url, col_start, col_end)| (url, col_start, col_end, row))
+        } else {
+            None
+        };
+
+        if response.clicked() && ctrl_held
             && let Some(pos) = pointer_pos
         {
             let (col, row, _) = pos_to_cell(pos);
             let grid_line = Line(row as i32 - display_offset as i32);
-            if let Some(url) = extract_url_at(&term, grid_line, col, cols) {
+            if let Some((url, _, _)) = extract_url_span_at(&term, grid_line, col, cols) {
                 result.open_url = Some(url);
             }
         }
@@ -360,7 +493,7 @@ pub fn render_terminal_pane(
             }
         }
 
-        if response.clicked_by(egui::PointerButton::Primary) && !mods.ctrl && !view_state.selecting
+        if response.clicked_by(egui::PointerButton::Primary) && !ctrl_held && !view_state.selecting
         {
             let now = Instant::now();
             if view_state
@@ -601,22 +734,38 @@ pub fn render_terminal_pane(
                 CursorShape::Hidden => {}
                 CursorShape::Block => {
                     if opts.is_focused {
-                        painter.rect_filled(
-                            cursor_rect,
-                            1.0,
-                            theme.cursor_bg.gamma_multiply(0.55),
-                        );
-                        painter.rect_stroke(
-                            cursor_rect,
-                            1.0,
-                            Stroke::new(1.0, theme.cursor_bg),
-                            egui::StrokeKind::Inside,
-                        );
+                        painter.rect_filled(cursor_rect, CornerRadius::same(1), theme.cursor_bg);
+                        let cursor_cell = &grid[cursor.point];
+                        let cursor_ch = if cursor_cell
+                            .flags
+                            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                        {
+                            ' '
+                        } else {
+                            cursor_cell.c
+                        };
+                        if cursor_ch != ' ' && !cursor_ch.is_control() {
+                            let mut ch_buf = [0u8; 4];
+                            let ch_str = cursor_ch.encode_utf8(&mut ch_buf);
+                            let mut job = LayoutJob::default();
+                            job.wrap.max_width = f32::INFINITY;
+                            job.append(
+                                ch_str,
+                                0.0,
+                                TextFormat {
+                                    font_id: font_id.clone(),
+                                    color: theme.bg_terminal,
+                                    ..Default::default()
+                                },
+                            );
+                            let galley = ui.fonts_mut(|f| f.layout_job(job));
+                            painter.galley(cursor_rect.min, galley, Color32::TRANSPARENT);
+                        }
                     } else {
                         painter.rect_stroke(
                             cursor_rect,
-                            1.0,
-                            Stroke::new(1.0, theme.cursor_bg.gamma_multiply(0.7)),
+                            CornerRadius::same(1),
+                            Stroke::new(1.2, theme.cursor_bg.gamma_multiply(0.75)),
                             egui::StrokeKind::Inside,
                         );
                     }
@@ -624,28 +773,244 @@ pub fn render_terminal_pane(
             }
         }
 
-        (mode, display_offset, cols, rows)
+        (
+            mode,
+            display_offset,
+            cols,
+            rows,
+            history_size,
+            hovered_url,
+        )
     };
 
-    if display_offset > 0 {
+    // Ctrl/Cmd+Hover URL underline and floating preview
+    if let Some((url, col_start, col_end, vis_row)) = hovered_url.as_ref() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        let x1 = inner.min.x + *col_start as f32 * cell_w;
+        let x2 = (inner.min.x + *col_end as f32 * cell_w).min(inner.max.x);
+        if x2 > x1 {
+            let y = (inner.min.y + (*vis_row as f32 + 1.0) * cell_h - 1.5)
+                .min(inner.max.y - 1.0)
+                .max(inner.min.y);
+            painter.line_segment(
+                [Pos2::new(x1, y), Pos2::new(x2, y)],
+                Stroke::new(1.2, theme.accent),
+            );
+        }
+
+        let url_font = FontId::monospace(11.0);
+        let max_pill_w = (term_rect.width() - 16.0).max(24.0).min(420.0);
+        let max_label_w = (max_pill_w - 34.0).max(4.0);
+        let label = elide_text(ui, &format!("Open: {url}"), &url_font, max_label_w);
+        let url_galley = ui.fonts_mut(|f| f.layout_no_wrap(label, url_font, theme.fg_primary));
+        let pill_w = (34.0 + url_galley.size().x).min(max_pill_w);
+        let pill_h = 22.0;
         let pill_rect = Rect::from_min_size(
-            Pos2::new(inner.max.x - 90.0, inner.min.y + 4.0),
-            Vec2::new(86.0, 20.0),
+            Pos2::new(term_rect.min.x + 8.0, term_rect.max.y - pill_h - 8.0),
+            Vec2::new(pill_w, pill_h),
         );
-        painter.rect_filled(pill_rect, 2.0, theme.bg_surface);
+        painter.rect_filled(pill_rect, CornerRadius::same(3), theme.bg_surface);
         painter.rect_stroke(
             pill_rect,
-            2.0,
+            CornerRadius::same(3),
             Stroke::new(1.0, theme.border),
             egui::StrokeKind::Inside,
         );
-        painter.text(
-            pill_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            format!("+{display_offset} lines"),
-            FontId::proportional(11.0),
-            theme.accent,
+        let ax = pill_rect.min.x + 9.0;
+        let ay = pill_rect.center().y;
+        let arrow_stroke = Stroke::new(1.6, theme.accent);
+        painter.line_segment(
+            [Pos2::new(ax, ay + 3.5), Pos2::new(ax + 7.0, ay - 3.5)],
+            arrow_stroke,
         );
+        painter.line_segment(
+            [Pos2::new(ax + 2.0, ay - 3.5), Pos2::new(ax + 7.0, ay - 3.5)],
+            arrow_stroke,
+        );
+        painter.line_segment(
+            [Pos2::new(ax + 7.0, ay - 3.5), Pos2::new(ax + 7.0, ay + 1.5)],
+            arrow_stroke,
+        );
+        let text_pos = Pos2::new(
+            pill_rect.min.x + 24.0,
+            pill_rect.center().y - url_galley.size().y * 0.5,
+        );
+        painter.galley_with_override_text_color(text_pos, url_galley, theme.fg_primary);
+    }
+
+    // Interactive auto-revealing scrollbar with search tick marks
+    if show_scrollbar && history_size > 0 {
+        let track_rect = Rect::from_min_max(
+            Pos2::new(inner.max.x, inner.min.y),
+            Pos2::new(inner.max.x + scrollbar_zone_w, inner.max.y),
+        );
+        let track_h = track_rect.height();
+        let total_lines = (history_size + rows as usize).max(1);
+        let thumb_h = ((rows as f32 / total_lines as f32) * track_h).clamp(18.0, track_h);
+        let travel = (track_h - thumb_h).max(0.0);
+        let off_frac = (display_offset as f32 / history_size as f32).clamp(0.0, 1.0);
+        let thumb_top = track_rect.min.y + (1.0 - off_frac) * travel;
+        let thumb_rect = Rect::from_min_size(
+            Pos2::new(track_rect.center().x - 1.5, thumb_top),
+            Vec2::new(3.0, thumb_h),
+        );
+
+        let sb_id = ui.make_persistent_id(("ams_term_scrollbar", &session.id));
+        let sb_resp = ui.interact(track_rect, sb_id, Sense::click_and_drag());
+
+        let pointer_pos = ui.input(|i| i.pointer.interact_pos());
+        let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
+        let primary_down = ui.input(|i| i.pointer.primary_down());
+        let pointer_in_thumb = pointer_pos.is_some_and(|pos| {
+            pos.x >= track_rect.min.x
+                && pos.x <= track_rect.max.x
+                && pos.y >= thumb_rect.min.y
+                && pos.y <= thumb_rect.max.y
+        });
+
+        if primary_pressed
+            && sb_resp.is_pointer_button_down_on()
+            && let Some(pos) = pointer_pos
+        {
+            let grab_dy = if pointer_in_thumb {
+                (pos.y - thumb_top).clamp(0.0, thumb_h)
+            } else {
+                thumb_h * 0.5
+            };
+            view_state.scrollbar_drag = Some(ScrollbarDrag { grab_dy });
+        }
+
+        if let Some(drag) = view_state.scrollbar_drag {
+            if primary_down && let Some(pos) = pointer_pos {
+                let desired_top =
+                    (pos.y - drag.grab_dy).clamp(track_rect.min.y, track_rect.min.y + travel);
+                let top_frac = if travel > 0.0 {
+                    ((desired_top - track_rect.min.y) / travel).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let frac = 1.0 - top_frac;
+                let target_offset =
+                    (frac * history_size as f32).round().clamp(0.0, history_size as f32) as usize;
+                if target_offset != display_offset {
+                    session.terminal.scroll_display(Scroll::Delta(
+                        target_offset as i32 - display_offset as i32,
+                    ));
+                }
+            } else {
+                view_state.scrollbar_drag = None;
+            }
+        }
+
+        let hovered = sb_resp.hovered();
+        let dragging = view_state.scrollbar_drag.is_some();
+        if hovered || dragging {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+        }
+
+        let center_x = track_rect.center().x;
+        let lane_rect = Rect::from_min_size(
+            Pos2::new(center_x - 2.0, track_rect.min.y),
+            Vec2::new(4.0, track_h),
+        );
+        painter.rect_filled(
+            lane_rect,
+            CornerRadius::same(2),
+            theme
+                .fg_muted
+                .gamma_multiply(if hovered || dragging { 0.20 } else { 0.10 }),
+        );
+
+        let (thumb_w, thumb_color) = if dragging {
+            (6.5, theme.accent)
+        } else if hovered {
+            (6.0, theme.fg_muted)
+        } else {
+            (3.0, theme.fg_muted.gamma_multiply(0.55))
+        };
+        let paint_thumb = Rect::from_min_size(
+            Pos2::new(center_x - thumb_w * 0.5, thumb_top),
+            Vec2::new(thumb_w, thumb_h),
+        );
+        painter.rect_filled(paint_thumb, CornerRadius::same(3), thumb_color);
+
+        // Search match tick marks
+        for (idx, m) in opts.search_matches.iter().enumerate() {
+            let abs_line = m.grid_line + history_size as i32;
+            let frac = (((abs_line as f32) + 0.5) / total_lines as f32).clamp(0.0, 1.0);
+            let y = track_rect.min.y + frac * track_h;
+            let is_active = opts.active_search_idx == Some(idx);
+            let tick_color = if is_active {
+                theme.accent
+            } else {
+                theme.accent.gamma_multiply(0.7)
+            };
+            let tick_rect = Rect::from_min_size(
+                Pos2::new(
+                    center_x - 1.0,
+                    (y - 1.0).clamp(track_rect.min.y, (track_rect.max.y - 2.0).max(track_rect.min.y)),
+                ),
+                Vec2::new(2.0, 2.0),
+            );
+            painter.rect_filled(tick_rect, CornerRadius::same(1), tick_color);
+        }
+    } else {
+        view_state.scrollbar_drag = None;
+    }
+
+    // Clickable "Jump to bottom" pill
+    if display_offset > 0 {
+        let pill_font = FontId::proportional(11.0);
+        let pill_text = format!("+{display_offset} lines ↓");
+        let pill_galley =
+            ui.fonts_mut(|f| f.layout_no_wrap(pill_text, pill_font, theme.fg_primary));
+        let pill_size = Vec2::new((pill_galley.size().x + 16.0).max(64.0), 20.0);
+        let pill_rect = Rect::from_min_size(
+            Pos2::new(
+                inner.max.x - pill_size.x - 4.0,
+                inner.max.y - pill_size.y - 4.0,
+            ),
+            pill_size,
+        );
+        let pill_id = ui.make_persistent_id(("ams_term_jump_bottom", &session.id));
+        let pill_resp = ui.interact(pill_rect, pill_id, Sense::click());
+        let pill_hovered = pill_resp.hovered();
+        if pill_hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let pill_fill = if pill_hovered {
+            theme.bg_hover
+        } else {
+            theme.bg_surface
+        };
+        let pill_border = if pill_hovered {
+            theme.accent
+        } else {
+            theme.border
+        };
+        let pill_text_color = if pill_hovered {
+            theme.accent
+        } else {
+            theme.fg_primary
+        };
+        painter.rect_filled(pill_rect, CornerRadius::same(10), pill_fill);
+        painter.rect_stroke(
+            pill_rect,
+            CornerRadius::same(10),
+            Stroke::new(1.0, pill_border),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley_with_override_text_color(
+            Pos2::new(
+                pill_rect.center().x - pill_galley.size().x * 0.5,
+                pill_rect.center().y - pill_galley.size().y * 0.5,
+            ),
+            pill_galley,
+            pill_text_color,
+        );
+        if pill_resp.clicked() {
+            session.terminal.scroll_display(Scroll::Bottom);
+        }
     }
 
     if response.hovered() {
@@ -753,6 +1118,49 @@ pub fn render_terminal_pane(
         }
     }
 
+    if result.copied_text.is_some() {
+        view_state.copied_flash_at = Some(Instant::now());
+    }
+    if let Some(flash_at) = view_state.copied_flash_at {
+        let elapsed = flash_at.elapsed();
+        if elapsed >= Duration::from_millis(900) {
+            view_state.copied_flash_at = None;
+        } else {
+            let fade = if elapsed > Duration::from_millis(600) {
+                ((900.0 - elapsed.as_secs_f32() * 1000.0) / 300.0).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let font = FontId::proportional(11.0);
+            let galley =
+                ui.fonts_mut(|f| f.layout_no_wrap("Copied".to_owned(), font, theme.accent));
+            let pill_size = Vec2::new(galley.size().x + 18.0, 19.0);
+            let pill_rect = Rect::from_min_size(
+                Pos2::new(inner.max.x - pill_size.x - 2.0, term_rect.min.y + 8.0),
+                pill_size,
+            );
+            let bg = fade_color(theme.bg_surface, fade);
+            let border = fade_color(theme.border, fade);
+            let fg = fade_color(theme.accent, fade);
+            painter.rect_filled(pill_rect, CornerRadius::same(9), bg);
+            painter.rect_stroke(
+                pill_rect,
+                CornerRadius::same(9),
+                Stroke::new(1.0, border),
+                egui::StrokeKind::Inside,
+            );
+            painter.galley_with_override_text_color(
+                Pos2::new(
+                    pill_rect.center().x - galley.size().x * 0.5,
+                    pill_rect.center().y - galley.size().y * 0.5,
+                ),
+                galley,
+                fg,
+            );
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
+        }
+    }
+
     let _ = cols;
     result
 }
@@ -784,6 +1192,66 @@ fn brighten(c: Color32) -> Color32 {
         c.b().saturating_add(24),
         c.a(),
     )
+}
+
+fn fade_color(color: Color32, alpha: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(
+        color.r(),
+        color.g(),
+        color.b(),
+        (color.a() as f32 * alpha.clamp(0.0, 1.0)).round() as u8,
+    )
+}
+
+fn elide_text(ui: &egui::Ui, text: &str, font_id: &FontId, max_width: f32) -> String {
+    if max_width <= 0.0 || text.is_empty() {
+        return String::new();
+    }
+    let measure = |s: &str| -> f32 {
+        ui.fonts_mut(|f| {
+            f.layout_no_wrap(s.to_owned(), font_id.clone(), Color32::WHITE)
+                .size()
+                .x
+        })
+    };
+    if measure(text) <= max_width {
+        return text.to_owned();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        let mut candidate = out.clone();
+        candidate.push(ch);
+        candidate.push('…');
+        if measure(&candidate) > max_width {
+            break;
+        }
+        out.push(ch);
+    }
+    out.push('…');
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pane_header_icon_btn(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    rect: Rect,
+    atlas: &PixelIconAtlas,
+    icon: PixelIcon,
+    tooltip: &str,
+    theme: &AppTheme,
+) -> egui::Response {
+    let response = ui.interact(rect, id, Sense::click());
+    let active = response.hovered() || response.is_pointer_button_down_on();
+    let painter = ui.painter_at(rect);
+    if active {
+        painter.rect_filled(rect, CornerRadius::same(2), theme.bg_hover);
+    }
+    let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(12.0));
+    atlas.paint(&painter, icon, icon_rect, Color32::WHITE);
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
 }
 
 fn is_reserved_app_shortcut(key: Key, mods: Modifiers) -> bool {
@@ -952,12 +1420,12 @@ fn key_to_ascii_char(key: Key, shift: bool) -> Option<char> {
     Some(if shift { ch.to_ascii_uppercase() } else { ch })
 }
 
-fn extract_url_at(
+fn extract_url_span_at(
     term: &alacritty_terminal::Term<ams_core::terminal::TermEventProxy>,
     line: Line,
     col: usize,
     cols: usize,
-) -> Option<String> {
+) -> Option<(String, usize, usize)> {
     let row = &term.grid()[line];
     let mut text = String::with_capacity(cols);
     for c in 0..cols {
@@ -985,7 +1453,11 @@ fn extract_url_at(
             let char_start = text[..abs_start].chars().count();
             let char_end = text[..abs_end].chars().count();
             if col >= char_start && col < char_end {
-                return Some(text[abs_start..abs_end].to_string());
+                return Some((
+                    text[abs_start..abs_end].to_string(),
+                    char_start,
+                    char_end,
+                ));
             }
             search = abs_end.max(abs_start + 1);
         }
