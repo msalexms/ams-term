@@ -11,9 +11,38 @@ mod theme;
 
 use std::sync::Arc;
 
-use ams_core::SessionManager;
+use ams_core::{
+    DetectedShell, OpenLocalRequest, OpenSshRequest, SessionHandle, SessionManager,
+    SessionSpawner, SessionTransport,
+};
+use async_trait::async_trait;
 
 const ICON_RGBA_64: &[u8] = include_bytes!("../../../assets/icon-64.rgba");
+
+struct CombinedSpawner;
+
+#[async_trait]
+impl SessionSpawner for CombinedSpawner {
+    async fn spawn_local(
+        &self,
+        req: &OpenLocalRequest,
+        session: Arc<SessionHandle>,
+    ) -> anyhow::Result<Arc<dyn SessionTransport>> {
+        ams_pty::spawn_local_pty(req, session).await
+    }
+
+    async fn spawn_ssh(
+        &self,
+        req: &OpenSshRequest,
+        session: Arc<SessionHandle>,
+    ) -> anyhow::Result<Arc<dyn SessionTransport>> {
+        ams_ssh::spawn_ssh_session(req, session).await
+    }
+
+    fn detect_shells(&self) -> Vec<DetectedShell> {
+        ams_pty::detect_local_shells()
+    }
+}
 
 fn main() -> eframe::Result<()> {
     let _ = tracing_subscriber::fmt()
@@ -33,10 +62,37 @@ fn main() -> eframe::Result<()> {
     );
 
     let manager = SessionManager::load_default();
+    manager.set_spawner(Arc::new(CombinedSpawner));
     let settings = manager.settings();
 
-    // Note: Concrete CombinedSpawner and ams_agent::start_server are wired as soon as ams-pty/ams-ssh/ams-agent merge.
-    let agent_port = settings.agent_port;
+    let (agent_port, server_handle) = if settings.agent_enabled {
+        match runtime.block_on(ams_agent::start_server(
+            manager.clone(),
+            settings.agent_port,
+            true,
+        )) {
+            Ok(handle) => {
+                let p = handle.port;
+                tracing::info!("ams-term AI MCP/HTTP server listening on 127.0.0.1:{p}");
+                (p, Some(handle))
+            }
+            Err(e) => {
+                tracing::error!("Failed to start ams-agent server: {e}");
+                (0, None)
+            }
+        }
+    } else {
+        (0, None)
+    };
+
+    let server_slot = std::sync::Mutex::new(server_handle);
+    let on_exit_cb: Box<dyn FnOnce() + Send> = Box::new(move || {
+        if let Ok(mut guard) = server_slot.lock()
+            && let Some(mut handle) = guard.take()
+        {
+            handle.shutdown();
+        }
+    });
 
     let icon_data = egui::IconData {
         rgba: ICON_RGBA_64.to_vec(),
@@ -62,7 +118,7 @@ fn main() -> eframe::Result<()> {
                 manager,
                 runtime,
                 agent_port,
-                None,
+                Some(on_exit_cb),
             )))
         }),
     )

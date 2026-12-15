@@ -16,6 +16,7 @@ ams-agent.workspace = true
 alacritty_terminal.workspace = true
 anyhow.workspace = true
 arboard.workspace = true
+async-trait.workspace = true
 chrono.workspace = true
 eframe.workspace = true
 egui.workspace = true
