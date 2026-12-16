@@ -324,6 +324,7 @@ impl PixelIconAtlas {
     }
 
     /// Uploads every 32x32 and 16x16 icon texture once on first use for the active pack.
+    #[allow(dead_code)]
     pub fn ensure_loaded(&mut self, ctx: &egui::Context) {
         self.ensure_loaded_pack(ctx, self.active_pack);
     }

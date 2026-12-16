@@ -94,6 +94,8 @@ pub struct TerminalState {
     pub term: Arc<Mutex<Term<TermEventProxy>>>,
     processor: Mutex<Processor<StdSyncHandler>>,
     proxy: TermEventProxy,
+    osc7_scanner: Mutex<Osc7Scanner>,
+    osc7_cwd: Arc<RwLock<Option<String>>>,
     cols: AtomicU64,
     rows: AtomicU64,
 }
@@ -106,6 +108,7 @@ impl TerminalState {
         let dirty_gen = Arc::new(AtomicU64::new(1));
         let wakeup = Arc::new(RwLock::new(None));
         let wakeup_pending = Arc::new(AtomicBool::new(false));
+        let osc7_cwd = Arc::new(RwLock::new(None));
 
         let proxy = TermEventProxy {
             title,
@@ -125,6 +128,8 @@ impl TerminalState {
             term: Arc::new(Mutex::new(term)),
             processor: Mutex::new(Processor::new()),
             proxy,
+            osc7_scanner: Mutex::new(Osc7Scanner::default()),
+            osc7_cwd,
             cols: AtomicU64::new(cols.max(2) as u64),
             rows: AtomicU64::new(rows.max(2) as u64),
         }
@@ -154,6 +159,21 @@ impl TerminalState {
         self.proxy.title.read().clone()
     }
 
+    pub fn detected_cwd(&self) -> Option<String> {
+        if let Some(osc7) = self.osc7_cwd.read().clone() {
+            return Some(osc7);
+        }
+        let title = self.title();
+        if let Some(from_title) = extract_cwd_from_title(&title) {
+            return Some(from_title);
+        }
+        let term = self.term.lock();
+        if term.mode().contains(TermMode::ALT_SCREEN) {
+            return None;
+        }
+        extract_cwd_from_prompt(&term)
+    }
+
     pub fn dimensions(&self) -> (u16, u16) {
         (
             self.cols.load(Ordering::Relaxed) as u16,
@@ -165,6 +185,7 @@ impl TerminalState {
         if bytes.is_empty() {
             return;
         }
+        self.osc7_scanner.lock().feed(bytes, &self.osc7_cwd);
         let mut proc_guard = self.processor.lock();
         let mut term = self.term.lock();
         proc_guard.advance(&mut *term, bytes);
@@ -324,6 +345,261 @@ fn extract_line_trimmed(
     s
 }
 
+const MAX_OSC7_PAYLOAD: usize = 4096;
+
+#[derive(Default)]
+enum Osc7State {
+    #[default]
+    Idle,
+    Esc,
+    OscHeader {
+        code: u32,
+        has_digit: bool,
+    },
+    Collect {
+        buf: Vec<u8>,
+        saw_esc: bool,
+    },
+}
+
+/// Streaming byte scanner for OSC 7 current-working-directory notifications (`ESC ] 7 ; ...`).
+#[derive(Default)]
+struct Osc7Scanner {
+    state: Osc7State,
+}
+
+impl Osc7Scanner {
+    fn feed(&mut self, bytes: &[u8], out_cwd: &Arc<RwLock<Option<String>>>) {
+        for &b in bytes {
+            let state = std::mem::take(&mut self.state);
+            self.state = match state {
+                Osc7State::Idle => {
+                    if b == 0x1B {
+                        Osc7State::Esc
+                    } else {
+                        Osc7State::Idle
+                    }
+                }
+                Osc7State::Esc => match b {
+                    b']' => Osc7State::OscHeader {
+                        code: 0,
+                        has_digit: false,
+                    },
+                    0x1B => Osc7State::Esc,
+                    _ => Osc7State::Idle,
+                },
+                Osc7State::OscHeader { code, has_digit } => {
+                    if b.is_ascii_digit() && code < 1000 {
+                        Osc7State::OscHeader {
+                            code: code * 10 + u32::from(b - b'0'),
+                            has_digit: true,
+                        }
+                    } else if b == b';' && has_digit && code == 7 {
+                        Osc7State::Collect {
+                            buf: Vec::with_capacity(128),
+                            saw_esc: false,
+                        }
+                    } else if b == 0x1B {
+                        Osc7State::Esc
+                    } else {
+                        Osc7State::Idle
+                    }
+                }
+                Osc7State::Collect { mut buf, saw_esc } => {
+                    if saw_esc {
+                        if b == b'\\' {
+                            if let Some(path) = parse_osc7_payload(&buf) {
+                                *out_cwd.write() = Some(path);
+                            }
+                            Osc7State::Idle
+                        } else if b == b']' {
+                            Osc7State::OscHeader {
+                                code: 0,
+                                has_digit: false,
+                            }
+                        } else if b == 0x1B {
+                            Osc7State::Esc
+                        } else {
+                            Osc7State::Idle
+                        }
+                    } else if b == 0x07 {
+                        if let Some(path) = parse_osc7_payload(&buf) {
+                            *out_cwd.write() = Some(path);
+                        }
+                        Osc7State::Idle
+                    } else if b == 0x1B {
+                        Osc7State::Collect { buf, saw_esc: true }
+                    } else if buf.len() < MAX_OSC7_PAYLOAD {
+                        buf.push(b);
+                        Osc7State::Collect {
+                            buf,
+                            saw_esc: false,
+                        }
+                    } else {
+                        Osc7State::Idle
+                    }
+                }
+            };
+        }
+    }
+}
+
+fn parse_osc7_payload(raw: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(raw).ok()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let raw_path = if let Some(after_scheme) = text.strip_prefix("file://") {
+        let slash_idx = after_scheme.find('/')?;
+        &after_scheme[slash_idx..]
+    } else if text.starts_with('/') {
+        text
+    } else {
+        return None;
+    };
+    let decoded = percent_decode_utf8(raw_path)?;
+    normalize_posix_cwd(&decoded, false)
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn normalize_posix_cwd(candidate: &str, allow_tilde: bool) -> Option<String> {
+    let c = candidate.trim();
+    if c.is_empty() || c.chars().any(char::is_control) {
+        return None;
+    }
+    if allow_tilde {
+        if c == "~" || c == "~/" {
+            return Some("~".to_string());
+        }
+        if let Some(rest) = c.strip_prefix("~/") {
+            let trimmed = rest.trim_end_matches('/');
+            return Some(if trimmed.is_empty() {
+                "~".to_string()
+            } else {
+                format!("~/{trimmed}")
+            });
+        }
+    }
+    if !c.starts_with('/') {
+        return None;
+    }
+    let mut normalized = c.to_string();
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        normalized.pop();
+    }
+    Some(normalized)
+}
+
+fn is_valid_user_at_host(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some((user, host)) = trimmed.split_once('@') else {
+        return false;
+    };
+    !user.is_empty() && !host.is_empty()
+}
+
+fn extract_cwd_from_title(raw_title: &str) -> Option<String> {
+    let s = raw_title.trim();
+    if s.is_empty() || s.chars().any(char::is_control) {
+        return None;
+    }
+    if s.starts_with('[') && s.ends_with(']') && s.len() > 2 {
+        let inner = s[1..s.len() - 1].trim();
+        if let Some((prefix, rest)) = inner.split_once(char::is_whitespace)
+            && is_valid_user_at_host(prefix)
+        {
+            return normalize_posix_cwd(rest, true);
+        }
+        if let Some((prefix, rest)) = inner.split_once(':')
+            && is_valid_user_at_host(prefix)
+        {
+            return normalize_posix_cwd(rest, true);
+        }
+    }
+    if let Some((left, right)) = s.split_once(':')
+        && is_valid_user_at_host(left)
+    {
+        return normalize_posix_cwd(right, true);
+    }
+    if s == "~" || s.starts_with("~/") || s.starts_with('/') {
+        return normalize_posix_cwd(s, true);
+    }
+    None
+}
+
+fn extract_cwd_from_prompt(term: &Term<TermEventProxy>) -> Option<String> {
+    let grid = term.grid();
+    let line = extract_line_trimmed(grid, grid.cursor.point.line, grid.columns());
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let Some(after_bracket) = trimmed.strip_prefix('[')
+        && let Some(close_idx) = after_bracket.find(']')
+    {
+        let inside = after_bracket[..close_idx].trim();
+        let after_close = &after_bracket[close_idx + 1..];
+        let mut chars = after_close.chars();
+        if matches!(chars.next(), Some('$' | '#' | '%'))
+            && chars.next().is_none_or(char::is_whitespace)
+            && let Some((prefix, path)) = inside.split_once(char::is_whitespace)
+            && is_valid_user_at_host(prefix)
+        {
+            return normalize_posix_cwd(path, true);
+        }
+    }
+
+    if let Some(colon_idx) = trimmed.find(':') {
+        let prefix = &trimmed[..colon_idx];
+        if is_valid_user_at_host(prefix) {
+            let after_colon = trimmed[colon_idx + 1..].trim_start();
+            if after_colon.starts_with('/') || after_colon.starts_with('~') {
+                for (byte_idx, ch) in after_colon.char_indices() {
+                    if matches!(ch, '$' | '#' | '%') {
+                        let tail = &after_colon[byte_idx + ch.len_utf8()..];
+                        if tail.is_empty() || tail.starts_with(char::is_whitespace) {
+                            return normalize_posix_cwd(&after_colon[..byte_idx], true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::TerminalState;
@@ -346,5 +622,71 @@ mod tests {
         state.feed_bytes(b"Alpha beta\r\nGamma DELTA\r\nalpha omega\r\n");
         let hits = state.search_scrollback("alpha", false);
         assert_eq!(hits.len(), 2);
+    }
+
+    #[test]
+    fn detects_cwd_from_osc7_including_st_percent_encoding_and_split_chunks() {
+        let state = TerminalState::new(80, 24, 1000);
+        assert_eq!(state.detected_cwd(), None);
+
+        state.feed_bytes(b"\x1b]7;file://devbox/home/dev/backups\x07");
+        assert_eq!(
+            state.detected_cwd().as_deref(),
+            Some("/home/dev/backups")
+        );
+
+        state.feed_bytes(b"\x1b]7;file:///var/log/my%20app/\x1b\\");
+        assert_eq!(state.detected_cwd().as_deref(), Some("/var/log/my app"));
+
+        // Split OSC 7 across multiple chunks
+        state.feed_bytes(b"\x1b]7;fi");
+        state.feed_bytes(b"le://host/etc/net");
+        state.feed_bytes(b"plan\x1b");
+        state.feed_bytes(b"\\");
+        assert_eq!(state.detected_cwd().as_deref(), Some("/etc/netplan"));
+    }
+
+    #[test]
+    fn detects_cwd_from_title_patterns_and_rejects_commands() {
+        for (title, expected) in [
+            ("dev@devbox: ~", Some("~")),
+            ("dev@devbox: ~/cfg", Some("~/cfg")),
+            ("dev@devbox: /etc/netplan/", Some("/etc/netplan")),
+            ("user@host:/var/log", Some("/var/log")),
+            ("[root@srv /etc]", Some("/etc")),
+            ("/tmp", Some("/tmp")),
+            ("vim /etc/hosts", None),
+            ("htop", None),
+            ("Windows PowerShell", None),
+        ] {
+            let state = TerminalState::new(80, 24, 1000);
+            state.feed_bytes(format!("\x1b]0;{title}\x07").as_bytes());
+            assert_eq!(state.detected_cwd().as_deref(), expected, "title={title}");
+        }
+    }
+
+    #[test]
+    fn detects_cwd_from_prompt_fallback_and_ignores_alt_screen() {
+        for (prompt, expected) in [
+            ("dev@devbox:/var/log$ ", Some("/var/log")),
+            ("dev@devbox:~/backups$ ls", Some("~/backups")),
+            ("dev@devbox:~/my dir$ echo $HOME", Some("~/my dir")),
+            ("[root@srv /etc/ssh]# ", Some("/etc/ssh")),
+        ] {
+            let state = TerminalState::new(80, 24, 1000);
+            state.feed_bytes(prompt.as_bytes());
+            assert_eq!(
+                state.detected_cwd().as_deref(),
+                expected,
+                "prompt={prompt}"
+            );
+        }
+
+        // Entering ALT_SCREEN (e.g. vim/top) suppresses prompt fallback when no OSC 7/title path exists.
+        let state = TerminalState::new(80, 24, 1000);
+        state.feed_bytes(b"dev@devbox:/var/log$ ");
+        assert_eq!(state.detected_cwd().as_deref(), Some("/var/log"));
+        state.feed_bytes(b"\x1b[?1049hdev@devbox:/tmp$ ");
+        assert_eq!(state.detected_cwd(), None);
     }
 }

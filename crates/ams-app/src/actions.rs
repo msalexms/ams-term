@@ -39,6 +39,10 @@ pub struct SftpBrowserState {
     pub bound_session_id: Option<SessionId>,
     pub current_path: String,
     pub path_input: String,
+    pub home_dir: Option<String>,
+    pub last_followed_cwd: Option<String>,
+    pub pending_follow_path: Option<String>,
+    pub last_follow_at: Option<std::time::Instant>,
     pub filter: String,
     pub entries: Vec<SftpEntry>,
     pub loading: bool,
@@ -227,6 +231,8 @@ pub enum AppAction {
         path: String,
         is_dir: bool,
     },
+    SetSftpFollowTerminal(bool),
+    SftpSyncToTerminal(SessionId),
 
     // Snippets
     RunSnippet {

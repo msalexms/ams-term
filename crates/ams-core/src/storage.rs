@@ -322,6 +322,10 @@ impl SessionStore {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -341,6 +345,8 @@ pub struct AppSettings {
     pub sidebar_width: f32,
     #[serde(default)]
     pub compact_toolbar: bool,
+    #[serde(default = "default_true")]
+    pub sftp_follow_terminal: bool,
 }
 
 impl Default for AppSettings {
@@ -360,6 +366,7 @@ impl Default for AppSettings {
             sidebar_visible: true,
             sidebar_width: 268.0,
             compact_toolbar: false,
+            sftp_follow_terminal: true,
         }
     }
 }
@@ -613,5 +620,15 @@ Host staging
         assert_eq!(loaded.sessions.len(), 1);
         assert_eq!(loaded.sessions[0].host, "192.168.1.10");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn app_settings_defaults_sftp_follow_terminal_to_true() {
+        let legacy_toml = r#"
+font_size = 13.0
+"#;
+        let parsed: AppSettings = toml::from_str(legacy_toml).unwrap();
+        assert!(parsed.sftp_follow_terminal);
+        assert!(AppSettings::default().sftp_follow_terminal);
     }
 }

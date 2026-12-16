@@ -319,6 +319,9 @@ pub fn render_terminal_pane(
         }
     }
 
+    let capture_keys =
+        opts.is_focused && opts.allow_keyboard_capture && !ui.ctx().text_edit_focused();
+
     for clip in session.terminal.take_clipboard_requests() {
         result.copied_text = Some(clip);
     }
@@ -733,7 +736,7 @@ pub fn render_terminal_pane(
                 }
                 CursorShape::Hidden => {}
                 CursorShape::Block => {
-                    if opts.is_focused {
+                    if capture_keys {
                         painter.rect_filled(cursor_rect, CornerRadius::same(1), theme.cursor_bg);
                         let cursor_cell = &grid[cursor.point];
                         let cursor_ch = if cursor_cell
@@ -1033,88 +1036,36 @@ pub fn render_terminal_pane(
         }
     }
 
-    if opts.is_focused && opts.allow_keyboard_capture {
-        let app_cursor = term_mode.contains(TermMode::APP_CURSOR);
-        let bracketed_paste = term_mode.contains(TermMode::BRACKETED_PASTE);
-
-        let events = ui.input(|i| i.events.clone());
-        for ev in events {
-            match ev {
-                egui::Event::Copy => {
-                    let term = session.terminal.term.lock();
-                    if let Some(txt) = term.selection_to_string()
-                        && !txt.is_empty()
-                    {
-                        result.copied_text = Some(txt);
-                    }
-                }
-                egui::Event::Paste(text) => {
-                    if !text.is_empty() {
-                        if bracketed_paste {
-                            result.bytes_to_send.extend_from_slice(b"\x1b[200~");
-                            result.bytes_to_send.extend_from_slice(text.as_bytes());
-                            result.bytes_to_send.extend_from_slice(b"\x1b[201~");
-                        } else {
-                            result.bytes_to_send.extend_from_slice(text.as_bytes());
-                        }
-                    }
-                }
-                egui::Event::Text(text) => {
-                    let mods = ui.input(|i| i.modifiers);
-                    if !mods.ctrl && !mods.command && !text.is_empty() {
-                        result.bytes_to_send.extend_from_slice(text.as_bytes());
-                    }
-                }
-                egui::Event::Key {
-                    key,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } => {
-                    if is_reserved_app_shortcut(key, modifiers) {
-                        if modifiers.ctrl && modifiers.shift && key == Key::C {
-                            let term = session.terminal.term.lock();
-                            if let Some(txt) = term.selection_to_string()
-                                && !txt.is_empty()
-                            {
-                                result.copied_text = Some(txt);
-                            }
-                        } else if modifiers.ctrl && modifiers.shift && key == Key::V {
-                            result.paste_requested = true;
-                        }
-                        continue;
-                    }
-
-                    if modifiers.shift && key == Key::PageUp {
-                        session
-                            .terminal
-                            .scroll_display(Scroll::Delta((rows as i32 / 2).max(1)));
-                        continue;
-                    }
-                    if modifiers.shift && key == Key::PageDown {
-                        session
-                            .terminal
-                            .scroll_display(Scroll::Delta(-((rows as i32 / 2).max(1))));
-                        continue;
-                    }
-
-                    if modifiers.ctrl && !modifiers.shift && !modifiers.alt && key == Key::C {
-                        let mut term = session.terminal.term.lock();
-                        if let Some(txt) = term.selection_to_string()
-                            && !txt.is_empty()
-                        {
-                            result.copied_text = Some(txt);
-                            term.selection = None;
-                            continue;
-                        }
-                    }
-
-                    if let Some(bytes) = encode_egui_key(key, modifiers, app_cursor) {
-                        result.bytes_to_send.extend_from_slice(&bytes);
-                    }
-                }
-                _ => {}
+    if capture_keys {
+        let mut needs_repaint = false;
+        ui.memory_mut(|m| {
+            if !m.has_focus(pane_id) {
+                m.request_focus(pane_id);
+                needs_repaint = true;
             }
+            if !m.had_focus_last_frame(pane_id) {
+                needs_repaint = true;
+            }
+            m.set_focus_lock_filter(
+                pane_id,
+                egui::EventFilter {
+                    tab: true,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: true,
+                },
+            );
+        });
+        if needs_repaint {
+            ui.ctx().request_repaint();
+        }
+
+        let mods = ui.input(|i| i.modifiers);
+        let events = ui.input(|i| i.events.clone());
+        process_terminal_events(session, term_mode, rows, mods, &events, &mut result);
+
+        if !result.bytes_to_send.is_empty() && display_offset > 0 {
+            session.terminal.scroll_display(Scroll::Bottom);
         }
     }
 
@@ -1463,4 +1414,550 @@ fn extract_url_span_at(
         }
     }
     None
+}
+
+fn is_alt_ascii_echo(text: &str, events: &[egui::Event]) -> bool {
+    let mut chars = text.chars();
+    let Some(ch) = chars.next() else {
+        return false;
+    };
+    if chars.next().is_some() {
+        return false;
+    }
+    events.iter().any(|ev| {
+        matches!(
+            ev,
+            egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } if modifiers.alt
+                && !modifiers.ctrl
+                && key_to_ascii_char(*key, modifiers.shift) == Some(ch)
+        )
+    })
+}
+
+fn process_terminal_events(
+    session: &Arc<SessionHandle>,
+    term_mode: TermMode,
+    rows: usize,
+    mods: Modifiers,
+    events: &[egui::Event],
+    result: &mut TerminalWidgetResult,
+) {
+    let app_cursor = term_mode.contains(TermMode::APP_CURSOR);
+    let bracketed_paste = term_mode.contains(TermMode::BRACKETED_PASTE);
+
+    let has_altgr_text = events.iter().any(|ev| match ev {
+        egui::Event::Text(text) if !text.is_empty() && !mods.mac_cmd => {
+            if mods.alt && mods.ctrl {
+                true
+            } else if mods.alt && !mods.ctrl {
+                !is_alt_ascii_echo(text, events)
+            } else {
+                false
+            }
+        }
+        _ => false,
+    });
+
+    for ev in events {
+        match ev {
+            egui::Event::Copy => {
+                let mut term = session.terminal.term.lock();
+                if let Some(txt) = term.selection_to_string()
+                    && !txt.is_empty()
+                {
+                    result.copied_text = Some(txt);
+                    term.selection = None;
+                } else {
+                    result.bytes_to_send.push(0x03);
+                }
+            }
+            egui::Event::Cut => {
+                result.bytes_to_send.push(0x18);
+            }
+            egui::Event::Paste(text) => {
+                if !text.is_empty() {
+                    if bracketed_paste {
+                        result.bytes_to_send.extend_from_slice(b"\x1b[200~");
+                        result.bytes_to_send.extend_from_slice(text.as_bytes());
+                        result.bytes_to_send.extend_from_slice(b"\x1b[201~");
+                    } else {
+                        result.bytes_to_send.extend_from_slice(text.as_bytes());
+                    }
+                }
+            }
+            egui::Event::Ime(egui::ImeEvent::Commit(text)) => {
+                if !text.is_empty() {
+                    result.bytes_to_send.extend_from_slice(text.as_bytes());
+                }
+            }
+            egui::Event::Text(text) => {
+                if text.is_empty() || (mods.ctrl && !mods.alt) || mods.mac_cmd {
+                    continue;
+                }
+                if mods.alt && !mods.ctrl && is_alt_ascii_echo(text, events) {
+                    continue;
+                }
+                result.bytes_to_send.extend_from_slice(text.as_bytes());
+            }
+            egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } => {
+                if is_reserved_app_shortcut(*key, *modifiers) {
+                    if modifiers.ctrl && modifiers.shift && *key == Key::C {
+                        let term = session.terminal.term.lock();
+                        if let Some(txt) = term.selection_to_string()
+                            && !txt.is_empty()
+                        {
+                            result.copied_text = Some(txt);
+                        }
+                    } else if modifiers.ctrl && modifiers.shift && *key == Key::V {
+                        result.paste_requested = true;
+                    }
+                    continue;
+                }
+
+                if modifiers.shift && *key == Key::PageUp {
+                    session
+                        .terminal
+                        .scroll_display(Scroll::Delta((rows as i32 / 2).max(1)));
+                    continue;
+                }
+                if modifiers.shift && *key == Key::PageDown {
+                    session
+                        .terminal
+                        .scroll_display(Scroll::Delta(-((rows as i32 / 2).max(1))));
+                    continue;
+                }
+
+                if modifiers.ctrl && !modifiers.shift && !modifiers.alt && *key == Key::C {
+                    let mut term = session.terminal.term.lock();
+                    if let Some(txt) = term.selection_to_string()
+                        && !txt.is_empty()
+                    {
+                        result.copied_text = Some(txt);
+                        term.selection = None;
+                        continue;
+                    }
+                }
+
+                if has_altgr_text
+                    && modifiers.alt
+                    && (key_to_ascii_char(*key, modifiers.shift).is_some()
+                        || (modifiers.ctrl && key_to_ctrl_byte(*key).is_some()))
+                {
+                    continue;
+                }
+
+                if let Some(bytes) = encode_egui_key(*key, *modifiers, app_cursor) {
+                    result.bytes_to_send.extend_from_slice(&bytes);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alacritty_terminal::selection::{Selection, SelectionType};
+    use ams_core::{SessionKind, ShellType};
+
+    fn test_session() -> Arc<SessionHandle> {
+        SessionHandle::new(
+            "term-test".to_string(),
+            "Test".to_string(),
+            SessionKind::Local {
+                shell: ShellType::PowerShell,
+                command: "powershell.exe".to_string(),
+                cwd: None,
+            },
+            ShellType::PowerShell,
+            80,
+            24,
+            1000,
+            None,
+        )
+    }
+
+    fn run_term_frame(
+        ctx: &egui::Context,
+        atlas: &mut PixelIconAtlas,
+        session: &Arc<SessionHandle>,
+        view_state: &mut TerminalViewState,
+        theme: &AppTheme,
+        raw: egui::RawInput,
+        mut sidebar_edit: Option<&mut String>,
+        focus_edit_now: bool,
+    ) -> TerminalWidgetResult {
+        atlas.ensure_loaded_pack(ctx, ams_core::IconPack::Win2kClassic);
+        let mut out_res = None;
+        let mut output = ctx.run_ui(raw, |ui| {
+            if let Some(buf) = sidebar_edit.as_deref_mut() {
+                egui::Panel::left("test_sidebar")
+                    .exact_size(180.0)
+                    .show(ui, |ui| {
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(buf).id(egui::Id::unique("test_filter")),
+                        );
+                        if focus_edit_now {
+                            resp.request_focus();
+                        }
+                    });
+            }
+            egui::CentralPanel::default().show(ui, |ui| {
+                let rect = ui.available_rect_before_wrap();
+                let mut actions = Vec::new();
+                let allow_kbd = !egui::Popup::is_any_open(ui.ctx());
+                let res = render_terminal_pane(
+                    ui,
+                    rect,
+                    atlas,
+                    session,
+                    view_state,
+                    theme,
+                    TerminalPaneOpts {
+                        pane_id: 1,
+                        is_split: false,
+                        font_size: 14.0,
+                        is_focused: true,
+                        multi_exec_active: false,
+                        search_matches: &[],
+                        active_search_idx: None,
+                        copy_on_select: false,
+                        right_click_paste: false,
+                        allow_keyboard_capture: allow_kbd,
+                    },
+                    &mut actions,
+                );
+                out_res = Some(res);
+            });
+        });
+        output.textures_delta.clear();
+        out_res.expect("terminal frame produced result")
+    }
+
+    #[test]
+    fn clicking_terminal_focuses_pane_and_subsequent_frames_still_capture_keys() {
+        let ctx = egui::Context::default();
+        let mut atlas = PixelIconAtlas::default();
+        let session = test_session();
+        let mut view = TerminalViewState::default();
+        let theme = AppTheme::moba_graphite();
+
+        // Frame 0: initial layout so widget rects are registered for pointer hit-testing.
+        let raw_init = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0))),
+            ..Default::default()
+        };
+        let _ = run_term_frame(&ctx, &mut atlas, &session, &mut view, &theme, raw_init, None, false);
+
+        // Click inside the terminal central panel.
+        let click_pos = Pos2::new(320.0, 200.0);
+        let mut raw_down = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0))),
+            ..Default::default()
+        };
+        raw_down.events.push(egui::Event::PointerMoved(click_pos));
+        raw_down.events.push(egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        });
+        let _ = run_term_frame(&ctx, &mut atlas, &session, &mut view, &theme, raw_down, None, false);
+
+        let mut raw_up = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0))),
+            ..Default::default()
+        };
+        raw_up.events.push(egui::Event::PointerMoved(click_pos));
+        raw_up.events.push(egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        });
+        let up_res = run_term_frame(&ctx, &mut atlas, &session, &mut view, &theme, raw_up, None, false);
+        assert!(up_res.clicked);
+        assert!(!ctx.text_edit_focused());
+        assert!(ctx.memory(|m| m.focused().is_some()));
+
+        // Next frame: typing must STILL reach terminal (regression guard for egui_wants_keyboard_input lockout).
+        let mut raw_type = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0))),
+            ..Default::default()
+        };
+        raw_type.events.push(egui::Event::Text("ls".to_string()));
+        raw_type.events.push(egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        let typed = run_term_frame(&ctx, &mut atlas, &session, &mut view, &theme, raw_type, None, false);
+        assert_eq!(typed.bytes_to_send, b"ls\r");
+
+        // Tab must remain captured by terminal via focus lock filter even when another widget exists.
+        let mut sidebar_buf = String::new();
+        let mut raw_tab = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0))),
+            ..Default::default()
+        };
+        raw_tab.events.push(egui::Event::Key {
+            key: Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        let tab_res = run_term_frame(
+            &ctx,
+            &mut atlas,
+            &session,
+            &mut view,
+            &theme,
+            raw_tab,
+            Some(&mut sidebar_buf),
+            false,
+        );
+        assert_eq!(tab_res.bytes_to_send, b"\t");
+        assert!(!ctx.text_edit_focused());
+    }
+
+    #[test]
+    fn text_edit_blocks_terminal_until_terminal_click_reclaims_focus() {
+        let ctx = egui::Context::default();
+        let mut atlas = PixelIconAtlas::default();
+        let session = test_session();
+        let mut view = TerminalViewState::default();
+        let theme = AppTheme::moba_graphite();
+        let mut sidebar_buf = String::new();
+
+        // Frame 1: focus the TextEdit in the sidebar.
+        let raw_focus = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0))),
+            ..Default::default()
+        };
+        let _ = run_term_frame(
+            &ctx,
+            &mut atlas,
+            &session,
+            &mut view,
+            &theme,
+            raw_focus,
+            Some(&mut sidebar_buf),
+            true,
+        );
+        assert!(ctx.text_edit_focused());
+
+        // Frame 2: while TextEdit has focus, terminal must NOT capture keys.
+        let mut raw_key_while_edit = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0))),
+            ..Default::default()
+        };
+        raw_key_while_edit.events.push(egui::Event::Text("abc".to_string()));
+        let blocked = run_term_frame(
+            &ctx,
+            &mut atlas,
+            &session,
+            &mut view,
+            &theme,
+            raw_key_while_edit,
+            Some(&mut sidebar_buf),
+            false,
+        );
+        assert!(blocked.bytes_to_send.is_empty());
+
+        // Frame 3 & 4: clicking the terminal pane steals focus away from TextEdit.
+        let click_pos = Pos2::new(400.0, 220.0);
+        let mut raw_down = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0))),
+            ..Default::default()
+        };
+        raw_down.events.push(egui::Event::PointerMoved(click_pos));
+        raw_down.events.push(egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        });
+        let _ = run_term_frame(
+            &ctx,
+            &mut atlas,
+            &session,
+            &mut view,
+            &theme,
+            raw_down,
+            Some(&mut sidebar_buf),
+            false,
+        );
+
+        let mut raw_up = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0))),
+            ..Default::default()
+        };
+        raw_up.events.push(egui::Event::PointerMoved(click_pos));
+        raw_up.events.push(egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        });
+        let _ = run_term_frame(
+            &ctx,
+            &mut atlas,
+            &session,
+            &mut view,
+            &theme,
+            raw_up,
+            Some(&mut sidebar_buf),
+            false,
+        );
+        assert!(!ctx.text_edit_focused());
+
+        // Frame 5: keys now go straight to terminal.
+        let mut raw_after = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0))),
+            ..Default::default()
+        };
+        raw_after.events.push(egui::Event::Text("pwd".to_string()));
+        let ok = run_term_frame(
+            &ctx,
+            &mut atlas,
+            &session,
+            &mut view,
+            &theme,
+            raw_after,
+            Some(&mut sidebar_buf),
+            false,
+        );
+        assert_eq!(ok.bytes_to_send, b"pwd");
+    }
+
+    #[test]
+    fn copy_and_cut_events_send_ctrl_c_or_copy_and_ctrl_x() {
+        let session = test_session();
+        session.terminal.feed_bytes(b"hello world");
+
+        let mut res_no_sel = TerminalWidgetResult {
+            clicked: false,
+            resized_to: None,
+            bytes_to_send: Vec::new(),
+            copied_text: None,
+            paste_requested: false,
+            open_url: None,
+        };
+        process_terminal_events(
+            &session,
+            TermMode::empty(),
+            24,
+            Modifiers::CTRL,
+            &[egui::Event::Copy, egui::Event::Cut],
+            &mut res_no_sel,
+        );
+        assert_eq!(res_no_sel.bytes_to_send, vec![0x03, 0x18]);
+        assert!(res_no_sel.copied_text.is_none());
+
+        // With active selection, Event::Copy copies text and clears selection instead of emitting 0x03.
+        {
+            let mut term = session.terminal.term.lock();
+            let mut sel = Selection::new(SelectionType::Simple, Point::new(Line(0), Column(0)), Side::Left);
+            sel.update(Point::new(Line(0), Column(4)), Side::Right);
+            term.selection = Some(sel);
+        }
+        let mut res_with_sel = TerminalWidgetResult {
+            clicked: false,
+            resized_to: None,
+            bytes_to_send: Vec::new(),
+            copied_text: None,
+            paste_requested: false,
+            open_url: None,
+        };
+        process_terminal_events(
+            &session,
+            TermMode::empty(),
+            24,
+            Modifiers::CTRL,
+            &[egui::Event::Copy],
+            &mut res_with_sel,
+        );
+        assert_eq!(res_with_sel.copied_text.as_deref(), Some("hello"));
+        assert!(res_with_sel.bytes_to_send.is_empty());
+        assert!(session.terminal.term.lock().selection.is_none());
+    }
+
+    #[test]
+    fn altgr_emits_unicode_symbol_without_escape_while_alt_shortcut_emits_esc() {
+        let session = test_session();
+        let alt_mods = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+
+        // Spanish AltGr+1 ('|'): Key::Num1 + Text("|") must emit only b"|".
+        let mut altgr_res = TerminalWidgetResult {
+            clicked: false,
+            resized_to: None,
+            bytes_to_send: Vec::new(),
+            copied_text: None,
+            paste_requested: false,
+            open_url: None,
+        };
+        process_terminal_events(
+            &session,
+            TermMode::empty(),
+            24,
+            alt_mods,
+            &[
+                egui::Event::Key {
+                    key: Key::Num1,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: alt_mods,
+                },
+                egui::Event::Text("|".to_string()),
+            ],
+            &mut altgr_res,
+        );
+        assert_eq!(altgr_res.bytes_to_send, b"|");
+
+        // Left Alt+b (word-backward): Key::B + Text("b") must emit b"\x1bb".
+        let mut meta_res = TerminalWidgetResult {
+            clicked: false,
+            resized_to: None,
+            bytes_to_send: Vec::new(),
+            copied_text: None,
+            paste_requested: false,
+            open_url: None,
+        };
+        process_terminal_events(
+            &session,
+            TermMode::empty(),
+            24,
+            alt_mods,
+            &[
+                egui::Event::Key {
+                    key: Key::B,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: alt_mods,
+                },
+                egui::Event::Text("b".to_string()),
+            ],
+            &mut meta_res,
+        );
+        assert_eq!(meta_res.bytes_to_send, b"\x1bb");
+    }
 }

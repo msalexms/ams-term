@@ -743,6 +743,20 @@ fn build_palette_items(manager: &SessionManager, shells: &[DetectedShell]) -> Ve
         rank: 7,
         keywords: "open settings preferences".to_string(),
     });
+    let follow_sftp = manager.settings().sftp_follow_terminal;
+    items.push(PaletteItem {
+        icon: PixelIcon::Sftp,
+        label: "Toggle SFTP Follow Terminal Folder".to_string(),
+        category: if follow_sftp {
+            "SFTP (On)".to_string()
+        } else {
+            "SFTP (Off)".to_string()
+        },
+        shortcut: None,
+        action: AppAction::SetSftpFollowTerminal(!follow_sftp),
+        rank: 6,
+        keywords: "sftp follow terminal folder sync cwd".to_string(),
+    });
 
     for th in ThemeName::ALL {
         items.push(PaletteItem {
@@ -876,7 +890,7 @@ pub fn render_settings_modal(
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-        .fixed_size(Vec2::new(456.0, 565.0))
+        .fixed_size(Vec2::new(456.0, 592.0))
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
 
@@ -974,6 +988,14 @@ pub fn render_settings_modal(
                 .changed()
             {
                 manager.update_settings(|s| s.copy_on_select = copy_sel);
+            }
+
+            let mut follow_sftp = settings.sftp_follow_terminal;
+            if ui
+                .checkbox(&mut follow_sftp, "SFTP follows active terminal folder")
+                .changed()
+            {
+                actions.push(AppAction::SetSftpFollowTerminal(follow_sftp));
             }
 
             ui.add_space(2.0);

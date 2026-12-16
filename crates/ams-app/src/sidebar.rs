@@ -55,6 +55,12 @@ pub struct SidebarState {
     ai_config_tab: usize,
 }
 
+impl SidebarState {
+    pub fn is_sftp_editing_path(&self) -> bool {
+        self.sftp_editing_path
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_activity_rail(
     ui: &mut Ui,
@@ -1128,6 +1134,10 @@ fn render_sftp_tab(
         state.sftp.bound_session_id = Some(sid.to_string());
         state.sftp.current_path = ".".to_string();
         state.sftp.path_input = ".".to_string();
+        state.sftp.home_dir = None;
+        state.sftp.last_followed_cwd = None;
+        state.sftp.pending_follow_path = None;
+        state.sftp.last_follow_at = None;
         state.sftp.entries.clear();
         state.sftp.error = None;
         state.sftp_editing_path = false;
@@ -1284,6 +1294,29 @@ fn render_sftp_tab(
         );
         if state.sftp.loading {
             ui.spinner();
+        }
+    });
+
+    ui.horizontal(|ui| {
+        let mut follow = manager.settings().sftp_follow_terminal;
+        if ui
+            .checkbox(
+                &mut follow,
+                RichText::new("Follow terminal folder")
+                    .size(11.0)
+                    .color(theme.fg_primary),
+            )
+            .changed()
+        {
+            actions.push(AppAction::SetSftpFollowTerminal(follow));
+        }
+        if let Some(cwd) = session.detected_cwd() {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let tip = format!("Sync SFTP to terminal ({cwd})");
+                if icon_button(ui, atlas, PixelIcon::FolderOpen, 13.0, &tip).clicked() {
+                    actions.push(AppAction::SftpSyncToTerminal(sid.to_string()));
+                }
+            });
         }
     });
 

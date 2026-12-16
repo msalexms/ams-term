@@ -39,10 +39,12 @@ pub enum BgMessage {
         session_id: SessionId,
         path: String,
         entries: Vec<SftpEntry>,
+        resolved_home: Option<String>,
     },
     SftpError {
         session_id: SessionId,
         error: String,
+        from_follow: bool,
     },
     SftpPreviewLoaded {
         session_id: SessionId,
@@ -195,6 +197,14 @@ impl AmsTermApp {
         }
     }
 
+    fn clear_text_edit_focus(&self, ctx: &egui::Context) {
+        if ctx.text_edit_focused()
+            && let Some(focused_id) = ctx.memory(|m| m.focused())
+        {
+            ctx.memory_mut(|m| m.surrender_focus(focused_id));
+        }
+    }
+
     fn copy_to_clipboard(&mut self, text: &str, toast_msg: Option<&str>) {
         if let Some(cb) = self.clipboard.as_mut() {
             let _ = cb.set_text(text.to_string());
@@ -310,6 +320,9 @@ impl AmsTermApp {
                 self.active_tab_idx = existing_idx;
                 self.show_home = false;
                 self.manager.set_active_session_id(Some(sid));
+                if let Some(ctx) = self.egui_ctx.clone() {
+                    self.clear_text_edit_focus(&ctx);
+                }
             }
             return;
         }
@@ -324,6 +337,9 @@ impl AmsTermApp {
                 tab.active_pane = pane_id;
                 self.show_home = false;
                 self.manager.set_active_session_id(Some(sid));
+                if let Some(ctx) = self.egui_ctx.clone() {
+                    self.clear_text_edit_focus(&ctx);
+                }
             }
             return;
         }
@@ -346,6 +362,9 @@ impl AmsTermApp {
             self.active_tab_idx = self.tabs.len() - 1;
             self.show_home = false;
             self.manager.set_active_session_id(Some(sid));
+            if focus && let Some(ctx) = self.egui_ctx.clone() {
+                self.clear_text_edit_focus(&ctx);
+            }
         }
     }
 
@@ -370,19 +389,39 @@ impl AmsTermApp {
                     session_id,
                     path,
                     entries,
+                    resolved_home,
                 } => {
                     if self.sidebar.sftp.bound_session_id.as_deref() == Some(&session_id) {
+                        if let Some(home) = resolved_home {
+                            self.sidebar.sftp.home_dir = Some(home);
+                        }
                         self.sidebar.sftp.loading = false;
                         self.sidebar.sftp.error = None;
                         self.sidebar.sftp.current_path = path.clone();
-                        self.sidebar.sftp.path_input = path;
+                        self.sidebar.sftp.path_input = path.clone();
                         self.sidebar.sftp.entries = entries;
+                        if let Some(next) = self.sidebar.sftp.pending_follow_path.take()
+                            && next != path
+                        {
+                            self.trigger_sftp_list_inner(session_id, next, true);
+                        }
                     }
                 }
-                BgMessage::SftpError { session_id, error } => {
+                BgMessage::SftpError {
+                    session_id,
+                    error,
+                    from_follow,
+                } => {
                     if self.sidebar.sftp.bound_session_id.as_deref() == Some(&session_id) {
                         self.sidebar.sftp.loading = false;
-                        self.sidebar.sftp.error = Some(error);
+                        if !from_follow {
+                            self.sidebar.sftp.error = Some(error);
+                        }
+                        if let Some(next) = self.sidebar.sftp.pending_follow_path.take()
+                            && next != self.sidebar.sftp.current_path
+                        {
+                            self.trigger_sftp_list_inner(session_id, next, true);
+                        }
                     }
                 }
                 BgMessage::SftpPreviewLoaded {
@@ -701,11 +740,42 @@ impl AmsTermApp {
                     Err(e) => self.set_toast(format!("Failed reading ~/.ssh/config: {e}")),
                 },
                 AppAction::SftpNavigate { session_id, path } => {
+                    self.sidebar.sftp.pending_follow_path = None;
                     self.trigger_sftp_list(session_id, path);
                 }
                 AppAction::SftpRefresh(session_id) => {
                     let p = self.sidebar.sftp.current_path.clone();
                     self.trigger_sftp_list(session_id, p);
+                }
+                AppAction::SetSftpFollowTerminal(val) => {
+                    self.manager
+                        .update_settings(|s| s.sftp_follow_terminal = val);
+                    if val {
+                        self.sidebar.sftp.last_followed_cwd = None;
+                        self.sidebar.sftp.last_follow_at = None;
+                        self.set_toast("SFTP following terminal folder");
+                    } else {
+                        self.sidebar.sftp.pending_follow_path = None;
+                        self.set_toast("SFTP follow paused");
+                    }
+                }
+                AppAction::SftpSyncToTerminal(sid) => {
+                    if let Some(sess) = self.manager.get_session(&sid)
+                        && let Some(raw_cwd) = sess.detected_cwd()
+                    {
+                        let target =
+                            resolve_remote_cwd(&raw_cwd, self.sidebar.sftp.home_dir.as_deref())
+                                .or_else(|| (raw_cwd == "~").then(|| ".".to_string()));
+                        if let Some(target) = target {
+                            if target != "." {
+                                self.sidebar.sftp.last_followed_cwd = Some(target.clone());
+                            }
+                            self.sidebar.sftp.pending_follow_path = None;
+                            self.trigger_sftp_list_inner(sid, target, false);
+                        } else {
+                            self.set_toast("Remote home directory unknown yet — wait for SFTP init");
+                        }
+                    }
                 }
                 AppAction::SftpUpload {
                     session_id,
@@ -739,6 +809,7 @@ impl AmsTermApp {
                                             session_id,
                                             path: remote_dir,
                                             entries,
+                                            resolved_home: None,
                                         });
                                     }
                                 }
@@ -746,6 +817,7 @@ impl AmsTermApp {
                                     let _ = tx.send(BgMessage::SftpError {
                                         session_id,
                                         error: e.to_string(),
+                                        from_follow: false,
                                     });
                                 }
                             }
@@ -777,12 +849,14 @@ impl AmsTermApp {
                                     let _ = tx.send(BgMessage::SftpError {
                                         session_id,
                                         error: String::new(),
+                                        from_follow: false,
                                     });
                                 }
                                 Err(e) => {
                                     let _ = tx.send(BgMessage::SftpError {
                                         session_id,
                                         error: e.to_string(),
+                                        from_follow: false,
                                     });
                                 }
                             }
@@ -817,6 +891,7 @@ impl AmsTermApp {
                                 let _ = tx.send(BgMessage::SftpError {
                                     session_id,
                                     error: e.to_string(),
+                                    from_follow: false,
                                 });
                             }
                         }
@@ -862,6 +937,7 @@ impl AmsTermApp {
                                         session_id,
                                         path: cur,
                                         entries,
+                                        resolved_home: None,
                                     });
                                 }
                             }
@@ -869,6 +945,7 @@ impl AmsTermApp {
                                 let _ = tx.send(BgMessage::SftpError {
                                     session_id,
                                     error: e.to_string(),
+                                    from_follow: false,
                                 });
                             }
                         }
@@ -900,6 +977,7 @@ impl AmsTermApp {
                                         session_id,
                                         path: cur,
                                         entries,
+                                        resolved_home: None,
                                     });
                                 }
                             }
@@ -907,6 +985,7 @@ impl AmsTermApp {
                                 let _ = tx.send(BgMessage::SftpError {
                                     session_id,
                                     error: e.to_string(),
+                                    from_follow: false,
                                 });
                             }
                         }
@@ -1114,6 +1193,9 @@ impl AmsTermApp {
                 }
                 AppAction::ToggleHomeView(val) => {
                     self.show_home = val;
+                    if !val {
+                        self.clear_text_edit_focus(ctx);
+                    }
                 }
                 AppAction::DuplicateTab(idx) => {
                     if let Some(tab) = self.tabs.get(idx)
@@ -1197,6 +1279,7 @@ impl AmsTermApp {
                             self.show_home = false;
                             tab.active_pane = pid;
                             self.manager.set_active_session_id(Some(sid));
+                            self.clear_text_edit_focus(ctx);
                             break;
                         }
                     }
@@ -1340,6 +1423,10 @@ impl AmsTermApp {
     }
 
     fn trigger_sftp_list(&mut self, session_id: SessionId, path: String) {
+        self.trigger_sftp_list_inner(session_id, path, false);
+    }
+
+    fn trigger_sftp_list_inner(&mut self, session_id: SessionId, path: String, from_follow: bool) {
         let Some(sess) = self.manager.get_session(&session_id) else {
             return;
         };
@@ -1347,13 +1434,16 @@ impl AmsTermApp {
             return;
         };
         self.sidebar.sftp.loading = true;
-        self.sidebar.sftp.error = None;
+        if !from_follow {
+            self.sidebar.sftp.error = None;
+        }
+        let is_dot = path == ".";
         let tx = self.bg_tx.clone();
         let ctx = self.egui_ctx.clone();
         self.runtime.spawn(async move {
-            let resolved = match sftp.canonicalize(&path).await {
-                Ok(p) => p,
-                Err(_) => path.clone(),
+            let (resolved, resolved_home) = match sftp.canonicalize(&path).await {
+                Ok(p) => (p.clone(), if is_dot { Some(p) } else { None }),
+                Err(_) => (path.clone(), None),
             };
             match sftp.list_dir(&resolved).await {
                 Ok(mut entries) => {
@@ -1366,12 +1456,14 @@ impl AmsTermApp {
                         session_id,
                         path: resolved,
                         entries,
+                        resolved_home,
                     });
                 }
                 Err(e) => {
                     let _ = tx.send(BgMessage::SftpError {
                         session_id,
                         error: e.to_string(),
+                        from_follow,
                     });
                 }
             }
@@ -1381,7 +1473,61 @@ impl AmsTermApp {
         });
     }
 
+    fn sync_sftp_follow(&mut self, ctx: &egui::Context) {
+        if !self.sidebar_visible
+            || self.sidebar.active_tab != SidebarTab::Sftp
+            || !self.manager.settings().sftp_follow_terminal
+            || self.sidebar.is_sftp_editing_path()
+        {
+            return;
+        }
+        let Some(sid) = self.active_session_id() else {
+            return;
+        };
+        if self.sidebar.sftp.bound_session_id.as_deref() != Some(sid.as_str()) {
+            return;
+        }
+        let Some(sess) = self.manager.get_session(&sid) else {
+            return;
+        };
+        if sess.sftp().is_none() {
+            return;
+        }
+        let Some(raw_cwd) = sess.detected_cwd() else {
+            return;
+        };
+        let Some(target) = resolve_remote_cwd(&raw_cwd, self.sidebar.sftp.home_dir.as_deref())
+        else {
+            return;
+        };
+        if self.sidebar.sftp.last_followed_cwd.as_deref() == Some(target.as_str()) {
+            return;
+        }
+        if target == self.sidebar.sftp.current_path {
+            self.sidebar.sftp.last_followed_cwd = Some(target);
+            return;
+        }
+        if self.sidebar.sftp.loading {
+            self.sidebar.sftp.pending_follow_path = Some(target.clone());
+            self.sidebar.sftp.last_followed_cwd = Some(target);
+            return;
+        }
+        if self
+            .sidebar
+            .sftp
+            .last_follow_at
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(120))
+        {
+            ctx.request_repaint_after(Duration::from_millis(120));
+            return;
+        }
+        self.sidebar.sftp.last_followed_cwd = Some(target.clone());
+        self.sidebar.sftp.last_follow_at = Some(Instant::now());
+        self.trigger_sftp_list_inner(sid, target, true);
+    }
+
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context, actions: &mut Vec<AppAction>) {
+        let mut tab_switched = false;
         ctx.input(|i| {
             if i.key_pressed(egui::Key::Escape)
                 && (self.session_editor.is_some()
@@ -1417,9 +1563,11 @@ impl AmsTermApp {
                 } else if let Some(idx) = ctrl_digit_tab_index(i, self.tabs.len()) {
                     self.active_tab_idx = idx;
                     self.show_home = false;
+                    tab_switched = true;
                 } else if i.key_pressed(egui::Key::Tab) && self.tabs.len() > 1 {
                     self.active_tab_idx = (self.active_tab_idx + 1) % self.tabs.len();
                     self.show_home = false;
+                    tab_switched = true;
                 }
             } else if m.ctrl && m.shift && !m.alt {
                 if i.key_pressed(egui::Key::D) {
@@ -1435,9 +1583,15 @@ impl AmsTermApp {
                         self.active_tab_idx - 1
                     };
                     self.show_home = false;
+                    tab_switched = true;
                 }
             }
         });
+        if tab_switched {
+            let sid = self.active_session_id();
+            self.manager.set_active_session_id(sid);
+            self.clear_text_edit_focus(ctx);
+        }
     }
 }
 
@@ -2727,6 +2881,9 @@ impl eframe::App for AmsTermApp {
                         self.show_home = false;
                         let sid = self.active_session_id();
                         self.manager.set_active_session_id(sid);
+                        if self.renaming_tab.is_none() {
+                            self.clear_text_edit_focus(strip_ui.ctx());
+                        }
                     }
                     if let Some(idx) = tab_to_close {
                         self.close_tab(idx);
@@ -2840,7 +2997,8 @@ impl eframe::App for AmsTermApp {
 
                 let allow_kbd = !modal_open
                     && !self.search_overlay.open
-                    && !ui.ctx().egui_wants_keyboard_input();
+                    && self.renaming_tab.is_none()
+                    && !egui::Popup::is_any_open(ui.ctx());
 
                 let mut newly_focused_pane = None;
                 let mut active_pane_rect = content_rect;
@@ -3009,6 +3167,7 @@ impl eframe::App for AmsTermApp {
         render_sftp_preview_modal(&ctx, &mut self.sidebar.sftp.preview, &theme, &mut actions);
 
         self.process_actions(actions, &ctx);
+        self.sync_sftp_follow(&ctx);
 
         let mut next_repaint: Option<Duration> = None;
         if self.toast.is_some()
@@ -3232,4 +3391,66 @@ fn render_toast_pill(ctx: &egui::Context, anchor: Pos2, msg: &str, alpha: f32, t
         (pill_rect.center().y - text_size.y * 0.5).round(),
     );
     painter.galley(text_pos, galley, text_color);
+}
+
+pub(crate) fn resolve_remote_cwd(raw_cwd: &str, home_dir: Option<&str>) -> Option<String> {
+    let c = raw_cwd.trim();
+    if c.is_empty() {
+        return None;
+    }
+    if c == "~" {
+        return home_dir.map(normalize_abs_posix);
+    }
+    if let Some(rest) = c.strip_prefix("~/") {
+        let home = home_dir.map(normalize_abs_posix)?;
+        let sub = rest.trim_end_matches('/');
+        return Some(if sub.is_empty() {
+            home
+        } else if home == "/" {
+            format!("/{sub}")
+        } else {
+            format!("{home}/{sub}")
+        });
+    }
+    if c.starts_with('/') {
+        return Some(normalize_abs_posix(c));
+    }
+    None
+}
+
+fn normalize_abs_posix(path: &str) -> String {
+    let mut out = path.trim().to_string();
+    while out.len() > 1 && out.ends_with('/') {
+        out.pop();
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_remote_cwd;
+
+    #[test]
+    fn resolves_remote_tilde_and_absolute_paths() {
+        assert_eq!(resolve_remote_cwd("~", None), None);
+        assert_eq!(resolve_remote_cwd("~/backups", None), None);
+        assert_eq!(
+            resolve_remote_cwd("~", Some("/home/dev/")),
+            Some("/home/dev".to_string())
+        );
+        assert_eq!(
+            resolve_remote_cwd("~/backups/", Some("/home/dev")),
+            Some("/home/dev/backups".to_string())
+        );
+        assert_eq!(
+            resolve_remote_cwd("~/backups", Some("/")),
+            Some("/backups".to_string())
+        );
+        assert_eq!(
+            resolve_remote_cwd("/etc/netplan/", None),
+            Some("/etc/netplan".to_string())
+        );
+        assert_eq!(resolve_remote_cwd("/", None), Some("/".to_string()));
+        assert_eq!(resolve_remote_cwd("relative/dir", Some("/home/dev")), None);
+    }
 }

@@ -315,6 +315,10 @@ impl SessionHandle {
         self.title.read().clone()
     }
 
+    pub fn detected_cwd(&self) -> Option<String> {
+        self.terminal.detected_cwd()
+    }
+
     pub fn feed_output(&self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
