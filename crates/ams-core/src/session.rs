@@ -714,7 +714,7 @@ pub struct SessionManager {
     sessions: RwLock<Vec<Arc<SessionHandle>>>,
     saved_store: RwLock<SessionStore>,
     snippet_store: RwLock<SnippetStore>,
-    settings: RwLock<AppSettings>,
+    settings: RwLock<Arc<AppSettings>>,
     settings_writer: crate::storage::SettingsWriter,
     spawner: RwLock<Option<Arc<dyn SessionSpawner>>>,
     permission_mode: RwLock<AgentPermissionMode>,
@@ -733,7 +733,7 @@ impl SessionManager {
             sessions: RwLock::new(Vec::new()),
             saved_store: RwLock::new(saved_store),
             snippet_store: RwLock::new(SnippetStore::default_seeded()),
-            settings: RwLock::new(settings),
+            settings: RwLock::new(Arc::new(settings)),
             settings_writer: crate::storage::SettingsWriter::new(
                 None,
                 Duration::from_millis(150),
@@ -790,6 +790,16 @@ impl SessionManager {
 
     pub fn list_sessions(&self) -> Vec<SessionSummary> {
         self.sessions.read().iter().map(|s| s.summary()).collect()
+    }
+
+    /// Ids of live sessions, without building a full summary for each (per-frame safe).
+    pub fn session_ids(&self) -> Vec<SessionId> {
+        self.sessions.read().iter().map(|s| s.id.clone()).collect()
+    }
+
+    /// True when any session saw AI activity recently (drives the activity repaint tick).
+    pub fn any_ai_active(&self) -> bool {
+        self.sessions.read().iter().any(|s| s.is_ai_active_recently())
     }
 
     pub fn get_session(&self, id: &str) -> Option<Arc<SessionHandle>> {
@@ -873,14 +883,15 @@ impl SessionManager {
         Ok(removed)
     }
 
-    pub fn settings(&self) -> AppSettings {
+    /// Cheap shared snapshot (a pointer bump, not a deep clone) — safe to call every frame.
+    pub fn settings(&self) -> Arc<AppSettings> {
         self.settings.read().clone()
     }
 
     pub fn update_settings<F: FnOnce(&mut AppSettings)>(&self, f: F) {
         let snapshot = {
             let mut s = self.settings.write();
-            f(&mut s);
+            f(Arc::make_mut(&mut s));
             s.clone()
         };
         self.settings_writer.submit(snapshot);

@@ -202,7 +202,7 @@ impl AmsTermApp {
             theme_override,
             icon_override,
             last_theme: Some(initial_theme),
-            last_font_family: settings.font_family,
+            last_font_family: settings.font_family.clone(),
         };
 
         app.spawn_local_into("powershell", None, None, true);
@@ -531,12 +531,7 @@ impl AmsTermApp {
             t.root.collect_session_ids(&mut split_bound);
         }
 
-        let live_ids: Vec<SessionId> = self
-            .manager
-            .list_sessions()
-            .into_iter()
-            .map(|s| s.id)
-            .collect();
+        let live_ids: Vec<SessionId> = self.manager.session_ids();
 
         for sid in live_ids {
             if !self.known_sessions.contains(&sid)
@@ -3599,13 +3594,7 @@ impl eframe::App for AmsTermApp {
         self.sync_sftp_follow(&ctx);
 
         let mut next_repaint: Option<Duration> = None;
-        if self.toast.is_some()
-            || self
-                .manager
-                .list_sessions()
-                .iter()
-                .any(|s| s.ai_active_recently)
-        {
+        if self.toast.is_some() || self.manager.any_ai_active() {
             next_repaint = Some(Duration::from_millis(500));
         }
         if let Some((_, at)) = &self.toast {

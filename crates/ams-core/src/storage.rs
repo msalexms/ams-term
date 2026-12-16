@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use directories::ProjectDirs;
@@ -603,7 +604,7 @@ impl AppSettings {
 pub struct SettingsWriter {
     path: Option<PathBuf>,
     delay: std::time::Duration,
-    tx: parking_lot::Mutex<Option<std::sync::mpsc::Sender<AppSettings>>>,
+    tx: parking_lot::Mutex<Option<std::sync::mpsc::Sender<Arc<AppSettings>>>>,
 }
 
 impl SettingsWriter {
@@ -612,10 +613,10 @@ impl SettingsWriter {
         Self { path, delay, tx: parking_lot::Mutex::new(None) }
     }
 
-    pub fn submit(&self, snapshot: AppSettings) {
+    pub fn submit(&self, snapshot: Arc<AppSettings>) {
         let mut guard = self.tx.lock();
         let tx = guard.get_or_insert_with(|| {
-            let (tx, rx) = std::sync::mpsc::channel::<AppSettings>();
+            let (tx, rx) = std::sync::mpsc::channel::<Arc<AppSettings>>();
             let path = self.path.clone();
             let delay = self.delay;
             let _ = std::thread::Builder::new()
@@ -831,7 +832,7 @@ mod tests {
         for size in 10..30u32 {
             let mut s = AppSettings::default();
             s.font_size = size as f32;
-            w.submit(s);
+            w.submit(Arc::new(s));
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while !path.exists() && std::time::Instant::now() < deadline {

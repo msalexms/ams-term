@@ -1656,7 +1656,7 @@ pub fn render_settings_modal(
             }
             Some(crate::keymap::Captured::Combo(combo)) => {
                 let text = combo.display();
-                let current = manager.settings().keybindings;
+                let current = manager.settings().keybindings.clone();
                 let moved_from = crate::keymap::conflict(&current, &combo, &id);
                 manager.update_settings(|s| {
                     if let Some(other) = &moved_from {
