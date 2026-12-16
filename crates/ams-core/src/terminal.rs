@@ -602,6 +602,26 @@ fn extract_cwd_from_prompt(term: &Term<TermEventProxy>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// Throughput of the emulator under `cat hugefile`-style output. Run with
+    /// `cargo test -p ams-core --release terminal_throughput -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn terminal_throughput() {
+        let t = TerminalState::new(120, 36, 10_000);
+        let line = "2026-01-01 12:00:00 INFO  \x1b[32mrequest\x1b[0m handled path=/api/v1/items/42 status=200 took=13ms\r\n";
+        let chunk: Vec<u8> = line.repeat(500).into_bytes(); // ~50 KB
+        let total_mb = 100usize;
+        let n = total_mb * 1024 * 1024 / chunk.len();
+        let start = std::time::Instant::now();
+        for _ in 0..n {
+            t.feed_bytes(&chunk);
+        }
+        let secs = start.elapsed().as_secs_f64();
+        println!("TERM_BENCH {total_mb} MB in {secs:.2}s = {:.0} MB/s", total_mb as f64 / secs);
+        let snap = t.snapshot_text(10_000);
+        println!("TERM_BENCH scrollback lines kept: {}", snap.scrollback_tail.as_ref().map(|v| v.len()).unwrap_or(0));
+    }
+
     use super::TerminalState;
 
     #[test]
