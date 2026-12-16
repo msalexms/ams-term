@@ -390,7 +390,32 @@ impl AmsTermApp {
 
         if let Some((tab_id, pane_id)) = target_pane
             && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id)
-            && set_pane_session(&mut tab.root, pane_id, sid.clone())
+        {
+            let old_sid = tab.root.find_session(pane_id);
+            if set_pane_session(&mut tab.root, pane_id, sid.clone()) {
+                // Replacing a dead session (reconnect): carry its editor files over and drop it.
+                if let Some(old) = old_sid
+                    && old != sid
+                    && self
+                        .manager
+                        .get_session(&old)
+                        .is_some_and(|s| matches!(
+                            s.status(),
+                            ams_core::SessionStatus::Exited(_) | ams_core::SessionStatus::Error(_)
+                        ))
+                {
+                    self.editor.remap_session(&old, &sid);
+                    self.pane_views.remove(&old);
+                    let mgr = self.manager.clone();
+                    self.runtime.spawn(async move {
+                        let _ = mgr.close_session(&old).await;
+                    });
+                }
+            }
+        }
+        if let Some((tab_id, pane_id)) = target_pane
+            && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+            && tab.root.find_session(pane_id).as_deref() == Some(sid.as_str())
         {
             self.known_sessions.insert(sid.clone());
             self.pane_views.entry(sid.clone()).or_default();
@@ -1457,6 +1482,37 @@ impl AmsTermApp {
                         self.clear_text_edit_focus(ctx);
                     }
                 }
+                AppAction::ReconnectSession(old_sid) => {
+                    let dead = self.manager.get_session(&old_sid).filter(|s| {
+                        matches!(
+                            s.status(),
+                            ams_core::SessionStatus::Exited(_) | ams_core::SessionStatus::Error(_)
+                        )
+                    });
+                    if let Some(sess) = dead
+                        && let ams_core::SessionKind::Ssh { host, port, username, saved_id } =
+                            &sess.kind
+                    {
+                        let target = self.tabs.iter().find_map(|t| {
+                            t.root.pane_of_session(&old_sid).map(|p| (t.id, p))
+                        });
+                        let req = OpenSshRequest {
+                            saved_id: saved_id.clone(),
+                            host: Some(host.clone()),
+                            port: Some(*port),
+                            username: Some(username.clone()),
+                            password: None,
+                            key_path: None,
+                            passphrase: None,
+                            auth_method: None,
+                            cols: None,
+                            rows: None,
+                            title: None,
+                            strict_host_key: None,
+                        };
+                        self.spawn_ssh_request(req, target, true);
+                    }
+                }
                 AppAction::DuplicateTab(idx) => {
                     if let Some(tab) = self.tabs.get(idx)
                         && let Some(sid) = tab.active_session_id()
@@ -1951,6 +2007,11 @@ impl AmsTermApp {
                 shell: "powershell".to_string(),
                 title: None,
             }),
+            "session.reconnect" => {
+                if let Some(sid) = self.active_session_id() {
+                    actions.push(AppAction::ReconnectSession(sid));
+                }
+            }
             "tab.duplicate" if n > 0 => actions.push(AppAction::DuplicateTab(self.active_tab_idx)),
             "tab.close" => {
                 if let Some(sid) = self.active_session_id() {

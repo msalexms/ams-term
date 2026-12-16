@@ -1101,6 +1101,75 @@ pub fn render_terminal_pane(
         }
     }
 
+    // Dead SSH session: offer a one-click reconnect instead of leaving a silent frozen tab.
+    let dead = matches!(
+        session.status(),
+        SessionStatus::Exited(_) | SessionStatus::Error(_)
+    );
+    if dead && matches!(session.kind, ams_core::SessionKind::Ssh { .. }) {
+        let reason = match session.status() {
+            SessionStatus::Error(e) => e,
+            _ => "Connection closed".to_owned(),
+        };
+        let reason: String = reason.lines().next().unwrap_or("").chars().take(80).collect();
+        let font = egui::FontId::proportional(12.5);
+        let label = "Reconnect";
+        let hint = if opts.is_focused { "  Ctrl+Shift+R" } else { "" };
+        let msg_galley = ui.fonts_mut(|f| {
+            f.layout_no_wrap(reason.clone(), font.clone(), theme.fg_muted)
+        });
+        let btn_galley = ui.fonts_mut(|f| {
+            f.layout_no_wrap(format!("{label}{hint}"), font.clone(), theme.on_accent())
+        });
+        let btn_size = Vec2::new(btn_galley.size().x + 24.0, 28.0);
+        let total_h = msg_galley.size().y + 10.0 + btn_size.y;
+        let top = term_rect.center().y - total_h * 0.5;
+        let card = Rect::from_center_size(
+            Pos2::new(term_rect.center().x, top + total_h * 0.5),
+            Vec2::new(
+                (msg_galley.size().x.max(btn_size.x) + 48.0).min(term_rect.width() - 16.0),
+                total_h + 28.0,
+            ),
+        );
+        painter.rect_filled(card, CornerRadius::same(12), theme.bg_surface.gamma_multiply(0.96));
+        painter.rect_stroke(
+            card,
+            CornerRadius::same(12),
+            Stroke::new(1.0, theme.border),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(
+            Pos2::new(card.center().x - msg_galley.size().x * 0.5, top),
+            msg_galley.clone(),
+            theme.fg_muted,
+        );
+        let btn_rect = Rect::from_center_size(
+            Pos2::new(card.center().x, top + msg_galley.size().y + 10.0 + btn_size.y * 0.5),
+            btn_size,
+        );
+        let btn = ui.interact(
+            btn_rect,
+            ui.make_persistent_id(("ams_reconnect", &session.id)),
+            Sense::click(),
+        );
+        let fill = if btn.hovered() { theme.accent.gamma_multiply(0.85) } else { theme.accent };
+        painter.rect_filled(btn_rect, CornerRadius::same(8), fill);
+        painter.galley(
+            Pos2::new(
+                btn_rect.center().x - btn_galley.size().x * 0.5,
+                btn_rect.center().y - btn_galley.size().y * 0.5,
+            ),
+            btn_galley,
+            theme.on_accent(),
+        );
+        if btn.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if btn.clicked() {
+            actions.push(AppAction::ReconnectSession(session.id.clone()));
+        }
+    }
+
     let _ = cols;
     result
 }

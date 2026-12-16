@@ -93,6 +93,15 @@ impl EditorState {
     }
 
     /// Opens (or focuses) a remote file. Returns a user-facing note for read-only / odd files.
+    /// After an SSH reconnect the files keep working: point them at the new session.
+    pub fn remap_session(&mut self, old: &str, new: &str) {
+        for d in &mut self.docs {
+            if d.session_id == old {
+                d.session_id = new.to_owned();
+            }
+        }
+    }
+
     pub fn open_remote(
         &mut self,
         session_id: String,

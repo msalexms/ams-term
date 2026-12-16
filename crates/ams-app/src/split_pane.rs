@@ -59,6 +59,17 @@ impl PaneNode {
         }
     }
 
+    pub fn pane_of_session(&self, sid: &str) -> Option<PaneId> {
+        match self {
+            Self::Leaf { id, session_id } => {
+                (session_id.as_deref() == Some(sid)).then_some(*id)
+            }
+            Self::Split { first, second, .. } => first
+                .pane_of_session(sid)
+                .or_else(|| second.pane_of_session(sid)),
+        }
+    }
+
     pub fn find_session(&self, target_pane: PaneId) -> Option<SessionId> {
         match self {
             Self::Leaf { id, session_id } => {

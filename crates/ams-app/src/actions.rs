@@ -266,6 +266,8 @@ pub enum AppAction {
     ToggleSftpPanel,
     ToggleHomeView(bool),
     DuplicateTab(usize),
+    /// Re-open a dead SSH session in the same pane.
+    ReconnectSession(SessionId),
     CloseOtherTabs(usize),
     FocusSession(SessionId),
     CloseSession(SessionId),

@@ -38,6 +38,7 @@ pub const COMMANDS: &[CommandDef] = &[
     cmd("tab.prev", "Previous tab", "Tabs", "Ctrl+Shift+Tab"),
     cmd("tab.new", "New PowerShell tab", "Tabs", "Ctrl+T"),
     cmd("tab.duplicate", "Duplicate tab", "Tabs", "Ctrl+Shift+T"),
+    cmd("session.reconnect", "Reconnect SSH session", "Tabs", "Ctrl+Shift+R"),
     cmd("tab.close", "Close terminal", "Tabs", "Ctrl+W"),
     cmd("home", "Home screen", "Tabs", "Ctrl+Shift+H"),
     cmd("pane.split_h", "Split pane right", "Panes", "Ctrl+Shift+D"),
