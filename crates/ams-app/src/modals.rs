@@ -982,6 +982,7 @@ pub fn render_command_palette(
     palette: &mut CommandPaletteState,
     manager: &Arc<SessionManager>,
     shells: &[DetectedShell],
+    open_files: &[(u64, String, String)],
     theme: &AppTheme,
     actions: &mut Vec<AppAction>,
 ) {
@@ -1051,7 +1052,7 @@ pub fn render_command_palette(
             ui.separator();
 
             let filtered =
-                filter_palette_items(build_palette_items(manager, shells), &palette.query);
+                filter_palette_items(build_palette_items(manager, shells, open_files), &palette.query);
             if filtered.is_empty() {
                 palette.selected_idx = 0;
             } else if palette.selected_idx >= filtered.len() {
@@ -1313,8 +1314,24 @@ struct PaletteItem {
     keywords: String,
 }
 
-fn build_palette_items(manager: &SessionManager, shells: &[DetectedShell]) -> Vec<PaletteItem> {
+fn build_palette_items(
+    manager: &SessionManager,
+    shells: &[DetectedShell],
+    open_files: &[(u64, String, String)],
+) -> Vec<PaletteItem> {
     let mut items = Vec::new();
+
+    for (id, name, origin) in open_files {
+        items.push(PaletteItem {
+            icon: PixelIcon::FileCode,
+            label: format!("Go to {name}"),
+            category: origin.clone(),
+            shortcut: None,
+            action: AppAction::EditorActivate(*id),
+            rank: 0,
+            keywords: format!("file editor open {name} {origin}"),
+        });
+    }
 
     for sh in shells {
         items.push(PaletteItem {
@@ -3005,7 +3022,7 @@ mod tests {
             command: "powershell.exe".to_string(),
             args: Vec::new(),
         }];
-        let items = build_palette_items(&manager, &shells);
+        let items = build_palette_items(&manager, &shells, &[]);
 
         assert!(items
             .iter()
@@ -3049,14 +3066,14 @@ mod tests {
             }));
         }
 
-        let filtered = filter_palette_items(build_palette_items(&manager, &shells), "split");
+        let filtered = filter_palette_items(build_palette_items(&manager, &shells, &[]), "split");
         assert!(filtered.len() >= 2);
         assert!(filtered[0].label.to_lowercase().starts_with("split"));
         assert!(filtered[1].label.to_lowercase().starts_with("split"));
         assert!(filtered.iter().any(|i| i.label == "Split Horizontal"));
         assert!(filtered.iter().any(|i| i.label == "Split Vertical"));
 
-        let fuzzy = filter_palette_items(build_palette_items(&manager, &shells), "thppr");
+        let fuzzy = filter_palette_items(build_palette_items(&manager, &shells, &[]), "thppr");
         assert!(fuzzy.iter().any(|i| i.label == "Theme: Paper Light"));
     }
 
@@ -3171,6 +3188,7 @@ mod tests {
                 &mut palette,
                 &manager,
                 &shells,
+                &[],
                 &theme,
                 &mut actions,
             );

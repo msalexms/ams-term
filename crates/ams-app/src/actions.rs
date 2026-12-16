@@ -222,6 +222,8 @@ pub enum AppAction {
         file_name: String,
     },
     EditorSave(u64),
+    /// Bring an open file to the front of the editor.
+    EditorActivate(u64),
     /// Save even though the file changed on disk/server since we read it.
     EditorSaveForce(u64),
     EditorReload(u64),

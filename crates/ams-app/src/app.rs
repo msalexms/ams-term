@@ -1593,6 +1593,13 @@ impl AmsTermApp {
                         d.stamp = None;
                     }
                 }
+                AppAction::EditorActivate(doc_id) => {
+                    if let Some(idx) = self.editor.docs.iter().position(|d| d.id == doc_id) {
+                        self.editor.active = idx;
+                        self.editor.visible = true;
+                        self.show_home = false;
+                    }
+                }
                 AppAction::EditorClose(doc_id) => {
                     self.editor_close_after_save.remove(&doc_id);
                     self.editor.close_doc(doc_id);
@@ -4039,12 +4046,25 @@ impl eframe::App for AmsTermApp {
             &theme,
             &mut actions,
         );
+        let open_files: Vec<(u64, String, String)> = if self.command_palette.open {
+            self.editor
+                .docs
+                .iter()
+                .map(|d| {
+                    let origin = if d.session_id.is_empty() { "This PC".to_string() } else { d.origin.clone() };
+                    (d.id, d.name.clone(), origin)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         render_command_palette(
             &ctx,
             &self.atlas,
             &mut self.command_palette,
             &self.manager,
             &self.shells,
+            &open_files,
             &theme,
             &mut actions,
         );
