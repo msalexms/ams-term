@@ -52,11 +52,27 @@ pub enum BgMessage {
         remote_path: String,
         file_name: String,
         bytes: Vec<u8>,
+        stamp: Option<(u64, u64)>,
     },
     EditorSaved {
         doc_id: u64,
         hash: u64,
         path: String,
+        stamp: Option<(u64, u64)>,
+    },
+    EditorConflict {
+        doc_id: u64,
+        message: String,
+    },
+    EditorReloaded {
+        doc_id: u64,
+        bytes: Vec<u8>,
+        stamp: Option<(u64, u64)>,
+        /// `true` when the user asked for it (discards edits); `false` for follow polling.
+        user: bool,
+    },
+    EditorPolled {
+        doc_id: u64,
     },
     EditorSaveFailed {
         doc_id: u64,
@@ -515,17 +531,47 @@ impl AmsTermApp {
                     remote_path,
                     file_name,
                     bytes,
+                    stamp,
                 } => {
                     self.sidebar.sftp.loading = false;
                     let origin = self.session_origin(&session_id);
-                    if let Some(note) =
-                        self.editor.open_remote(session_id, origin, remote_path, file_name, bytes)
-                    {
+                    if let Some(note) = self.editor.open_remote(
+                        session_id,
+                        origin,
+                        remote_path,
+                        file_name,
+                        bytes,
+                        stamp,
+                    ) {
                         self.set_toast(note);
                     }
                 }
-                BgMessage::EditorSaved { doc_id, hash, path } => {
-                    self.editor.mark_saved(doc_id, hash);
+                BgMessage::EditorConflict { doc_id, message } => {
+                    if let Some(d) = self.editor.doc_mut(doc_id) {
+                        d.saving = false;
+                        d.poll_inflight = false;
+                        d.conflict = Some(message);
+                    }
+                    self.editor_close_after_save.remove(&doc_id);
+                }
+                BgMessage::EditorPolled { doc_id } => {
+                    if let Some(d) = self.editor.doc_mut(doc_id) {
+                        d.poll_inflight = false;
+                    }
+                }
+                BgMessage::EditorReloaded { doc_id, bytes, stamp, user } => {
+                    if let Some(d) = self.editor.doc_mut(doc_id) {
+                        d.poll_inflight = false;
+                        if !user && d.dirty {
+                            d.conflict = Some("changed outside the editor while you have unsaved edits".into());
+                        } else {
+                            let follow = d.follow && !user;
+                            self.editor.reload(doc_id, bytes, stamp, follow);
+                        }
+                    }
+                }
+                BgMessage::EditorSaved { doc_id, hash, path, stamp } => {
+                    self.editor.mark_saved(doc_id, hash, stamp);
                     if self.editor_close_after_save.remove(&doc_id) {
                         self.editor.close_doc(doc_id);
                     }
@@ -620,12 +666,185 @@ impl AmsTermApp {
     }
 
     /// Opens a file from this machine in the built-in editor.
+    /// Saves a document; unless `force`, refuses (with a banner) if the file changed since we read it.
+    fn editor_save(&mut self, doc_id: u64, force: bool, ctx: &egui::Context) {
+        let settings = self.manager.settings();
+        let Some(doc) = self.editor.doc_mut(doc_id) else { return };
+        if doc.read_only || doc.saving || !doc.dirty {
+            return;
+        }
+        let rule = settings.editor_rule_for(&doc.name);
+        let (bytes, hash) = prepare_save(doc, &rule);
+        let (sid, path, known) = (doc.session_id.clone(), doc.path.clone(), doc.stamp);
+        let sftp = if sid.is_empty() {
+            None
+        } else {
+            match self.manager.get_session(&sid).and_then(|s| s.sftp()) {
+                Some(f) => Some(f),
+                None => {
+                    self.set_error_toast("Save failed: the SSH session is closed".to_string());
+                    return;
+                }
+            }
+        };
+        if let Some(d) = self.editor.doc_mut(doc_id) {
+            d.saving = true;
+        }
+        let tx = self.bg_tx.clone();
+        let ctx2 = ctx.clone();
+        self.runtime.spawn(async move {
+            if !force
+                && let Some(known) = known
+                && let Some(now) = fetch_stamp(sftp.as_ref(), &path).await
+                && now != known
+            {
+                let _ = tx.send(BgMessage::EditorConflict {
+                    doc_id,
+                    message: "changed on the server since you opened it".into(),
+                });
+                ctx2.request_repaint();
+                return;
+            }
+            let written = match &sftp {
+                Some(f) => f.write_file(&path, &bytes).await.map_err(|e| e.to_string()),
+                None => tokio::fs::write(&path, &bytes).await.map_err(|e| e.to_string()),
+            };
+            match written {
+                Ok(()) => {
+                    let stamp = fetch_stamp(sftp.as_ref(), &path).await;
+                    let _ = tx.send(BgMessage::EditorSaved { doc_id, hash, path, stamp });
+                }
+                Err(error) => {
+                    let _ = tx.send(BgMessage::EditorSaveFailed { doc_id, error });
+                }
+            }
+            ctx2.request_repaint();
+        });
+    }
+
+    /// Re-reads a document from its origin. `user=true` replaces unsaved edits.
+    fn editor_reload(&mut self, doc_id: u64, ctx: &egui::Context) {
+        self.editor_fetch(doc_id, true, ctx);
+    }
+
+    fn editor_fetch(&mut self, doc_id: u64, user: bool, ctx: &egui::Context) {
+        let Some(doc) = self.editor.doc_mut(doc_id) else { return };
+        let (sid, path) = (doc.session_id.clone(), doc.path.clone());
+        doc.poll_inflight = true;
+        let sftp = if sid.is_empty() {
+            None
+        } else {
+            match self.manager.get_session(&sid).and_then(|s| s.sftp()) {
+                Some(f) => Some(f),
+                None => {
+                    if let Some(d) = self.editor.doc_mut(doc_id) {
+                        d.poll_inflight = false;
+                    }
+                    if user {
+                        self.set_error_toast("Reload failed: the SSH session is closed".to_string());
+                    }
+                    return;
+                }
+            }
+        };
+        let tx = self.bg_tx.clone();
+        let ctx2 = ctx.clone();
+        self.runtime.spawn(async move {
+            let stamp = fetch_stamp(sftp.as_ref(), &path).await;
+            let read = match &sftp {
+                Some(f) => f.read_file(&path, MAX_EDIT_BYTES + 1).await.map_err(|e| e.to_string()),
+                None => tokio::fs::read(&path).await.map_err(|e| e.to_string()),
+            };
+            match read {
+                Ok(bytes) if bytes.len() <= MAX_EDIT_BYTES => {
+                    let _ = tx.send(BgMessage::EditorReloaded { doc_id, bytes, stamp, user });
+                }
+                Ok(_) => {
+                    let _ = tx.send(BgMessage::EditorPolled { doc_id });
+                    if user {
+                        let _ = tx.send(BgMessage::ErrorToast("File is now too large to edit".into()));
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(BgMessage::EditorPolled { doc_id });
+                    if user {
+                        let _ = tx.send(BgMessage::ErrorToast(format!("Reload failed: {e}")));
+                    }
+                }
+            }
+            ctx2.request_repaint();
+        });
+    }
+
+    /// Follow mode: every ~1.5 s check followed files and reload the ones that changed.
+    fn editor_poll_follow(&mut self, ctx: &egui::Context) {
+        let interval = Duration::from_millis(1500);
+        let mut any = false;
+        let mut due: Vec<(u64, Option<(u64, u64)>)> = Vec::new();
+        for d in &mut self.editor.docs {
+            if !d.follow {
+                continue;
+            }
+            any = true;
+            if d.poll_inflight || d.last_poll.is_some_and(|t| t.elapsed() < interval) {
+                continue;
+            }
+            d.last_poll = Some(std::time::Instant::now());
+            due.push((d.id, d.stamp));
+        }
+        if any {
+            ctx.request_repaint_after(interval);
+        }
+        for (doc_id, known) in due {
+            let Some(doc) = self.editor.doc_mut(doc_id) else { continue };
+            let (sid, path) = (doc.session_id.clone(), doc.path.clone());
+            doc.poll_inflight = true;
+            let sftp = if sid.is_empty() {
+                None
+            } else {
+                match self.manager.get_session(&sid).and_then(|s| s.sftp()) {
+                    Some(f) => Some(f),
+                    None => {
+                        if let Some(d) = self.editor.doc_mut(doc_id) {
+                            d.poll_inflight = false;
+                            d.follow = false;
+                        }
+                        continue;
+                    }
+                }
+            };
+            let tx = self.bg_tx.clone();
+            let ctx2 = ctx.clone();
+            self.runtime.spawn(async move {
+                let now = fetch_stamp(sftp.as_ref(), &path).await;
+                if now.is_none() || now == known {
+                    let _ = tx.send(BgMessage::EditorPolled { doc_id });
+                    return;
+                }
+                let read = match &sftp {
+                    Some(f) => f.read_file(&path, MAX_EDIT_BYTES + 1).await.map_err(|e| e.to_string()),
+                    None => tokio::fs::read(&path).await.map_err(|e| e.to_string()),
+                };
+                match read {
+                    Ok(bytes) if bytes.len() <= MAX_EDIT_BYTES => {
+                        let _ = tx.send(BgMessage::EditorReloaded { doc_id, bytes, stamp: now, user: false });
+                    }
+                    _ => {
+                        let _ = tx.send(BgMessage::EditorPolled { doc_id });
+                    }
+                }
+                ctx2.request_repaint();
+            });
+        }
+    }
+
     fn open_local_path(&mut self, path: &str) {
         let p = std::path::Path::new(path);
         let name = p
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.to_string());
+        let local_stamp = std::fs::metadata(p).ok().and_then(|m| meta_stamp(&m));
         match std::fs::metadata(p) {
             Ok(m) if m.len() as usize > MAX_EDIT_BYTES => {
                 self.set_error_toast(format!("{name} is too large to edit"));
@@ -650,6 +869,7 @@ impl AmsTermApp {
                     path.to_string(),
                     name,
                     bytes,
+                    local_stamp,
                 ) {
                     self.set_toast(note);
                 }
@@ -1074,8 +1294,9 @@ impl AmsTermApp {
                     let tx = self.bg_tx.clone();
                     let ctx2 = ctx.clone();
                     self.runtime.spawn(async move {
-                        let outcome: Result<Vec<u8>, String> = async {
+                        let outcome: Result<(Vec<u8>, Option<(u64, u64)>), String> = async {
                             let st = sftp.stat(&remote_path).await.map_err(|e| e.to_string())?;
+                            let stamp = entry_stamp(&st);
                             if st.size as usize > MAX_EDIT_BYTES {
                                 return Err(format!(
                                     "{file_name} is {:.1} MB — too large to edit, download it instead",
@@ -1092,16 +1313,17 @@ impl AmsTermApp {
                             if bytes.iter().take(8192).any(|b| *b == 0) {
                                 return Err(format!("{file_name} looks binary — download it instead"));
                             }
-                            Ok(bytes)
+                            Ok((bytes, stamp))
                         }
                         .await;
                         match outcome {
-                            Ok(bytes) => {
+                            Ok((bytes, stamp)) => {
                                 let _ = tx.send(BgMessage::EditorLoaded {
                                     session_id,
                                     remote_path,
                                     file_name,
                                     bytes,
+                                    stamp,
                                 });
                             }
                             Err(error) => {
@@ -1111,60 +1333,26 @@ impl AmsTermApp {
                         ctx2.request_repaint();
                     });
                 }
-                AppAction::EditorSave(doc_id) => {
-                    let settings = self.manager.settings();
-                    let Some(doc) = self.editor.doc_mut(doc_id) else {
-                        continue;
-                    };
-                    if doc.read_only || doc.saving || !doc.dirty {
-                        continue;
-                    }
-                    let rule = settings.editor_rule_for(&doc.name);
-                    let (bytes, hash) = prepare_save(doc, &rule);
-                    let (sid, path) = (doc.session_id.clone(), doc.path.clone());
-                    if sid.is_empty() {
-                        if let Some(d) = self.editor.doc_mut(doc_id) {
-                            d.saving = true;
-                        }
-                        let tx = self.bg_tx.clone();
-                        let ctx2 = ctx.clone();
-                        self.runtime.spawn(async move {
-                            match tokio::fs::write(&path, &bytes).await {
-                                Ok(()) => {
-                                    let _ = tx.send(BgMessage::EditorSaved { doc_id, hash, path });
-                                }
-                                Err(e) => {
-                                    let _ = tx.send(BgMessage::EditorSaveFailed { doc_id, error: e.to_string() });
-                                }
-                            }
-                            ctx2.request_repaint();
-                        });
-                        continue;
-                    }
-                    let sftp = self.manager.get_session(&sid).and_then(|s| s.sftp());
-                    let Some(sftp) = sftp else {
-                        self.set_error_toast("Save failed: the SSH session is closed".to_string());
-                        continue;
-                    };
+                AppAction::EditorSave(doc_id) => self.editor_save(doc_id, false, ctx),
+                AppAction::EditorSaveForce(doc_id) => {
                     if let Some(d) = self.editor.doc_mut(doc_id) {
-                        d.saving = true;
+                        d.conflict = None;
                     }
-                    let tx = self.bg_tx.clone();
-                    let ctx2 = ctx.clone();
-                    self.runtime.spawn(async move {
-                        match sftp.write_file(&path, &bytes).await {
-                            Ok(()) => {
-                                let _ = tx.send(BgMessage::EditorSaved { doc_id, hash, path });
-                            }
-                            Err(e) => {
-                                let _ = tx.send(BgMessage::EditorSaveFailed {
-                                    doc_id,
-                                    error: e.to_string(),
-                                });
-                            }
-                        }
-                        ctx2.request_repaint();
-                    });
+                    self.editor_save(doc_id, true, ctx);
+                }
+                AppAction::EditorReload(doc_id) => self.editor_reload(doc_id, ctx),
+                AppAction::EditorToggleFollow(doc_id) => {
+                    if let Some(d) = self.editor.doc_mut(doc_id) {
+                        d.follow = !d.follow;
+                        d.last_poll = None;
+                    }
+                }
+                AppAction::EditorDismissConflict(doc_id) => {
+                    if let Some(d) = self.editor.doc_mut(doc_id) {
+                        d.conflict = None;
+                        // Accept the new on-disk version as the baseline so we stop nagging.
+                        d.stamp = None;
+                    }
                 }
                 AppAction::EditorClose(doc_id) => {
                     self.editor_close_after_save.remove(&doc_id);
@@ -3653,6 +3841,7 @@ impl eframe::App for AmsTermApp {
 
         self.process_actions(actions, &ctx);
         self.sync_sftp_follow(&ctx);
+        self.editor_poll_follow(&ctx);
 
         let mut next_repaint: Option<Duration> = None;
         if self.toast.is_some() || self.manager.any_ai_active() {
@@ -3717,6 +3906,30 @@ pub(crate) fn shorten_windows_title(raw: &str, base: &str) -> String {
         base.to_string()
     } else {
         raw.to_string()
+    }
+}
+
+/// `(mtime, size)` identity of a remote file; `None` when it can't be trusted (symlink, no mtime).
+fn entry_stamp(e: &ams_core::SftpEntry) -> Option<(u64, u64)> {
+    if e.is_symlink {
+        return None;
+    }
+    e.modified_unix.map(|m| (m, e.size))
+}
+
+fn meta_stamp(m: &std::fs::Metadata) -> Option<(u64, u64)> {
+    let secs = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    Some((secs, m.len()))
+}
+
+/// Current stamp of a file: over SFTP when `sftp` is given, otherwise on the local disk.
+async fn fetch_stamp(
+    sftp: Option<&Arc<dyn ams_core::SftpClient>>,
+    path: &str,
+) -> Option<(u64, u64)> {
+    match sftp {
+        Some(f) => f.stat(path).await.ok().and_then(|e| entry_stamp(&e)),
+        None => tokio::fs::metadata(path).await.ok().and_then(|m| meta_stamp(&m)),
     }
 }
 

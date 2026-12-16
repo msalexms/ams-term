@@ -44,6 +44,14 @@ pub struct EditorDoc {
     pub read_only: bool,
     pub crlf: bool,
     pub size_bytes: usize,
+    /// (mtime, size) of the file as last read/written — used to notice outside changes.
+    pub stamp: Option<(u64, u64)>,
+    /// Set when the file changed behind our back; shown as a banner with choices.
+    pub conflict: Option<String>,
+    /// Keep reloading while the file grows (tail -f for logs).
+    pub follow: bool,
+    pub poll_inflight: bool,
+    pub last_poll: Option<std::time::Instant>,
     hl: Option<HlCache>,
     syn: Option<syntax::SyntectCache>,
     pending_sel: Option<(usize, usize)>,
@@ -109,6 +117,7 @@ impl EditorState {
         path: String,
         name: String,
         bytes: Vec<u8>,
+        stamp: Option<(u64, u64)>,
     ) -> Option<String> {
         if let Some(idx) = self
             .docs
@@ -147,6 +156,11 @@ impl EditorState {
             read_only,
             crlf,
             size_bytes,
+            stamp,
+            conflict: None,
+            follow: false,
+            poll_inflight: false,
+            last_poll: None,
             hl: None,
             syn: None,
             pending_sel: None,
@@ -174,8 +188,35 @@ impl EditorState {
         self.confirm_close = None;
     }
 
-    pub fn mark_saved(&mut self, id: u64, saved_content_hash: u64) {
+    /// Replaces a document's text with freshly read bytes (reload / follow).
+    pub fn reload(&mut self, id: u64, bytes: Vec<u8>, stamp: Option<(u64, u64)>, to_end: bool) {
+        let Some(d) = self.doc_mut(id) else { return };
+        let mut text = String::from_utf8_lossy(&bytes).into_owned();
+        d.crlf = text.contains("\r\n");
+        if d.crlf {
+            text = text.replace("\r\n", "\n");
+        }
+        d.size_bytes = bytes.len();
+        d.saved_hash = hash_str(&text);
+        d.content = text;
+        d.dirty = false;
+        d.conflict = None;
+        d.stamp = stamp;
+        d.hl = None;
+        d.syn = None;
+        if to_end {
+            let end = d.content.len();
+            d.pending_sel = Some((end, end));
+            d.scroll_to_sel = true;
+        }
+    }
+
+    pub fn mark_saved(&mut self, id: u64, saved_content_hash: u64, stamp: Option<(u64, u64)>) {
         if let Some(d) = self.doc_mut(id) {
+            if stamp.is_some() {
+                d.stamp = stamp;
+            }
+            d.conflict = None;
             d.saving = false;
             d.saved_hash = saved_content_hash;
             d.dirty = hash_str(&d.content) != d.saved_hash;
@@ -640,7 +681,8 @@ pub fn render_editor(
     let inner = rect.shrink(1.0);
     let header = Rect::from_min_size(inner.min, Vec2::new(inner.width(), HEADER_H));
     let mut y = header.bottom();
-    let bar_h = if ed.confirm_close.is_some() || ed.find.open || ed.find.goto_open { FIND_H } else { 0.0 };
+    let has_conflict = ed.docs.get(ed.active).is_some_and(|d| d.conflict.is_some());
+    let bar_h = if ed.confirm_close.is_some() || has_conflict || ed.find.open || ed.find.goto_open { FIND_H } else { 0.0 };
     let bar = Rect::from_min_size(Pos2::new(inner.left(), y), Vec2::new(inner.width(), bar_h));
     y += bar_h;
     let status = Rect::from_min_max(Pos2::new(inner.left(), inner.bottom() - STATUS_H), inner.max);
@@ -813,6 +855,16 @@ pub fn render_editor(
                     ed.find.open = true;
                     ed.find.focus = true;
                 }
+                {
+                    let d = &ed.docs[ed.active];
+                    let (did, following, dirty) = (d.id, d.follow, d.dirty);
+                    if text_button(ui, if following { "Following" } else { "Follow" }, following, !dirty || following, theme) {
+                        actions.push(AppAction::EditorToggleFollow(did));
+                    }
+                    if text_button(ui, "Reload", false, !dirty, theme) {
+                        actions.push(AppAction::EditorReload(did));
+                    }
+                }
                 if ed.can_split
                     && text_button(
                         ui,
@@ -851,6 +903,23 @@ pub fn render_editor(
                     }
                     if text_button(ui, "Cancel", false, true, theme) {
                         ed.confirm_close = None;
+                    }
+                } else if has_conflict {
+                    let (cid, cname, msg) = {
+                        let d = &ed.docs[ed.active];
+                        (d.id, d.name.clone(), d.conflict.clone().unwrap_or_default())
+                    };
+                    ui.label(
+                        RichText::new(format!("{cname}: {msg}")).size(12.5).color(theme.status_warn),
+                    );
+                    if text_button(ui, "Overwrite", true, true, theme) {
+                        actions.push(AppAction::EditorSaveForce(cid));
+                    }
+                    if text_button(ui, "Reload (discard mine)", false, true, theme) {
+                        actions.push(AppAction::EditorReload(cid));
+                    }
+                    if text_button(ui, "Dismiss", false, true, theme) {
+                        actions.push(AppAction::EditorDismissConflict(cid));
                     }
                 } else if ed.find.goto_open {
                     ui.label(RichText::new("Go to line").size(12.0).color(theme.fg_muted));
@@ -1430,9 +1499,24 @@ mod tests {
     }
 
     #[test]
+    fn reload_replaces_text_and_clears_dirty_and_conflict() {
+        let mut ed = EditorState::default();
+        ed.open_remote("s".into(), ("srv".into(), "u@h:22".into()), "/log".into(), "log".into(), b"one\n".to_vec(), Some((1, 4)));
+        let id = ed.docs[0].id;
+        ed.docs[0].content.push_str("edited");
+        ed.docs[0].dirty = true;
+        ed.docs[0].conflict = Some("x".into());
+        ed.reload(id, b"one\r\ntwo\r\n".to_vec(), Some((2, 12)), true);
+        let d = &ed.docs[0];
+        assert_eq!(d.content, "one\ntwo\n");
+        assert!(d.crlf && !d.dirty && d.conflict.is_none());
+        assert_eq!(d.stamp, Some((2, 12)));
+    }
+
+    #[test]
     fn crlf_roundtrip_and_save_rules() {
         let mut ed = EditorState::default();
-        ed.open_remote("s".into(), ("srv".into(), "u@h:22".into()), "/a.txt".into(), "a.txt".into(), b"a \r\nb\r\n".to_vec());
+        ed.open_remote("s".into(), ("srv".into(), "u@h:22".into()), "/a.txt".into(), "a.txt".into(), b"a \r\nb\r\n".to_vec(), None);
         let d = &mut ed.docs[0];
         assert!(d.crlf);
         assert_eq!(d.content, "a \nb\n");

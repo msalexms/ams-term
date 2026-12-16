@@ -208,6 +208,11 @@ pub enum AppAction {
         file_name: String,
     },
     EditorSave(u64),
+    /// Save even though the file changed on disk/server since we read it.
+    EditorSaveForce(u64),
+    EditorReload(u64),
+    EditorToggleFollow(u64),
+    EditorDismissConflict(u64),
     EditorClose(u64),
     EditorCloseAfterSave(u64),
     EditorHide,
