@@ -760,6 +760,24 @@ pub fn render_session_editor_modal(
                             ui.add_space(8.0);
                             editor_error_banner(ui, err, theme);
                         }
+                        if ed.wizard_proto == WizardProtocol::Ssh {
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                let label = if ed.testing { "Testing…" } else { "Test connection" };
+                                if editor_button(ui, label, false, theme) && !ed.testing {
+                                    actions.push(AppAction::TestSessionConnection);
+                                }
+                                match &ed.test_result {
+                                    Some((true, m)) => {
+                                        ui.label(RichText::new(format!("✓ {m}")).size(12.0).color(theme.status_ok));
+                                    }
+                                    Some((false, m)) => {
+                                        ui.label(RichText::new(m).size(12.0).color(theme.status_err));
+                                    }
+                                    None => {}
+                                }
+                            });
+                        }
                     });
             });
         ui.separator();

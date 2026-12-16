@@ -60,6 +60,9 @@ pub struct SessionEditorState {
     pub cwd: String,
     pub startup_command: String,
     pub error: Option<String>,
+    /// Result of the last "Test connection": `(ok, message)`.
+    pub test_result: Option<(bool, String)>,
+    pub testing: bool,
 }
 
 impl SessionEditorState {
@@ -82,6 +85,8 @@ impl SessionEditorState {
             cwd: String::new(),
             startup_command: String::new(),
             error: None,
+            test_result: None,
+            testing: false,
         }
     }
 
@@ -119,6 +124,8 @@ impl SessionEditorState {
             cwd: s.cwd.clone().unwrap_or_default(),
             startup_command: s.startup_command.clone().unwrap_or_default(),
             error: None,
+            test_result: None,
+            testing: false,
         }
     }
 }
@@ -182,6 +189,7 @@ pub enum AppAction {
         and_connect: bool,
     },
     CloseSessionEditor,
+    TestSessionConnection,
     DeleteSavedSession(String),
     /// Asks for confirmation before deleting a saved session.
     RequestDeleteSavedSession(String),

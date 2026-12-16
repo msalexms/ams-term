@@ -1024,6 +1024,45 @@ impl SessionManager {
         }
     }
 
+    /// Connects and authenticates once, then hangs up — a "Test connection" that never
+    /// creates a session, so nothing appears in the tab list.
+    pub async fn test_ssh(&self, req: OpenSshRequest) -> anyhow::Result<()> {
+        let spawner = self
+            .spawner
+            .read()
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("No SessionSpawner registered"))?;
+        let host = req
+            .host
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| anyhow::anyhow!("SSH host is required"))?;
+        let username = req
+            .username
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "root".to_string());
+        let handle = SessionHandle::new(
+            format!("test-{}", &Uuid::new_v4().simple().to_string()[..6]),
+            format!("{username}@{host}"),
+            SessionKind::Ssh {
+                host,
+                port: req.port.unwrap_or(22),
+                username,
+                saved_id: None,
+            },
+            ShellType::PosixSsh,
+            80,
+            24,
+            100,
+            None,
+        );
+        let transport = spawner.spawn_ssh(&req, handle.clone()).await?;
+        handle.set_transport(transport);
+        let _ = handle.close().await;
+        Ok(())
+    }
+
     pub async fn open_ssh(&self, mut req: OpenSshRequest) -> anyhow::Result<Arc<SessionHandle>> {
         let spawner = self
             .spawner

@@ -47,6 +47,10 @@ pub enum BgMessage {
         error: String,
         from_follow: bool,
     },
+    SessionTested {
+        ok: bool,
+        message: String,
+    },
     EditorLoaded {
         session_id: SessionId,
         remote_path: String,
@@ -628,6 +632,12 @@ impl AmsTermApp {
                         self.set_toast(note);
                     }
                 }
+                BgMessage::SessionTested { ok, message } => {
+                    if let Some(ed) = self.session_editor.as_mut() {
+                        ed.testing = false;
+                        ed.test_result = Some((ok, message));
+                    }
+                }
                 BgMessage::EditorConflict { doc_id, message } => {
                     if let Some(d) = self.editor.doc_mut(doc_id) {
                         d.saving = false;
@@ -1077,6 +1087,68 @@ impl AmsTermApp {
                 }
                 AppAction::CloseSessionEditor => {
                     self.session_editor = None;
+                }
+                AppAction::TestSessionConnection => {
+                    let Some(ed) = self.session_editor.as_mut() else { continue };
+                    let port = ed.port_str.trim().parse::<u16>().unwrap_or(22);
+                    if ed.host.trim().is_empty() {
+                        ed.test_result = Some((false, "Enter a host first".to_string()));
+                        continue;
+                    }
+                    ed.testing = true;
+                    ed.test_result = None;
+                    let password = if ed.password.is_empty() {
+                        CredentialVault::get_secret(&ed.id)
+                    } else {
+                        Some(ed.password.clone())
+                    };
+                    let key = ed.key_path.trim();
+                    let key_path = (!key.is_empty()).then(|| ams_core::storage::expand_tilde(key));
+                    let target = format!("{}@{}", ed.username.trim(), ed.host.trim());
+                    let req = OpenSshRequest {
+                        saved_id: None,
+                        host: Some(ed.host.trim().to_string()),
+                        port: Some(port),
+                        username: Some(ed.username.trim().to_string()),
+                        passphrase: if key_path.is_some() { password.clone() } else { None },
+                        password,
+                        key_path,
+                        auth_method: Some(ed.auth_method),
+                        cols: None,
+                        rows: None,
+                        title: None,
+                        strict_host_key: None,
+                    };
+                    let manager = self.manager.clone();
+                    let tx = self.bg_tx.clone();
+                    let ctx2 = ctx.clone();
+                    self.runtime.spawn(async move {
+                        let started = Instant::now();
+                        let msg = match tokio::time::timeout(
+                            Duration::from_secs(20),
+                            manager.test_ssh(req),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => BgMessage::SessionTested {
+                                ok: true,
+                                message: format!(
+                                    "Connected as {target} in {} ms",
+                                    started.elapsed().as_millis()
+                                ),
+                            },
+                            Ok(Err(e)) => BgMessage::SessionTested {
+                                ok: false,
+                                message: friendly_ssh_error(&e.to_string(), &target),
+                            },
+                            Err(_) => BgMessage::SessionTested {
+                                ok: false,
+                                message: format!("{target}: no response after 20 s"),
+                            },
+                        };
+                        let _ = tx.send(msg);
+                        ctx2.request_repaint();
+                    });
                 }
                 AppAction::SaveSessionEditor { and_connect } => {
                     if let Some(mut ed) = self.session_editor.take() {
