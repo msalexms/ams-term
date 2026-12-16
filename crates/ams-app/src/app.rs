@@ -85,6 +85,13 @@ pub enum BgMessage {
     TunnelStarted(TunnelInfo),
 }
 
+struct PendingDrop {
+    session_id: SessionId,
+    host: String,
+    remote_dir: String,
+    files: Vec<String>,
+}
+
 struct TabWorkspace {
     id: u64,
     root: PaneNode,
@@ -145,6 +152,8 @@ pub struct AmsTermApp {
     /// Developer aid: `AMS_BENCH=<frames>` prints frame-time stats and exits.
     bench: Option<(usize, Instant, Vec<f32>)>,
     pending_delete_session: Option<(String, String)>,
+    /// Files dropped on an SSH terminal, waiting for "upload or open?".
+    pending_drop: Option<PendingDrop>,
     clipboard: Option<arboard::Clipboard>,
     bg_tx: mpsc::UnboundedSender<BgMessage>,
     bg_rx: mpsc::UnboundedReceiver<BgMessage>,
@@ -217,6 +226,7 @@ impl AmsTermApp {
                 .and_then(|v| v.parse::<usize>().ok())
                 .map(|n| (n, Instant::now(), Vec::new())),
             pending_delete_session: None,
+            pending_drop: None,
             clipboard: arboard::Clipboard::new().ok(),
             bg_tx,
             bg_rx,
@@ -1362,6 +1372,55 @@ impl AmsTermApp {
                         }
                     }
                 }
+                AppAction::SftpUploadPaths {
+                    session_id,
+                    remote_dir,
+                    paths,
+                } => {
+                    let Some(sftp) = self.manager.get_session(&session_id).and_then(|s| s.sftp())
+                    else {
+                        continue;
+                    };
+                    self.set_toast(format!("Uploading {} file(s)…", paths.len()));
+                    let tx = self.bg_tx.clone();
+                    let ctx2 = ctx.clone();
+                    self.runtime.spawn(async move {
+                        let mut done = 0usize;
+                        let mut failed: Option<String> = None;
+                        for p in &paths {
+                            let local = std::path::Path::new(p);
+                            let Some(name) = local.file_name().map(|n| n.to_string_lossy().into_owned())
+                            else {
+                                continue;
+                            };
+                            if local.is_dir() {
+                                failed = Some(format!("{name} is a folder — only files can be uploaded"));
+                                continue;
+                            }
+                            let remote = format!("{}/{name}", remote_dir.trim_end_matches('/'));
+                            match sftp.upload_file(local, &remote).await {
+                                Ok(_) => done += 1,
+                                Err(e) => failed = Some(format!("{name}: {e}")),
+                            }
+                        }
+                        if let Some(err) = failed {
+                            let _ = tx.send(BgMessage::ErrorToast(format!("Upload failed — {err}")));
+                        } else {
+                            let _ = tx.send(BgMessage::InfoToast(format!(
+                                "Uploaded {done} file(s) to {remote_dir}"
+                            )));
+                        }
+                        if let Ok(entries) = sftp.list_dir(&remote_dir).await {
+                            let _ = tx.send(BgMessage::SftpListed {
+                                session_id,
+                                path: remote_dir,
+                                entries,
+                                resolved_home: None,
+                            });
+                        }
+                        ctx2.request_repaint();
+                    });
+                }
                 AppAction::SftpUpload {
                     session_id,
                     remote_dir,
@@ -2505,7 +2564,39 @@ impl eframe::App for AmsTermApp {
                 .map(|f| f.path().to_string_lossy().into_owned())
                 .collect()
         });
-        actions.extend(dropped.into_iter().map(AppAction::EditorOpenLocal));
+        if !dropped.is_empty() {
+            // Dropping on an SSH terminal (not the editor) asks whether to upload or open.
+            let ssh_target = if self.editor.visible || self.show_home {
+                None
+            } else {
+                self.active_session_id()
+                    .and_then(|sid| self.manager.get_session(&sid))
+                    .filter(|s| {
+                        matches!(s.kind, ams_core::SessionKind::Ssh { .. }) && s.sftp().is_some()
+                    })
+            };
+            let dir = ssh_target.as_ref().and_then(|s| {
+                let sftp = &self.sidebar.sftp;
+                if sftp.bound_session_id.as_deref() == Some(s.id.as_str())
+                    && sftp.current_path.starts_with('/')
+                {
+                    Some(sftp.current_path.clone())
+                } else {
+                    sftp.home_dir.clone()
+                }
+            });
+            match (ssh_target, dir) {
+                (Some(sess), Some(remote_dir)) => {
+                    self.pending_drop = Some(PendingDrop {
+                        session_id: sess.id.clone(),
+                        host: sess.display_title(),
+                        remote_dir,
+                        files: dropped,
+                    });
+                }
+                _ => actions.extend(dropped.into_iter().map(AppAction::EditorOpenLocal)),
+            }
+        }
 
         // ====================================================================
         // 1. Top bar: brand · tabs · layout · command
@@ -4022,6 +4113,97 @@ impl eframe::App for AmsTermApp {
                 }
                 Some(false) => self.pending_delete_session = None,
                 None => {}
+            }
+        }
+
+        if let Some(drop) = self.pending_drop.as_ref() {
+            #[derive(PartialEq)]
+            enum Choice {
+                Upload,
+                Open,
+                Cancel,
+            }
+            let mut choice: Option<Choice> = None;
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                choice = Some(Choice::Cancel);
+            }
+            let n = drop.files.len();
+            let what = if n == 1 {
+                std::path::Path::new(&drop.files[0])
+                    .file_name()
+                    .map(|f| f.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            } else {
+                format!("{n} files")
+            };
+            egui::Window::new("Dropped files")
+                .title_bar(false)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .fixed_size(Vec2::new(400.0, 0.0))
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme.bg_surface)
+                        .stroke(Stroke::new(1.0, theme.border))
+                        .corner_radius(CornerRadius::same(14))
+                        .inner_margin(egui::Margin::same(20)),
+                )
+                .show(&ctx, |ui| {
+                    ui.label(
+                        egui::RichText::new(what).size(16.0).color(theme.fg_primary),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Upload to {}:{} or open in the editor?",
+                            drop.host, drop.remote_dir
+                        ))
+                        .size(12.0)
+                        .color(theme.fg_muted),
+                    );
+                    ui.add_space(16.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("Upload").color(theme.on_accent()),
+                                )
+                                .fill(theme.accent)
+                                .min_size(Vec2::new(84.0, 30.0)),
+                            )
+                            .clicked()
+                        {
+                            choice = Some(Choice::Upload);
+                        }
+                        if ui
+                            .add(egui::Button::new("Open").min_size(Vec2::new(84.0, 30.0)))
+                            .clicked()
+                        {
+                            choice = Some(Choice::Open);
+                        }
+                        if ui
+                            .add(egui::Button::new("Cancel").min_size(Vec2::new(84.0, 30.0)))
+                            .clicked()
+                        {
+                            choice = Some(Choice::Cancel);
+                        }
+                    });
+                });
+            if let Some(choice) = choice
+                && let Some(drop) = self.pending_drop.take()
+            {
+                match choice {
+                    Choice::Upload => actions.push(AppAction::SftpUploadPaths {
+                        session_id: drop.session_id,
+                        remote_dir: drop.remote_dir,
+                        paths: drop.files,
+                    }),
+                    Choice::Open => {
+                        actions.extend(drop.files.into_iter().map(AppAction::EditorOpenLocal))
+                    }
+                    Choice::Cancel => {}
+                }
             }
         }
 

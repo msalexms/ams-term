@@ -201,6 +201,12 @@ pub enum AppAction {
         path: String,
     },
     SftpRefresh(SessionId),
+    /// Upload already-chosen local files (e.g. dropped on the window) to a remote folder.
+    SftpUploadPaths {
+        session_id: SessionId,
+        remote_dir: String,
+        paths: Vec<String>,
+    },
     SftpUpload {
         session_id: SessionId,
         remote_dir: String,
