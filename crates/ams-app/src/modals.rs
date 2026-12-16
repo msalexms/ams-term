@@ -6,15 +6,15 @@ use ams_core::{
     ShellType, ThemeName,
 };
 use egui::{
-    Align2, Color32, Context, CornerRadius, CursorIcon, FontId, Pos2, Rect, Response, RichText,
-    Sense, Stroke, StrokeKind, Ui, Vec2,
+    Align, Align2, Color32, Context, CornerRadius, CursorIcon, FontId, Pos2, Rect, Response,
+    RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
 use crate::actions::{
     AppAction, SessionEditorState, SftpPreviewState, SnippetEditorState, WizardProtocol,
 };
 use crate::home::icon_for_shell_type;
-use crate::pixel_icons::{PixelIcon, PixelIconAtlas, toolbar_button};
+use crate::pixel_icons::{PixelIcon, PixelIconAtlas, icon_button};
 use crate::split_pane::{LayoutPreset, SplitDir};
 use crate::theme::AppTheme;
 
@@ -43,6 +43,315 @@ pub struct SearchOverlayState {
     pub just_opened: bool,
 }
 
+fn style_modal_scrollbars(ui: &mut Ui, theme: &AppTheme) {
+    ui.style_mut().spacing.scroll = egui::style::ScrollStyle::solid();
+    ui.style_mut().spacing.scroll.bar_width = 7.0;
+    ui.style_mut().spacing.scroll.bar_inner_margin = 5.0;
+    ui.style_mut().spacing.scroll.handle_min_length = 28.0;
+    let vis = ui.visuals_mut();
+    vis.widgets.inactive.bg_fill = theme.fg_muted.gamma_multiply(0.55);
+    vis.widgets.hovered.bg_fill = theme.fg_muted;
+    vis.widgets.active.bg_fill = theme.accent;
+}
+
+fn editor_modal_frame(theme: &AppTheme) -> egui::Frame {
+    egui::Frame::new()
+        .fill(theme.bg_surface)
+        .stroke(Stroke::new(1.0, theme.border))
+        .corner_radius(CornerRadius::same(16))
+        .shadow(egui::Shadow {
+            offset: [0, 18],
+            blur: 44,
+            spread: 0,
+            color: Color32::from_black_alpha(if theme.is_dark_ui { 145 } else { 52 }),
+        })
+        .inner_margin(egui::Margin::ZERO)
+}
+
+fn form_label(ui: &mut Ui, label: &str, theme: &AppTheme) {
+    ui.label(
+        RichText::new(label)
+            .size(10.5)
+            .color(theme.fg_muted),
+    );
+}
+
+fn styled_input_sized(
+    ui: &mut Ui,
+    value: &mut String,
+    hint: &str,
+    password: bool,
+    width: f32,
+    theme: &AppTheme,
+) -> Response {
+    let width = width.max(48.0);
+    let inner_w = (width - 24.0).max(24.0);
+    egui::Frame::new()
+        .fill(theme.bg_panel)
+        .stroke(Stroke::new(1.0, theme.border))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(egui::Margin::symmetric(11, 5))
+        .show(ui, |ui| {
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
+            ui.add(
+                egui::TextEdit::singleline(value)
+                    .frame(egui::Frame::NONE)
+                    .margin(egui::Margin::ZERO)
+                    .font(FontId::proportional(13.0))
+                    .text_color(theme.fg_primary)
+                    .hint_text(hint)
+                    .password(password)
+                    .desired_width(inner_w),
+            )
+        })
+        .inner
+}
+
+fn form_field(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut String,
+    hint: &str,
+    password: bool,
+    theme: &AppTheme,
+) {
+    form_label(ui, label, theme);
+    let w = ui.available_width();
+    styled_input_sized(ui, value, hint, password, w, theme);
+}
+
+fn styled_multiline(
+    ui: &mut Ui,
+    value: &mut String,
+    hint: &str,
+    rows: usize,
+    theme: &AppTheme,
+) -> Response {
+    let w = ui.available_width();
+    let inner_w = (w - 24.0).max(48.0);
+    egui::Frame::new()
+        .fill(theme.bg_panel)
+        .stroke(Stroke::new(1.0, theme.border))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(egui::Margin::symmetric(11, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
+            ui.add(
+                egui::TextEdit::multiline(value)
+                    .frame(egui::Frame::NONE)
+                    .margin(egui::Margin::ZERO)
+                    .font(FontId::monospace(12.5))
+                    .text_color(theme.fg_primary)
+                    .hint_text(hint)
+                    .desired_rows(rows)
+                    .desired_width(inner_w),
+            )
+        })
+        .inner
+}
+
+fn protocol_card(
+    ui: &mut Ui,
+    atlas: &PixelIconAtlas,
+    icon: PixelIcon,
+    title: &str,
+    subtitle: &str,
+    selected: bool,
+    theme: &AppTheme,
+) -> Response {
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 58.0), Sense::click());
+    let hovered = response.hovered();
+    let painter = ui.painter();
+    let fill = if selected {
+        Color32::from_rgba_unmultiplied(theme.accent.r(), theme.accent.g(), theme.accent.b(), 34)
+    } else if hovered {
+        theme.bg_hover
+    } else {
+        theme.bg_panel
+    };
+    painter.rect_filled(rect, CornerRadius::same(11), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(11),
+        Stroke::new(
+            if selected { 1.5 } else { 1.0 },
+            if selected {
+                theme.accent
+            } else {
+                theme.border
+            },
+        ),
+        StrokeKind::Inside,
+    );
+    let icon_plate = Rect::from_min_size(
+        Pos2::new(rect.left() + 11.0, rect.top() + 13.0),
+        Vec2::splat(32.0),
+    );
+    painter.rect_filled(
+        icon_plate,
+        CornerRadius::same(9),
+        if selected {
+            Color32::from_rgba_unmultiplied(theme.accent.r(), theme.accent.g(), theme.accent.b(), 42)
+        } else {
+            theme.bg_panel
+        },
+    );
+    atlas.paint_colored(
+        painter,
+        icon,
+        Rect::from_center_size(icon_plate.center(), Vec2::splat(18.0)),
+        if selected { theme.accent } else { theme.fg_muted },
+    );
+    painter.text(
+        Pos2::new(rect.left() + 51.0, rect.center().y - 7.0),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(12.5),
+        theme.fg_primary,
+    );
+    painter.text(
+        Pos2::new(rect.left() + 51.0, rect.center().y + 8.0),
+        Align2::LEFT_CENTER,
+        subtitle,
+        FontId::proportional(10.0),
+        theme.fg_muted,
+    );
+    response.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn choice_chip(ui: &mut Ui, label: &str, selected: bool, theme: &AppTheme) -> Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::proportional(12.0), Color32::WHITE);
+    let width = galley.size().x + 24.0;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
+    let hovered = response.hovered();
+    let painter = ui.painter();
+    let fill = if selected {
+        Color32::from_rgba_unmultiplied(theme.accent.r(), theme.accent.g(), theme.accent.b(), 38)
+    } else if hovered {
+        theme.bg_hover
+    } else {
+        theme.bg_panel
+    };
+    painter.rect_filled(rect, CornerRadius::same(8), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(
+            1.0,
+            if selected {
+                theme.accent.gamma_multiply(0.75)
+            } else {
+                theme.border
+            },
+        ),
+        StrokeKind::Inside,
+    );
+    painter.galley_with_override_text_color(
+        Pos2::new(
+            (rect.center().x - galley.size().x * 0.5).round(),
+            (rect.center().y - galley.size().y * 0.5).round(),
+        ),
+        galley,
+        if selected {
+            theme.fg_primary
+        } else {
+            theme.fg_muted
+        },
+    );
+    response.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn editor_button(ui: &mut Ui, label: &str, primary: bool, theme: &AppTheme) -> bool {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::proportional(12.5), Color32::WHITE);
+    let width = (galley.size().x + 28.0).max(66.0);
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::click());
+    let hovered = response.hovered();
+    let radius = CornerRadius::same(9);
+    let painter = ui.painter();
+    if primary {
+        let fill = if response.is_pointer_button_down_on() {
+            theme.accent.gamma_multiply(0.82)
+        } else if hovered {
+            theme.accent.gamma_multiply(0.92)
+        } else {
+            theme.accent
+        };
+        painter.rect_filled(rect, radius, fill);
+        painter.galley_with_override_text_color(
+            Pos2::new(
+                (rect.center().x - galley.size().x * 0.5).round(),
+                (rect.center().y - galley.size().y * 0.5).round(),
+            ),
+            galley,
+            Color32::WHITE,
+        );
+    } else {
+        let fill = if hovered { theme.bg_hover } else { theme.bg_panel };
+        painter.rect_filled(rect, radius, fill);
+        painter.rect_stroke(
+            rect,
+            radius,
+            Stroke::new(
+                1.0,
+                if hovered {
+                    theme.accent.gamma_multiply(0.5)
+                } else {
+                    theme.border
+                },
+            ),
+            StrokeKind::Inside,
+        );
+        painter.galley_with_override_text_color(
+            Pos2::new(
+                (rect.center().x - galley.size().x * 0.5).round(),
+                (rect.center().y - galley.size().y * 0.5).round(),
+            ),
+            galley,
+            theme.fg_primary,
+        );
+    }
+    response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .clicked()
+}
+
+fn editor_error_banner(ui: &mut Ui, message: &str, theme: &AppTheme) {
+    egui::Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(
+            theme.status_err.r(),
+            theme.status_err.g(),
+            theme.status_err.b(),
+            28,
+        ))
+        .stroke(Stroke::new(
+            1.0,
+            Color32::from_rgba_unmultiplied(
+                theme.status_err.r(),
+                theme.status_err.g(),
+                theme.status_err.b(),
+                90,
+            ),
+        ))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(egui::Margin::symmetric(11, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(
+                RichText::new(message)
+                    .size(11.5)
+                    .color(theme.status_err),
+            );
+        });
+}
+
 pub fn render_session_editor_modal(
     ctx: &Context,
     atlas: &PixelIconAtlas,
@@ -54,226 +363,351 @@ pub fn render_session_editor_modal(
     let Some(ed) = editor_opt.as_mut() else {
         return;
     };
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        actions.push(AppAction::CloseSessionEditor);
+        return;
+    }
 
+    let is_ssh = ed.wizard_proto == WizardProtocol::Ssh;
     let title = if ed.is_new {
-        "Session Settings — New Session"
+        if is_ssh {
+            "New SSH session"
+        } else {
+            "New local session"
+        }
+    } else if is_ssh {
+        "Edit SSH session"
     } else {
-        "Session Settings — Edit Session"
+        "Edit local session"
     };
-
     let mut close_clicked = false;
-    egui::Window::new(title)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-        .fixed_size(Vec2::new(470.0, 420.0))
-        .show(ctx, |ui| {
-            // MobaXterm-style protocol cards bar
-            ui.horizontal(|ui| {
-                for (proto, icon, label) in [
-                    (WizardProtocol::Ssh, PixelIcon::SshServer, "SSH"),
-                    (WizardProtocol::LocalShell, PixelIcon::ShellPowerShell, "Local Shell"),
-                    (WizardProtocol::Wsl, PixelIcon::ShellWsl, "WSL"),
-                ] {
-                    let active = ed.wizard_proto == proto;
-                    if toolbar_button(
-                        ui,
-                        atlas,
-                        icon,
-                        label,
-                        active,
-                        false,
+
+    egui::Window::new(if ed.is_new {
+        "New Session"
+    } else {
+        "Edit Session"
+    })
+    .title_bar(false)
+    .collapsible(false)
+    .resizable(false)
+    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+    .fixed_size(Vec2::new(540.0, 700.0))
+    .frame(editor_modal_frame(theme))
+    .show(ctx, |ui| {
+        // Header
+        egui::Frame::new()
+            .inner_margin(egui::Margin::symmetric(22, 15))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let (icon_rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                    atlas.paint_colored(
+                        ui.painter(),
+                        if is_ssh {
+                            PixelIcon::SshServer
+                        } else {
+                            PixelIcon::ShellPowerShell
+                        },
+                        icon_rect,
                         theme.accent,
-                        theme.fg_primary,
-                        theme.fg_muted,
-                        theme.bg_surface,
-                        theme.bg_hover,
-                        theme.border,
-                    )
-                    .clicked()
-                    {
-                        ed.wizard_proto = proto;
-                    }
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if favorite_toggle_button(ui, atlas, ed.favorite, theme).clicked() {
-                        ed.favorite = !ed.favorite;
-                    }
+                    );
+                    ui.add_space(4.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.label(
+                            RichText::new(title)
+                                .size(17.0)
+                                .color(theme.fg_primary),
+                        );
+                        ui.label(
+                            RichText::new(if is_ssh {
+                                "Save a host or connect right away"
+                            } else {
+                                "Pick a shell and optional startup folder"
+                            })
+                            .size(11.0)
+                            .color(theme.fg_muted),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if icon_button(ui, atlas, PixelIcon::Close, 13.0, "Close").clicked() {
+                            close_clicked = true;
+                        }
+                        if favorite_toggle_button(ui, atlas, ed.favorite, theme).clicked() {
+                            ed.favorite = !ed.favorite;
+                        }
+                    });
                 });
             });
-            ui.separator();
-            ui.add_space(4.0);
+        ui.separator();
 
-            egui::Grid::new("ams_session_editor_grid")
-                .num_columns(2)
-                .spacing([12.0, 7.0])
-                .show(ui, |ui| {
-                    ui.label("Session Name");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut ed.name)
-                            .hint_text("e.g. Prod API Server")
-                            .desired_width(290.0),
-                    );
-                    ui.end_row();
+        // Scrollable form
+        egui::Frame::new()
+            .inner_margin(egui::Margin::symmetric(22, 14))
+            .show(ui, |ui| {
+                style_modal_scrollbars(ui, theme);
+                let card_gap = 8.0;
+                let card_w = ((ui.available_width() - card_gap * 2.0) / 3.0).floor();
+                ui.spacing_mut().item_spacing.x = card_gap;
+                ui.horizontal(|ui| {
+                    for (proto, icon, label, sub) in [
+                        (WizardProtocol::Ssh, PixelIcon::SshServer, "SSH", "Remote host"),
+                        (
+                            WizardProtocol::LocalShell,
+                            PixelIcon::ShellPowerShell,
+                            "Local shell",
+                            "PowerShell, cmd, bash",
+                        ),
+                        (WizardProtocol::Wsl, PixelIcon::ShellWsl, "WSL", "Linux distro"),
+                    ] {
+                        let resp = ui.allocate_ui_with_layout(
+                            Vec2::new(card_w, 58.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                protocol_card(
+                                    ui,
+                                    atlas,
+                                    icon,
+                                    label,
+                                    sub,
+                                    ed.wizard_proto == proto,
+                                    theme,
+                                )
+                            },
+                        );
+                        if resp.inner.clicked() {
+                            ed.wizard_proto = proto;
+                        }
+                    }
+                });
+                ui.add_space(12.0);
 
-                    ui.label("Folder");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut ed.folder)
-                            .hint_text("e.g. Production")
-                            .desired_width(290.0),
-                    );
-                    ui.end_row();
-
-                    match ed.wizard_proto {
-                        WizardProtocol::Ssh => {
-                            ui.label("Remote Host");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut ed.host)
-                                    .hint_text("192.168.1.10 or server.example.com")
-                                    .desired_width(290.0),
+                egui::ScrollArea::vertical()
+                    .id_salt("ams_session_editor_scroll")
+                    .max_height(430.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 5.0;
+                        form_field(
+                            ui,
+                            "SESSION NAME",
+                            &mut ed.name,
+                            "e.g. Production API",
+                            false,
+                            theme,
+                        );
+                        ui.add_space(6.0);
+                        ui.columns(2, |cols| {
+                            form_field(
+                                &mut cols[0],
+                                "FOLDER",
+                                &mut ed.folder,
+                                "Optional group",
+                                false,
+                                theme,
                             );
-                            ui.end_row();
-
-                            ui.label("Port");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut ed.port_str).desired_width(90.0),
-                            );
-                            ui.end_row();
-
-                            ui.label("Username");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut ed.username).desired_width(290.0),
-                            );
-                            ui.end_row();
-
-                            ui.label("Auth Method");
-                            ui.horizontal(|ui| {
-                                ui.selectable_value(&mut ed.auth_method, AuthMethod::Auto, "Auto");
-                                ui.selectable_value(
-                                    &mut ed.auth_method,
-                                    AuthMethod::Password,
-                                    "Password",
-                                );
-                                ui.selectable_value(
-                                    &mut ed.auth_method,
-                                    AuthMethod::KeyFile,
-                                    "Private Key",
-                                );
-                            });
-                            ui.end_row();
-
-                            if ed.auth_method != AuthMethod::KeyFile {
-                                ui.label("Password");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut ed.password)
-                                        .password(true)
-                                        .hint_text("Stored in Windows Credential Manager")
-                                        .desired_width(290.0),
-                                );
-                                ui.end_row();
+                            match ed.wizard_proto {
+                                WizardProtocol::Ssh => form_field(
+                                    &mut cols[1],
+                                    "REMOTE HOST",
+                                    &mut ed.host,
+                                    "server.example.com",
+                                    false,
+                                    theme,
+                                ),
+                                WizardProtocol::LocalShell => form_field(
+                                    &mut cols[1],
+                                    "WORKING DIRECTORY",
+                                    &mut ed.cwd,
+                                    "Optional folder path",
+                                    false,
+                                    theme,
+                                ),
+                                WizardProtocol::Wsl => form_field(
+                                    &mut cols[1],
+                                    "STARTING DIRECTORY",
+                                    &mut ed.cwd,
+                                    "Optional path",
+                                    false,
+                                    theme,
+                                ),
                             }
+                        });
+                        ui.add_space(6.0);
 
-                            ui.label("Private Key");
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut ed.key_path)
-                                        .hint_text("~/.ssh/id_ed25519")
-                                        .desired_width(220.0),
-                                );
-                                if ui.button("Browse").clicked()
-                                    && let Some(path) = rfd::FileDialog::new().pick_file()
-                                {
-                                    ed.key_path = path.to_string_lossy().into_owned();
-                                }
-                            });
-                            ui.end_row();
-                        }
-                        WizardProtocol::LocalShell => {
-                            ui.label("Shell");
-                            ui.horizontal(|ui| {
-                                for (id, lbl) in [
-                                    ("powershell", "PowerShell"),
-                                    ("pwsh", "PS 7"),
-                                    ("cmd", "CMD"),
-                                    ("bash", "Git Bash"),
-                                ] {
-                                    ui.selectable_value(&mut ed.shell, id.to_string(), lbl);
-                                }
-                            });
-                            ui.end_row();
+                        match ed.wizard_proto {
+                            WizardProtocol::Ssh => {
+                                ui.columns(2, |cols| {
+                                    form_field(
+                                        &mut cols[0],
+                                        "USERNAME",
+                                        &mut ed.username,
+                                        "root",
+                                        false,
+                                        theme,
+                                    );
+                                    form_field(
+                                        &mut cols[1],
+                                        "PORT",
+                                        &mut ed.port_str,
+                                        "22",
+                                        false,
+                                        theme,
+                                    );
+                                });
+                                ui.add_space(6.0);
 
-                            ui.label("Working Dir");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut ed.cwd)
-                                    .hint_text("Optional folder path")
-                                    .desired_width(290.0),
-                            );
-                            ui.end_row();
-                        }
-                        WizardProtocol::Wsl => {
-                            ui.label("Distribution");
-                            ui.horizontal_wrapped(|ui| {
+                                form_label(ui, "AUTHENTICATION", theme);
+                                ui.horizontal(|ui| {
+                                    for (method, label) in [
+                                        (AuthMethod::Auto, "Auto"),
+                                        (AuthMethod::Password, "Password"),
+                                        (AuthMethod::KeyFile, "Private key"),
+                                    ] {
+                                        if choice_chip(
+                                            ui,
+                                            label,
+                                            ed.auth_method == method,
+                                            theme,
+                                        )
+                                        .clicked()
+                                        {
+                                            ed.auth_method = method;
+                                        }
+                                    }
+                                });
+                                ui.add_space(4.0);
+
+                                if ed.auth_method != AuthMethod::KeyFile {
+                                    form_field(
+                                        ui,
+                                        "PASSWORD",
+                                        &mut ed.password,
+                                        "Stored securely in Windows Credential Manager",
+                                        true,
+                                        theme,
+                                    );
+                                    ui.add_space(6.0);
+                                }
+
+                                form_label(ui, "PRIVATE KEY", theme);
+                                let row_w = ui.available_width();
+                                ui.horizontal(|ui| {
+                                    let browse_w = 88.0;
+                                    styled_input_sized(
+                                        ui,
+                                        &mut ed.key_path,
+                                        "~/.ssh/id_ed25519",
+                                        false,
+                                        (row_w - browse_w - 8.0).max(80.0),
+                                        theme,
+                                    );
+                                    if editor_button(ui, "Browse…", false, theme)
+                                        && let Some(path) = rfd::FileDialog::new().pick_file()
+                                    {
+                                        ed.key_path = path.to_string_lossy().into_owned();
+                                    }
+                                });
+                                ui.add_space(6.0);
+                            }
+                            WizardProtocol::LocalShell => {
+                                form_label(ui, "SHELL", theme);
+                                ui.horizontal_wrapped(|ui| {
+                                    for (id, lbl) in [
+                                        ("powershell", "PowerShell"),
+                                        ("pwsh", "PowerShell 7"),
+                                        ("cmd", "Command Prompt"),
+                                        ("bash", "Git Bash"),
+                                    ] {
+                                        if choice_chip(ui, lbl, ed.shell == id, theme).clicked()
+                                        {
+                                            ed.shell = id.to_string();
+                                        }
+                                    }
+                                });
+                                ui.add_space(6.0);
+                            }
+                            WizardProtocol::Wsl => {
+                                form_label(ui, "DISTRIBUTION", theme);
                                 let wsl_shells: Vec<_> = shells
                                     .iter()
                                     .filter(|s| matches!(s.shell_type, ShellType::Wsl(_)))
                                     .collect();
                                 if wsl_shells.is_empty() {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut ed.wsl_distro)
-                                            .hint_text("default or Ubuntu")
-                                            .desired_width(200.0),
+                                    form_field(
+                                        ui,
+                                        "WSL DISTRIBUTION",
+                                        &mut ed.wsl_distro,
+                                        "default or Ubuntu",
+                                        false,
+                                        theme,
                                     );
                                 } else {
-                                    for sh in wsl_shells {
-                                        if let ShellType::Wsl(ref d) = sh.shell_type {
-                                            ui.selectable_value(
-                                                &mut ed.wsl_distro,
-                                                d.clone(),
-                                                d,
-                                            );
+                                    ui.horizontal_wrapped(|ui| {
+                                        for sh in wsl_shells {
+                                            if let ShellType::Wsl(ref d) = sh.shell_type
+                                                && choice_chip(
+                                                    ui,
+                                                    d,
+                                                    ed.wsl_distro == *d,
+                                                    theme,
+                                                )
+                                                .clicked()
+                                            {
+                                                ed.wsl_distro = d.clone();
+                                            }
                                         }
-                                    }
+                                    });
                                 }
-                            });
-                            ui.end_row();
-
-                            ui.label("Starting Dir");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut ed.cwd)
-                                    .hint_text("Optional path")
-                                    .desired_width(290.0),
-                            );
-                            ui.end_row();
+                                ui.add_space(6.0);
+                            }
                         }
-                    }
 
-                    ui.label("Startup Cmd");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut ed.startup_command)
-                            .hint_text("Optional command executed on connect")
-                            .desired_width(290.0),
-                    );
-                    ui.end_row();
-                });
+                        form_field(
+                            ui,
+                            "STARTUP COMMAND",
+                            &mut ed.startup_command,
+                            "Optional command executed on connect",
+                            false,
+                            theme,
+                        );
 
-            if let Some(ref err) = ed.error {
-                ui.add_space(6.0);
-                ui.colored_label(theme.status_err, err);
-            }
-
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                if ui.button("Save & Connect").clicked() {
-                    actions.push(AppAction::SaveSessionEditor { and_connect: true });
-                }
-                if ui.button("Save").clicked() {
-                    actions.push(AppAction::SaveSessionEditor { and_connect: false });
-                }
-                if ui.button("Cancel").clicked() {
-                    close_clicked = true;
-                }
+                        if let Some(ref err) = ed.error {
+                            ui.add_space(8.0);
+                            editor_error_banner(ui, err, theme);
+                        }
+                    });
             });
-        });
+        ui.separator();
+
+        // Footer
+        egui::Frame::new()
+            .fill(theme.bg_panel)
+            .inner_margin(egui::Margin::symmetric(22, 12))
+            .corner_radius(CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: 16,
+                se: 16,
+            })
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    if editor_button(ui, "Cancel", false, theme) {
+                        close_clicked = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if editor_button(ui, "Save & Connect", true, theme) {
+                            actions.push(AppAction::SaveSessionEditor { and_connect: true });
+                        }
+                        if editor_button(ui, "Save", false, theme) {
+                            actions.push(AppAction::SaveSessionEditor { and_connect: false });
+                        }
+                    });
+                });
+            });
+    });
 
     if close_clicked {
         actions.push(AppAction::CloseSessionEditor);
@@ -282,6 +716,7 @@ pub fn render_session_editor_modal(
 
 pub fn render_snippet_editor_modal(
     ctx: &Context,
+    atlas: &PixelIconAtlas,
     editor_opt: &mut Option<SnippetEditorState>,
     theme: &AppTheme,
     actions: &mut Vec<AppAction>,
@@ -289,58 +724,150 @@ pub fn render_snippet_editor_modal(
     let Some(ed) = editor_opt.as_mut() else {
         return;
     };
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        actions.push(AppAction::CloseSnippetEditor);
+        return;
+    }
     let title = if ed.is_new {
-        "New Snippet / Macro"
+        "New snippet"
     } else {
-        "Edit Snippet / Macro"
+        "Edit snippet"
     };
-
     let mut close_clicked = false;
-    egui::Window::new(title)
+
+    egui::Window::new("Snippet Editor")
+        .title_bar(false)
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-        .fixed_size(Vec2::new(430.0, 310.0))
+        .fixed_size(Vec2::new(500.0, 560.0))
+        .frame(editor_modal_frame(theme))
         .show(ctx, |ui| {
-            egui::Grid::new("ams_snippet_editor_grid")
-                .num_columns(2)
-                .spacing([12.0, 8.0])
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(22, 15))
                 .show(ui, |ui| {
-                    ui.label("Name");
-                    ui.add(egui::TextEdit::singleline(&mut ed.name).desired_width(290.0));
-                    ui.end_row();
-
-                    ui.label("Category");
-                    ui.add(egui::TextEdit::singleline(&mut ed.category).desired_width(290.0));
-                    ui.end_row();
-
-                    ui.label("Command");
-                    ui.add(
-                        egui::TextEdit::multiline(&mut ed.command)
-                            .font(egui::TextStyle::Monospace)
-                            .desired_rows(4)
-                            .desired_width(290.0),
-                    );
-                    ui.end_row();
-
-                    ui.label("Description");
-                    ui.add(egui::TextEdit::singleline(&mut ed.description).desired_width(290.0));
-                    ui.end_row();
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                        atlas.paint_colored(
+                            ui.painter(),
+                            PixelIcon::Snippets,
+                            icon_rect,
+                            theme.accent,
+                        );
+                        ui.add_space(4.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.label(
+                                RichText::new(title)
+                                    .size(17.0)
+                                    .color(theme.fg_primary),
+                            );
+                            ui.label(
+                                RichText::new("Reusable commands with one-click run")
+                                    .size(11.0)
+                                    .color(theme.fg_muted),
+                            );
+                        });
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if icon_button(ui, atlas, PixelIcon::Close, 13.0, "Close")
+                                    .clicked()
+                                {
+                                    close_clicked = true;
+                                }
+                            },
+                        );
+                    });
                 });
-
-            ui.checkbox(&mut ed.send_enter, "Execute immediately (append Enter)");
-            if let Some(ref err) = ed.error {
-                ui.colored_label(theme.status_err, err);
-            }
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if ui.button("Save Snippet").clicked() {
-                    actions.push(AppAction::SaveSnippetEditor);
-                }
-                if ui.button("Cancel").clicked() {
-                    close_clicked = true;
-                }
-            });
+            ui.separator();
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(22, 14))
+                .show(ui, |ui| {
+                    style_modal_scrollbars(ui, theme);
+                    egui::ScrollArea::vertical()
+                        .id_salt("ams_snippet_editor_scroll")
+                        .max_height(360.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 5.0;
+                            ui.columns(2, |cols| {
+                                form_field(
+                                    &mut cols[0],
+                                    "NAME",
+                                    &mut ed.name,
+                                    "e.g. Restart nginx",
+                                    false,
+                                    theme,
+                                );
+                                form_field(
+                                    &mut cols[1],
+                                    "CATEGORY",
+                                    &mut ed.category,
+                                    "e.g. Docker",
+                                    false,
+                                    theme,
+                                );
+                            });
+                            ui.add_space(6.0);
+                            form_label(ui, "COMMAND", theme);
+                            styled_multiline(
+                                ui,
+                                &mut ed.command,
+                                "Enter the command to send…",
+                                5,
+                                theme,
+                            );
+                            ui.add_space(6.0);
+                            form_field(
+                                ui,
+                                "DESCRIPTION",
+                                &mut ed.description,
+                                "Optional note shown in the list",
+                                false,
+                                theme,
+                            );
+                            ui.add_space(4.0);
+                            if let Some(v) = settings_toggle_row(
+                                ui,
+                                "Run immediately",
+                                Some("Append Enter after sending the command."),
+                                ed.send_enter,
+                                theme,
+                            ) {
+                                ed.send_enter = v;
+                            }
+                            if let Some(ref err) = ed.error {
+                                ui.add_space(6.0);
+                                editor_error_banner(ui, err, theme);
+                            }
+                        });
+                });
+            ui.separator();
+            egui::Frame::new()
+                .fill(theme.bg_panel)
+                .inner_margin(egui::Margin::symmetric(22, 12))
+                .corner_radius(CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    sw: 16,
+                    se: 16,
+                })
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        if editor_button(ui, "Cancel", false, theme) {
+                            close_clicked = true;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if editor_button(ui, "Save snippet", true, theme) {
+                                actions.push(AppAction::SaveSnippetEditor);
+                            }
+                        });
+                    });
+                });
         });
 
     if close_clicked {
@@ -366,30 +893,64 @@ pub fn render_command_palette(
         return;
     }
 
+    let frame = egui::Frame::new()
+        .fill(theme.bg_surface)
+        .stroke(Stroke::new(1.0, theme.border))
+        .corner_radius(CornerRadius::same(16))
+        .shadow(egui::Shadow {
+            offset: [0, 18],
+            blur: 44,
+            spread: 0,
+            color: Color32::from_black_alpha(if theme.is_dark_ui { 145 } else { 52 }),
+        })
+        .inner_margin(egui::Margin::same(0));
+
     egui::Window::new("Command Palette")
         .title_bar(false)
         .collapsible(false)
         .resizable(false)
-        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 64.0))
-        .fixed_size(Vec2::new(520.0, 420.0))
+        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 74.0))
+        .fixed_size(Vec2::new(620.0, 458.0))
+        .frame(frame)
         .show(ctx, |ui| {
-            let edit = ui.add(
-                egui::TextEdit::singleline(&mut palette.query)
-                    .hint_text("Type a session, shell, snippet, theme, or action...")
-                    .desired_width(ui.available_width()),
-            );
-            if palette.just_opened {
-                edit.request_focus();
-                palette.just_opened = false;
-                palette.selected_idx = 0;
-                palette.last_query = palette.query.clone();
-            } else if palette.query != palette.last_query {
-                palette.selected_idx = 0;
-                palette.last_query = palette.query.clone();
-            }
+            // Search field
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(18, 14))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(19.0), Sense::hover());
+                        atlas.paint_colored(
+                            ui.painter(),
+                            PixelIcon::Search,
+                            icon_rect,
+                            theme.accent,
+                        );
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(&mut palette.query)
+                                .frame(egui::Frame::NONE)
+                                .margin(egui::Margin::ZERO)
+                                .font(FontId::proportional(16.0))
+                                .text_color(theme.fg_primary)
+                                .hint_text("Search sessions, shells, themes and actions…")
+                                .desired_width(ui.available_width()),
+                        );
+                        if palette.just_opened {
+                            edit.request_focus();
+                            palette.just_opened = false;
+                            palette.selected_idx = 0;
+                            palette.last_query = palette.query.clone();
+                        } else if palette.query != palette.last_query {
+                            palette.selected_idx = 0;
+                            palette.last_query = palette.query.clone();
+                        }
+                    });
+                });
             ui.separator();
 
-            let filtered = filter_palette_items(build_palette_items(manager, shells), &palette.query);
+            let filtered =
+                filter_palette_items(build_palette_items(manager, shells), &palette.query);
             if filtered.is_empty() {
                 palette.selected_idx = 0;
             } else if palette.selected_idx >= filtered.len() {
@@ -424,134 +985,184 @@ pub fn render_command_palette(
 
             let mut clicked_action: Option<AppAction> = None;
             let selected_idx = palette.selected_idx;
-            egui::ScrollArea::vertical()
-                .max_height(310.0)
-                .auto_shrink([false, false])
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(8, 8))
                 .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    let row_width = ui.available_width();
-                    for (idx, item) in filtered.iter().enumerate() {
-                        let (rect, response) = ui.allocate_exact_size(
-                            Vec2::new(row_width, 28.0),
-                            Sense::click(),
-                        );
-                        let selected = idx == selected_idx;
-                        let hovered = response.hovered();
-                        let painter = ui.painter();
-                        if selected {
-                            painter.rect_filled(rect, CornerRadius::same(2), theme.bg_surface);
-                            let stripe = Rect::from_min_size(
-                                rect.min,
-                                Vec2::new(2.0, rect.height()),
-                            );
-                            painter.rect_filled(stripe, CornerRadius::same(1), theme.accent);
-                        } else if hovered {
-                            painter.rect_filled(rect, CornerRadius::same(2), theme.bg_hover);
-                        }
-
-                        let icon_rect = Rect::from_min_size(
-                            Pos2::new(rect.left() + 11.0, rect.center().y - 8.0),
-                            Vec2::splat(16.0),
-                        );
-                        atlas.paint(painter, item.icon, icon_rect, Color32::WHITE);
-
-                        let mut right_x = rect.right() - 10.0;
-                        if let Some(shortcut) = item.shortcut {
-                            let key_galley = painter.layout_no_wrap(
-                                shortcut.to_string(),
-                                FontId::monospace(10.5),
-                                theme.fg_primary,
-                            );
-                            let key_w = key_galley.size().x + 12.0;
-                            let key_rect = Rect::from_min_size(
-                                Pos2::new(right_x - key_w, rect.center().y - 9.0),
-                                Vec2::new(key_w, 18.0),
-                            );
-                            painter.rect_filled(
-                                key_rect,
-                                CornerRadius::same(2),
-                                theme.bg_panel,
-                            );
-                            painter.rect_stroke(
-                                key_rect,
-                                CornerRadius::same(2),
-                                Stroke::new(1.0, theme.border),
-                                StrokeKind::Inside,
-                            );
-                            painter.galley_with_override_text_color(
-                                Pos2::new(
-                                    key_rect.center().x - key_galley.size().x / 2.0,
-                                    key_rect.center().y - key_galley.size().y / 2.0,
-                                ),
-                                key_galley,
+                    style_modal_scrollbars(ui, theme);
+                    egui::ScrollArea::vertical()
+                        .id_salt("ams_palette_results")
+                        .max_height(336.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            if filtered.is_empty() {
+                                ui.add_space(34.0);
+                                ui.vertical_centered(|ui| {
+                                    let (icon_rect, _) = ui.allocate_exact_size(
+                                        Vec2::splat(28.0),
+                                        Sense::hover(),
+                                    );
+                                    atlas.paint_colored(
+                                        ui.painter(),
+                                        PixelIcon::Search,
+                                        icon_rect,
+                                        theme.fg_muted.gamma_multiply(0.7),
+                                    );
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        RichText::new("No matching commands")
+                                            .size(13.5)
+                                            .color(theme.fg_primary),
+                                    );
+                                    ui.label(
+                                        RichText::new("Try a shell name, action or theme")
+                                            .size(11.5)
+                                            .color(theme.fg_muted),
+                                    );
+                                });
+                                ui.add_space(34.0);
+                                return;
+                            }
+                            let row_width = ui.available_width();
+                            for (idx, item) in filtered.iter().enumerate() {
+                                let (rect, response) = ui.allocate_exact_size(
+                                    Vec2::new(row_width, 38.0),
+                                    Sense::click(),
+                                );
+                                let selected = idx == selected_idx;
+                                let hovered = response.hovered();
+                                let painter = ui.painter();
                                 if selected {
-                                    theme.fg_primary
-                                } else {
-                                    theme.fg_muted
-                                },
-                            );
-                            right_x = key_rect.left() - 8.0;
-                        }
+                                    painter.rect_filled(
+                                        rect,
+                                        CornerRadius::same(9),
+                                        Color32::from_rgba_unmultiplied(
+                                            theme.accent.r(),
+                                            theme.accent.g(),
+                                            theme.accent.b(),
+                                            34,
+                                        ),
+                                    );
+                                    painter.rect_stroke(
+                                        rect,
+                                        CornerRadius::same(9),
+                                        Stroke::new(
+                                            1.0,
+                                            Color32::from_rgba_unmultiplied(
+                                                theme.accent.r(),
+                                                theme.accent.g(),
+                                                theme.accent.b(),
+                                                72,
+                                            ),
+                                        ),
+                                        StrokeKind::Inside,
+                                    );
+                                } else if hovered {
+                                    painter.rect_filled(
+                                        rect,
+                                        CornerRadius::same(9),
+                                        theme.bg_hover,
+                                    );
+                                }
 
-                        let tag_galley = painter.layout_no_wrap(
-                            item.category.clone(),
-                            FontId::proportional(10.0),
-                            theme.fg_muted,
-                        );
-                        let tag_w = tag_galley.size().x + 10.0;
-                        let tag_rect = Rect::from_min_size(
-                            Pos2::new(right_x - tag_w, rect.center().y - 8.0),
-                            Vec2::new(tag_w, 16.0),
-                        );
-                        painter.rect_filled(tag_rect, CornerRadius::same(2), theme.bg_panel);
-                        painter.rect_stroke(
-                            tag_rect,
-                            CornerRadius::same(2),
-                            Stroke::new(1.0, theme.border),
-                            StrokeKind::Inside,
-                        );
-                        painter.galley_with_override_text_color(
-                            Pos2::new(
-                                tag_rect.center().x - tag_galley.size().x / 2.0,
-                                tag_rect.center().y - tag_galley.size().y / 2.0,
-                            ),
-                            tag_galley,
-                            theme.fg_muted,
-                        );
+                                let icon_rect = Rect::from_min_size(
+                                    Pos2::new(rect.left() + 14.0, rect.center().y - 8.5),
+                                    Vec2::splat(17.0),
+                                );
+                                atlas.paint_colored(
+                                    painter,
+                                    item.icon,
+                                    icon_rect,
+                                    if selected {
+                                        theme.accent
+                                    } else {
+                                        theme.fg_muted
+                                    },
+                                );
 
-                        let title_left = icon_rect.right() + 8.0;
-                        let title_right = (tag_rect.left() - 8.0).max(title_left + 12.0);
-                        let title_galley = painter.layout_no_wrap(
-                            item.label.clone(),
-                            FontId::proportional(12.5),
-                            theme.fg_primary,
-                        );
-                        let title_clip = Rect::from_min_max(
-                            Pos2::new(title_left, rect.top()),
-                            Pos2::new(title_right, rect.bottom()),
-                        )
-                        .intersect(painter.clip_rect());
-                        painter.with_clip_rect(title_clip).galley_with_override_text_color(
-                            Pos2::new(
-                                title_left,
-                                rect.center().y - title_galley.size().y / 2.0,
-                            ),
-                            title_galley,
-                            if selected {
-                                theme.fg_primary
-                            } else {
-                                theme.fg_primary.gamma_multiply(0.9)
-                            },
-                        );
+                                let mut right_x = rect.right() - 12.0;
+                                if let Some(shortcut) = item.shortcut {
+                                    let key_galley = painter.layout_no_wrap(
+                                        shortcut.to_string(),
+                                        FontId::monospace(10.5),
+                                        theme.fg_primary,
+                                    );
+                                    let key_w = key_galley.size().x + 14.0;
+                                    let key_rect = Rect::from_min_size(
+                                        Pos2::new(right_x - key_w, rect.center().y - 10.0),
+                                        Vec2::new(key_w, 20.0),
+                                    );
+                                    painter.rect_filled(
+                                        key_rect,
+                                        CornerRadius::same(6),
+                                        theme.bg_rail,
+                                    );
+                                    painter.rect_stroke(
+                                        key_rect,
+                                        CornerRadius::same(6),
+                                        Stroke::new(1.0, theme.border),
+                                        StrokeKind::Inside,
+                                    );
+                                    painter.galley_with_override_text_color(
+                                        Pos2::new(
+                                            (key_rect.center().x - key_galley.size().x * 0.5)
+                                                .round(),
+                                            (key_rect.center().y - key_galley.size().y * 0.5)
+                                                .round(),
+                                        ),
+                                        key_galley,
+                                        theme.fg_muted,
+                                    );
+                                    right_x = key_rect.left() - 10.0;
+                                }
 
-                        let response = response.on_hover_cursor(CursorIcon::PointingHand);
-                        if moved && selected {
-                            response.scroll_to_me(Some(egui::Align::Center));
-                        }
-                        if response.clicked() {
-                            clicked_action = Some(item.action.clone());
-                        }
-                    }
+                                let tag_galley = painter.layout_no_wrap(
+                                    item.category.clone(),
+                                    FontId::proportional(10.0),
+                                    theme.fg_muted,
+                                );
+                                let tag_left = right_x - tag_galley.size().x;
+                                painter.galley_with_override_text_color(
+                                    Pos2::new(
+                                        tag_left.round(),
+                                        (rect.center().y - tag_galley.size().y * 0.5).round(),
+                                    ),
+                                    tag_galley,
+                                    theme.fg_muted.gamma_multiply(0.9),
+                                );
+                                right_x = tag_left - 12.0;
+
+                                let title_left = icon_rect.right() + 11.0;
+                                let title_right =
+                                    (right_x).max(title_left + 24.0);
+                                let title_galley = painter.layout_no_wrap(
+                                    item.label.clone(),
+                                    FontId::proportional(13.0),
+                                    theme.fg_primary,
+                                );
+                                let title_clip = Rect::from_min_max(
+                                    Pos2::new(title_left, rect.top()),
+                                    Pos2::new(title_right, rect.bottom()),
+                                )
+                                .intersect(painter.clip_rect());
+                                painter.with_clip_rect(title_clip).galley_with_override_text_color(
+                                    Pos2::new(
+                                        title_left.round(),
+                                        (rect.center().y - title_galley.size().y * 0.5).round(),
+                                    ),
+                                    title_galley,
+                                    theme.fg_primary,
+                                );
+
+                                let response = response.on_hover_cursor(CursorIcon::PointingHand);
+                                if moved && selected {
+                                    response.scroll_to_me(Some(egui::Align::Center));
+                                }
+                                if response.clicked() {
+                                    clicked_action = Some(item.action.clone());
+                                }
+                            }
+                        });
                 });
 
             if let Some(action) = clicked_action {
@@ -563,15 +1174,29 @@ pub fn render_command_palette(
             ui.separator();
             egui::Frame::NONE
                 .fill(theme.bg_panel)
-                .inner_margin(egui::Margin::symmetric(8, 4))
-                .corner_radius(CornerRadius::same(2))
+                .inner_margin(egui::Margin::symmetric(16, 9))
+                .corner_radius(CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    sw: 16,
+                    se: 16,
+                })
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    ui.label(
-                        RichText::new("↑↓ Navigate · Enter Run · Esc Close")
-                            .size(10.5)
-                            .color(theme.fg_muted),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("↑↓ Navigate   ↵ Open   esc Close")
+                                .size(10.5)
+                                .color(theme.fg_muted),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{} results", filtered.len()))
+                                    .size(10.5)
+                                    .color(theme.fg_muted),
+                            );
+                        });
+                    });
                 });
         });
 }
@@ -879,151 +1504,405 @@ pub fn render_settings_modal(
     if !modal.open {
         return;
     }
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        modal.open = false;
+        modal.port_buf.clear();
+        return;
+    }
 
     let settings = manager.settings();
     if modal.port_buf.is_empty() {
         modal.port_buf = settings.agent_port.to_string();
     }
     let current_theme = AppTheme::from_name(settings.theme);
+    let frame = egui::Frame::new()
+        .fill(current_theme.bg_surface)
+        .stroke(Stroke::new(1.0, current_theme.border))
+        .corner_radius(CornerRadius::same(16))
+        .shadow(egui::Shadow {
+            offset: [0, 18],
+            blur: 44,
+            spread: 0,
+            color: Color32::from_black_alpha(if current_theme.is_dark_ui { 145 } else { 52 }),
+        })
+        .inner_margin(egui::Margin::ZERO);
 
     egui::Window::new("Settings")
+        .title_bar(false)
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-        .fixed_size(Vec2::new(456.0, 592.0))
+        .fixed_size(Vec2::new(540.0, 730.0))
+        .frame(frame)
         .show(ctx, |ui| {
-            ui.spacing_mut().item_spacing.y = 6.0;
+            let mut close_now = false;
 
-            section_heading(ui, "Appearance", &current_theme);
-            ui.label(
-                RichText::new("Color Palette")
-                    .size(11.0)
-                    .color(current_theme.fg_muted),
-            );
-            egui::ScrollArea::vertical()
-                .id_salt("ams_settings_theme_scroll")
-                .max_height(152.0)
+            // Header
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(22, 15))
                 .show(ui, |ui| {
-                    egui::Grid::new("ams_settings_theme_grid")
-                        .num_columns(2)
-                        .spacing([8.0, 8.0])
-                        .show(ui, |ui| {
-                            for (i, th) in ThemeName::ALL.into_iter().enumerate() {
-                                let selected = settings.theme == th;
-                                if theme_swatch_card(ui, th, selected, &current_theme).clicked() {
-                                    actions.push(AppAction::SwitchTheme(th));
-                                }
-                                if i % 2 == 1 {
-                                    ui.end_row();
-                                }
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                        atlas.paint_colored(
+                            ui.painter(),
+                            PixelIcon::Settings,
+                            icon_rect,
+                            current_theme.accent,
+                        );
+                        ui.add_space(4.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.label(
+                                RichText::new("Settings")
+                                    .size(17.0)
+                                    .color(current_theme.fg_primary),
+                            );
+                            ui.label(
+                                RichText::new("Make ams-term yours")
+                                    .size(11.0)
+                                    .color(current_theme.fg_muted),
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icon_button(
+                                ui,
+                                atlas,
+                                PixelIcon::Close,
+                                13.0,
+                                "Close settings",
+                            )
+                            .clicked()
+                            {
+                                close_now = true;
                             }
                         });
+                    });
                 });
+            ui.separator();
 
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new("Icon Pack")
-                    .size(11.0)
-                    .color(current_theme.fg_muted),
-            );
-            egui::ScrollArea::vertical()
-                .id_salt("ams_settings_icon_pack_scroll")
-                .max_height(150.0)
+            // Scrollable content
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(22, 12))
                 .show(ui, |ui| {
-                    egui::Grid::new("ams_settings_icon_pack_grid")
-                        .num_columns(2)
-                        .spacing([8.0, 6.0])
+                    style_modal_scrollbars(ui, &current_theme);
+                    egui::ScrollArea::vertical()
+                        .id_salt("ams_settings_content")
+                        .max_height(566.0)
+                        .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            for (i, pack) in IconPack::ALL.into_iter().enumerate() {
-                                let selected = settings.icon_pack == pack;
-                                if icon_pack_card(ui, pack, selected, &current_theme, atlas)
-                                    .clicked()
-                                {
-                                    actions.push(AppAction::SwitchIconPack(pack));
-                                }
-                                if i % 2 == 1 {
-                                    ui.end_row();
-                                }
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            let card_w = ((ui.available_width() - 10.0) * 0.5).floor();
+
+                            section_heading(ui, "Appearance", &current_theme);
+                            ui.label(
+                                RichText::new("Theme")
+                                    .size(11.0)
+                                    .color(current_theme.fg_muted),
+                            );
+                            egui::Grid::new("ams_settings_theme_grid")
+                                .num_columns(2)
+                                .spacing([10.0, 8.0])
+                                .show(ui, |ui| {
+                                    for (i, th) in ThemeName::ALL.into_iter().enumerate() {
+                                        let selected = settings.theme == th;
+                                        if theme_swatch_card(
+                                            ui,
+                                            th,
+                                            selected,
+                                            card_w,
+                                            &current_theme,
+                                        )
+                                        .clicked()
+                                        {
+                                            actions.push(AppAction::SwitchTheme(th));
+                                        }
+                                        if i % 2 == 1 {
+                                            ui.end_row();
+                                        }
+                                    }
+                                });
+
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Icon style")
+                                    .size(11.0)
+                                    .color(current_theme.fg_muted),
+                            );
+                            egui::Grid::new("ams_settings_icon_pack_grid")
+                                .num_columns(2)
+                                .spacing([10.0, 6.0])
+                                .show(ui, |ui| {
+                                    for (i, pack) in IconPack::ALL.into_iter().enumerate() {
+                                        let selected = settings.icon_pack == pack;
+                                        if icon_pack_card(
+                                            ui,
+                                            pack,
+                                            selected,
+                                            card_w,
+                                            &current_theme,
+                                            atlas,
+                                        )
+                                        .clicked()
+                                        {
+                                            actions.push(AppAction::SwitchIconPack(pack));
+                                        }
+                                        if i % 2 == 1 {
+                                            ui.end_row();
+                                        }
+                                    }
+                                });
+
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Terminal font size")
+                                        .size(12.5)
+                                        .color(current_theme.fg_primary),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if mini_button(ui, "+", 26.0, false, &current_theme)
+                                            .clicked()
+                                        {
+                                            actions.push(AppAction::AdjustFontSize(1.0));
+                                        }
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{:.0} pt",
+                                                settings.font_size
+                                            ))
+                                            .size(12.0)
+                                            .monospace()
+                                            .color(current_theme.fg_primary),
+                                        );
+                                        if mini_button(ui, "−", 26.0, false, &current_theme)
+                                            .clicked()
+                                        {
+                                            actions.push(AppAction::AdjustFontSize(-1.0));
+                                        }
+                                    },
+                                );
+                            });
+
+                            ui.add_space(4.0);
+                            ui.separator();
+                            section_heading(ui, "Terminal behavior", &current_theme);
+
+                            if let Some(v) = settings_toggle_row(
+                                ui,
+                                "Right-click pastes clipboard",
+                                Some("Hold Shift while right-clicking for the context menu."),
+                                settings.right_click_paste,
+                                &current_theme,
+                            ) {
+                                manager.update_settings(|s| s.right_click_paste = v);
                             }
+
+                            if let Some(v) = settings_toggle_row(
+                                ui,
+                                "Copy on selection",
+                                Some("Automatically copy highlighted terminal text."),
+                                settings.copy_on_select,
+                                &current_theme,
+                            ) {
+                                manager.update_settings(|s| s.copy_on_select = v);
+                            }
+
+                            if let Some(v) = settings_toggle_row(
+                                ui,
+                                "SFTP follows terminal folder",
+                                Some("Keep the remote file browser in sync with the shell's directory."),
+                                settings.sftp_follow_terminal,
+                                &current_theme,
+                            ) {
+                                actions.push(AppAction::SetSftpFollowTerminal(v));
+                            }
+
+                            ui.add_space(4.0);
+                            ui.separator();
+                            section_heading(ui, "AI agent server", &current_theme);
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    ui.label(
+                                        RichText::new("Preferred port")
+                                            .size(12.5)
+                                            .color(current_theme.fg_primary),
+                                    );
+                                    ui.label(
+                                        RichText::new("Applied on next launch · default 7878")
+                                            .size(10.5)
+                                            .color(current_theme.fg_muted),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("Apply").size(12.0),
+                                                )
+                                                .min_size(Vec2::new(64.0, 28.0)),
+                                            )
+                                            .clicked()
+                                            && let Ok(p) =
+                                                modal.port_buf.trim().parse::<u16>()
+                                        {
+                                            manager.update_settings(|s| s.agent_port = p);
+                                        }
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut modal.port_buf)
+                                                .desired_width(68.0)
+                                                .font(FontId::monospace(12.5)),
+                                        );
+                                    },
+                                );
+                            });
                         });
                 });
-
-            ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                ui.label(format!("Font Size: {:.0} pt", settings.font_size));
-                if mini_button(ui, "-", 22.0, false, &current_theme).clicked() {
-                    actions.push(AppAction::AdjustFontSize(-1.0));
-                }
-                if mini_button(ui, "+", 22.0, false, &current_theme).clicked() {
-                    actions.push(AppAction::AdjustFontSize(1.0));
-                }
-            });
-
-            ui.add_space(2.0);
             ui.separator();
-            section_heading(ui, "Terminal Behavior", &current_theme);
 
-            let mut compact = settings.compact_toolbar;
-            if ui
-                .checkbox(&mut compact, "Compact toolbar (single-row icon + label)")
-                .changed()
-            {
-                actions.push(AppAction::SetCompactToolbar(compact));
-            }
+            // Footer
+            egui::Frame::new()
+                .fill(current_theme.bg_panel)
+                .inner_margin(egui::Margin::symmetric(22, 12))
+                .corner_radius(CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    sw: 16,
+                    se: 16,
+                })
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Changes are saved automatically")
+                                .size(10.5)
+                                .color(current_theme.fg_muted),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if modal_done_button(ui, "Done", &current_theme) {
+                                close_now = true;
+                            }
+                        });
+                    });
+                });
 
-            let mut right_paste = settings.right_click_paste;
-            if ui
-                .checkbox(
-                    &mut right_paste,
-                    "Right-click pastes clipboard (use Shift+Right-click for menu)",
-                )
-                .changed()
-            {
-                manager.update_settings(|s| s.right_click_paste = right_paste);
-            }
-
-            let mut copy_sel = settings.copy_on_select;
-            if ui
-                .checkbox(&mut copy_sel, "Copy selection automatically")
-                .changed()
-            {
-                manager.update_settings(|s| s.copy_on_select = copy_sel);
-            }
-
-            let mut follow_sftp = settings.sftp_follow_terminal;
-            if ui
-                .checkbox(&mut follow_sftp, "SFTP follows active terminal folder")
-                .changed()
-            {
-                actions.push(AppAction::SetSftpFollowTerminal(follow_sftp));
-            }
-
-            ui.add_space(2.0);
-            ui.separator();
-            section_heading(ui, "AI Agent Server", &current_theme);
-            ui.horizontal(|ui| {
-                ui.label("Preferred Port (restart to rebind):");
-                ui.add(egui::TextEdit::singleline(&mut modal.port_buf).desired_width(70.0));
-                if ui.button("Apply").clicked()
-                    && let Ok(p) = modal.port_buf.trim().parse::<u16>()
-                {
-                    manager.update_settings(|s| s.agent_port = p);
-                }
-            });
-
-            ui.add_space(6.0);
-            if ui.button("Close").clicked() {
+            if close_now {
                 modal.open = false;
                 modal.port_buf.clear();
             }
         });
 }
 
+fn modal_done_button(ui: &mut Ui, label: &str, theme: &AppTheme) -> bool {
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(82.0, 30.0), Sense::click());
+    let hovered = response.hovered();
+    let fill = if hovered {
+        theme.accent.gamma_multiply(0.92)
+    } else {
+        theme.accent
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(8), fill);
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(12.5),
+        theme.on_accent(),
+    );
+    response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .clicked()
+}
+
+fn settings_toggle_row(
+    ui: &mut Ui,
+    title: &str,
+    desc: Option<&str>,
+    value: bool,
+    theme: &AppTheme,
+) -> Option<bool> {
+    let height = if desc.is_some() { 44.0 } else { 34.0 };
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let hovered = response.hovered();
+    let painter = ui.painter();
+    if hovered {
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(10),
+            theme.bg_hover.gamma_multiply(0.5),
+        );
+    }
+    painter.text(
+        Pos2::new(rect.left() + 10.0, rect.top() + 15.0),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(12.5),
+        theme.fg_primary,
+    );
+    if let Some(desc) = desc {
+        painter.text(
+            Pos2::new(rect.left() + 10.0, rect.top() + 31.0),
+            Align2::LEFT_CENTER,
+            desc,
+            FontId::proportional(10.5),
+            theme.fg_muted,
+        );
+    }
+    let sw = 38.0;
+    let sh = 22.0;
+    let track = Rect::from_min_size(
+        Pos2::new(rect.right() - 10.0 - sw, rect.center().y - sh * 0.5),
+        Vec2::new(sw, sh),
+    );
+    let track_fill = if value {
+        theme.accent
+    } else {
+        theme.bg_rail
+    };
+    painter.rect_filled(track, CornerRadius::same(11), track_fill);
+    painter.rect_stroke(
+        track,
+        CornerRadius::same(11),
+        Stroke::new(
+            1.0,
+            if value {
+                theme.accent
+            } else {
+                theme.border
+            },
+        ),
+        StrokeKind::Inside,
+    );
+    let knob_x = if value {
+        track.right() - 11.0
+    } else {
+        track.left() + 11.0
+    };
+    painter.circle_filled(
+        Pos2::new(knob_x, track.center().y),
+        8.0,
+        Color32::WHITE,
+    );
+    response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .clicked()
+        .then_some(!value)
+}
+
 fn section_heading(ui: &mut Ui, title: &str, theme: &AppTheme) {
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(Vec2::new(3.0, 12.0), Sense::hover());
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(1), theme.accent);
+            .rect_filled(rect, CornerRadius::same(8), theme.accent);
         ui.label(
             RichText::new(title)
                 .size(12.5)
@@ -1050,7 +1929,7 @@ fn paint_selectable_card_chrome(
     } else {
         current_theme.bg_panel
     };
-    painter.rect_filled(rect, CornerRadius::same(3), fill);
+    painter.rect_filled(rect, CornerRadius::same(10), fill);
     let stroke_color = if selected || hovered {
         current_theme.accent
     } else {
@@ -1058,7 +1937,7 @@ fn paint_selectable_card_chrome(
     };
     painter.rect_stroke(
         rect,
-        CornerRadius::same(3),
+        CornerRadius::same(10),
         Stroke::new(if selected { 1.5 } else { 1.0 }, stroke_color),
         StrokeKind::Inside,
     );
@@ -1067,7 +1946,7 @@ fn paint_selectable_card_chrome(
             Pos2::new(rect.left() + 1.0, rect.top() + 1.0),
             Vec2::new(2.0, rect.height() - 2.0),
         );
-        painter.rect_filled(stripe, CornerRadius::same(1), current_theme.accent);
+        painter.rect_filled(stripe, CornerRadius::same(8), current_theme.accent);
     }
     (rect, response)
 }
@@ -1076,25 +1955,26 @@ fn theme_swatch_card(
     ui: &mut Ui,
     th: ThemeName,
     selected: bool,
+    width: f32,
     current_theme: &AppTheme,
 ) -> Response {
     let (rect, response) =
-        paint_selectable_card_chrome(ui, Vec2::new(200.0, 34.0), selected, current_theme);
+        paint_selectable_card_chrome(ui, Vec2::new(width, 38.0), selected, current_theme);
     let painter = ui.painter();
 
     let preview = AppTheme::from_name(th);
     let swatch_size = 10.0;
-    let swatch_gap = 3.0;
-    let mut swatch_x = rect.left() + 11.0;
+    let swatch_gap = 4.0;
+    let mut swatch_x = rect.left() + 13.0;
     for color in [preview.bg_ribbon, preview.bg_terminal, preview.accent] {
         let swatch_rect = Rect::from_min_size(
             Pos2::new(swatch_x, rect.center().y - swatch_size / 2.0),
             Vec2::splat(swatch_size),
         );
-        painter.rect_filled(swatch_rect, CornerRadius::same(1), color);
+        painter.rect_filled(swatch_rect, CornerRadius::same(8), color);
         painter.rect_stroke(
             swatch_rect,
-            CornerRadius::same(1),
+            CornerRadius::same(8),
             Stroke::new(1.0, current_theme.border),
             StrokeKind::Inside,
         );
@@ -1102,10 +1982,10 @@ fn theme_swatch_card(
     }
 
     painter.text(
-        Pos2::new(swatch_x + 5.0, rect.center().y),
+        Pos2::new(swatch_x + 6.0, rect.center().y),
         Align2::LEFT_CENTER,
         th.label(),
-        FontId::proportional(11.5),
+        FontId::proportional(12.0),
         if selected {
             current_theme.fg_primary
         } else {
@@ -1120,18 +2000,19 @@ fn icon_pack_card(
     ui: &mut Ui,
     pack: IconPack,
     selected: bool,
+    width: f32,
     current_theme: &AppTheme,
     atlas: &PixelIconAtlas,
 ) -> Response {
     let (rect, response) =
-        paint_selectable_card_chrome(ui, Vec2::new(200.0, 46.0), selected, current_theme);
+        paint_selectable_card_chrome(ui, Vec2::new(width, 52.0), selected, current_theme);
     let painter = ui.painter();
 
     painter.text(
-        Pos2::new(rect.left() + 10.0, rect.top() + 11.0),
+        Pos2::new(rect.left() + 13.0, rect.top() + 15.0),
         Align2::LEFT_CENTER,
         pack.label(),
-        FontId::proportional(11.5),
+        FontId::proportional(12.0),
         if selected {
             current_theme.fg_primary
         } else {
@@ -1139,24 +2020,25 @@ fn icon_pack_card(
         },
     );
 
+    let strip_w = (width - 26.0).min(122.0);
     let strip_rect = Rect::from_min_size(
-        Pos2::new(rect.left() + 9.0, rect.top() + 20.0),
-        Vec2::new(100.0, 21.0),
+        Pos2::new(rect.left() + 12.0, rect.top() + 25.0),
+        Vec2::new(strip_w, 22.0),
     );
-    painter.rect_filled(strip_rect, CornerRadius::same(2), current_theme.bg_ribbon);
+    painter.rect_filled(strip_rect, CornerRadius::same(7), current_theme.bg_ribbon);
     painter.rect_stroke(
         strip_rect,
-        CornerRadius::same(2),
+        CornerRadius::same(7),
         Stroke::new(1.0, current_theme.border),
         StrokeKind::Inside,
     );
 
-    let mut ix = strip_rect.left() + 6.0;
+    let mut ix = strip_rect.left() + 8.0;
     let iy = strip_rect.center().y - 8.0;
     for &icon in &PixelIconAtlas::PREVIEW_ICONS {
         let icon_rect = Rect::from_min_size(Pos2::new(ix, iy), Vec2::splat(16.0));
         atlas.paint_preview(painter, pack, icon, icon_rect);
-        ix += 22.0;
+        ix += 26.0;
     }
 
     response.on_hover_cursor(CursorIcon::PointingHand)
@@ -1183,10 +2065,10 @@ fn mini_button(ui: &mut Ui, label: &str, width: f32, active: bool, theme: &AppTh
         theme.fg_primary
     };
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(2), fill);
+    painter.rect_filled(rect, CornerRadius::same(7), fill);
     painter.rect_stroke(
         rect,
-        CornerRadius::same(2),
+        CornerRadius::same(7),
         Stroke::new(1.0, stroke_color),
         StrokeKind::Inside,
     );
@@ -1221,10 +2103,10 @@ fn favorite_toggle_button(
         theme.border
     };
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(2), fill);
+    painter.rect_filled(rect, CornerRadius::same(7), fill);
     painter.rect_stroke(
         rect,
-        CornerRadius::same(2),
+        CornerRadius::same(7),
         Stroke::new(1.0, stroke_color),
         StrokeKind::Inside,
     );
@@ -1338,27 +2220,54 @@ pub fn render_search_overlay(
         return;
     }
 
-    let overlay_width = 380.0_f32.min((terminal_rect.width() - 16.0).max(220.0));
+    let overlay_width = 436.0_f32.min((terminal_rect.width() - 24.0).max(260.0));
     let box_rect = egui::Rect::from_min_size(
         egui::pos2(
-            terminal_rect.max.x - overlay_width - 8.0,
-            terminal_rect.min.y + 8.0,
+            terminal_rect.max.x - overlay_width - 14.0,
+            terminal_rect.min.y + 12.0,
         ),
-        Vec2::new(overlay_width, 38.0),
+        Vec2::new(overlay_width, 44.0),
     );
     ui.scope_builder(egui::UiBuilder::new().max_rect(box_rect), |ui| {
-        egui::Frame::window(ui.style())
-            .fill(theme.bg_panel)
-            .stroke(Stroke::new(1.0, theme.accent))
-            .corner_radius(CornerRadius::same(2))
-            .inner_margin(egui::Margin::symmetric(8, 6))
+        egui::Frame::new()
+            .fill(theme.bg_surface)
+            .stroke(Stroke::new(1.0, theme.accent.gamma_multiply(0.55)))
+            .corner_radius(CornerRadius::same(12))
+            .shadow(egui::Shadow {
+                offset: [0, 8],
+                blur: 24,
+                spread: 0,
+                color: Color32::from_black_alpha(if theme.is_dark_ui { 110 } else { 36 }),
+            })
+            .inner_margin(egui::Margin::symmetric(12, 8))
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                ui.horizontal(|ui| {
-                    let text_width = (ui.available_width() - 180.0).max(120.0);
+                ui.set_min_width(overlay_width - 26.0);
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.horizontal_centered(|ui| {
+                    // Magnifier glyph
+                    let (icon_rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                    let p = ui.painter();
+                    let c = Pos2::new(icon_rect.left() + 7.0, icon_rect.top() + 7.0);
+                    let st = Stroke::new(1.6, theme.fg_muted);
+                    p.circle_stroke(c, 4.7, st);
+                    p.line_segment(
+                        [
+                            Pos2::new(c.x + 3.4, c.y + 3.4),
+                            Pos2::new(icon_rect.left() + 15.0, icon_rect.top() + 15.0),
+                        ],
+                        st,
+                    );
+
+                    let controls_w = 196.0;
+                    let text_width = (ui.available_width() - controls_w).max(90.0);
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut search.query)
-                            .hint_text("Find in scrollback...")
+                            .frame(egui::Frame::NONE)
+                            .margin(egui::Margin::ZERO)
+                            .font(FontId::proportional(13.0))
+                            .text_color(theme.fg_primary)
+                            .hint_text("Find in scrollback…")
                             .desired_width(text_width),
                     );
                     let just_opened = search.just_opened;
@@ -1379,7 +2288,7 @@ pub fn render_search_overlay(
                     };
 
                     let mut refocus_query = false;
-                    if mini_button(ui, "Aa", 26.0, search.case_sensitive, theme).clicked() {
+                    if mini_button(ui, "Aa", 28.0, search.case_sensitive, theme).clicked() {
                         search.case_sensitive = !search.case_sensitive;
                         changed = true;
                         refocus_query = true;
@@ -1427,18 +2336,18 @@ pub fn render_search_overlay(
                             .color(count_color),
                     );
 
-                    if mini_button(ui, "↑", 22.0, false, theme).clicked() {
+                    if mini_button(ui, "↑", 26.0, false, theme).clicked() {
                         step_search_match(search, false, session);
                         refocus_query = true;
                     }
-                    if mini_button(ui, "↓", 22.0, false, theme).clicked() {
+                    if mini_button(ui, "↓", 26.0, false, theme).clicked() {
                         step_search_match(search, true, session);
                         refocus_query = true;
                     }
                     if refocus_query && search.open {
                         resp.request_focus();
                     }
-                    if mini_button(ui, "×", 22.0, false, theme).clicked() {
+                    if mini_button(ui, "×", 26.0, false, theme).clicked() {
                         search.open = false;
                         search.matches.clear();
                         search.active_idx = None;

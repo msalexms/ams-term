@@ -1,7 +1,7 @@
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::{Color, NamedColor};
 use ams_core::ThemeName;
-use egui::{Color32, CornerRadius, Stroke};
+use egui::{Color32, CornerRadius, FontId, Stroke};
 
 #[derive(Debug, Clone)]
 pub struct AppTheme {
@@ -14,7 +14,9 @@ pub struct AppTheme {
     pub bg_surface: Color32,
     pub bg_hover: Color32,
     pub bg_terminal: Color32,
+    #[allow(dead_code)]
     pub tab_active_bg: Color32,
+    #[allow(dead_code)]
     pub tab_inactive_bg: Color32,
     pub fg_primary: Color32,
     pub fg_muted: Color32,
@@ -34,6 +36,14 @@ pub struct AppTheme {
 impl AppTheme {
     pub fn from_name(name: ThemeName) -> Self {
         match name {
+            ThemeName::MonoIce => Self::mono_ice(),
+            ThemeName::SignalOrange => Self::signal_orange(),
+            ThemeName::AcidLime => Self::acid_lime(),
+            ThemeName::VioletNight => Self::violet_night(),
+            ThemeName::MintPhosphor => Self::mint_phosphor(),
+            ThemeName::AmberInstrument => Self::amber_instrument(),
+            ThemeName::SignalPaper => Self::signal_paper(),
+            ThemeName::CupertinoDark => Self::cupertino_dark(),
             ThemeName::MobaGraphite => Self::moba_graphite(),
             ThemeName::MobaClassic => Self::moba_classic(),
             ThemeName::CarbonMono => Self::carbon_mono(),
@@ -47,6 +57,217 @@ impl AppTheme {
             ThemeName::ObsidianCopper => Self::obsidian_copper(),
             ThemeName::AnomalyInk => Self::anomaly_ink(),
             ThemeName::CupertinoSilver => Self::cupertino_silver(),
+        }
+    }
+
+    /// Builds a dark "island" theme from the Signal palette tokens.
+    #[allow(clippy::too_many_arguments)]
+    fn signal_dark(
+        kind: ThemeName,
+        base: u32,
+        isle: u32,
+        isle2: u32,
+        scr: u32,
+        line: u32,
+        fg: u32,
+        muted: u32,
+        accent: u32,
+        ansi6: [u32; 6],
+    ) -> Self {
+        let c = |v: u32| Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
+        let lift = |col: Color32, t: f32| {
+            let m = |a: u8| (a as f32 + (255.0 - a as f32) * t).round() as u8;
+            Color32::from_rgb(m(col.r()), m(col.g()), m(col.b()))
+        };
+        let [red, grn, yel, blu, mag, cyn] = ansi6.map(c);
+        let acc = c(accent);
+        Self::from_spec(ThemeSpec {
+            kind,
+            is_dark_ui: true,
+            is_dark_term: true,
+            bg_ribbon: c(isle),
+            bg_rail: c(base),
+            bg_panel: c(isle),
+            bg_surface: c(isle2),
+            bg_hover: lift(c(isle2), 0.055),
+            bg_terminal: c(scr),
+            tab_active_bg: c(isle2),
+            tab_inactive_bg: c(isle),
+            fg_primary: c(fg),
+            fg_muted: c(muted),
+            term_fg: Color32::from_rgb(0xD9, 0xDA, 0xDE),
+            term_muted: lift(c(muted), 0.0),
+            accent: acc,
+            accent_secondary: cyn,
+            border: c(line),
+            status_ok: grn,
+            status_warn: yel,
+            status_err: red,
+            cursor_bg: acc,
+            selection_bg: Color32::from_rgba_unmultiplied(acc.r(), acc.g(), acc.b(), 70),
+            ansi: [
+                c(isle2),
+                red,
+                grn,
+                yel,
+                blu,
+                mag,
+                cyn,
+                Color32::from_rgb(0xD4, 0xD5, 0xD9),
+                c(muted),
+                lift(red, 0.16),
+                lift(grn, 0.16),
+                lift(yel, 0.16),
+                lift(blu, 0.16),
+                lift(mag, 0.16),
+                lift(cyn, 0.16),
+                Color32::WHITE,
+            ],
+        })
+    }
+
+    /// Default. No brand colour: white on graphite. Colour lives in the terminal.
+    pub fn mono_ice() -> Self {
+        Self::signal_dark(
+            ThemeName::MonoIce,
+            0x0A0A0A, 0x141414, 0x1E1E1E, 0x070707, 0x222222, 0xF2F2F2, 0x808080, 0xF2F2F2,
+            [0xF0615A, 0x6FCF97, 0xE8C068, 0x7AA6E8, 0xB79AE0, 0x6CC4D0],
+        )
+    }
+
+    /// Orange "signal" accent on neutral graphite.
+    pub fn signal_orange() -> Self {
+        Self::signal_dark(
+            ThemeName::SignalOrange,
+            0x0A0A0B, 0x141517, 0x1D1E21, 0x070708, 0x1F2022, 0xECECEE, 0x7C7D84, 0xFF6B2C,
+            [0xF0615A, 0x58C787, 0xF2B84B, 0x6AA4F5, 0xC792EA, 0x5CC8D6],
+        )
+    }
+
+    pub fn acid_lime() -> Self {
+        Self::signal_dark(
+            ThemeName::AcidLime,
+            0x0A0B09, 0x131411, 0x1C1E19, 0x070806, 0x1F211C, 0xEDEEE8, 0x7F8277, 0xC8F24A,
+            [0xFF7B72, 0x7EE787, 0xF2CC60, 0x79B8FF, 0xD2A8FF, 0x56D4DD],
+        )
+    }
+
+    pub fn violet_night() -> Self {
+        Self::signal_dark(
+            ThemeName::VioletNight,
+            0x09090E, 0x131319, 0x1C1C25, 0x06060A, 0x1F1F29, 0xEDEDF4, 0x7C7C8C, 0x8E80FF,
+            [0xFF7A8A, 0x5FD7A0, 0xF5C56B, 0x7AA2FF, 0xD69BFF, 0x6FD6E8],
+        )
+    }
+
+    pub fn mint_phosphor() -> Self {
+        Self::signal_dark(
+            ThemeName::MintPhosphor,
+            0x080C0B, 0x101514, 0x18201E, 0x050807, 0x1A2220, 0xE6EFEC, 0x788884, 0x35E0B0,
+            [0xF0766E, 0x4ADE80, 0xE8C75A, 0x6AAAE8, 0xBE9AE8, 0x4FD6D0],
+        )
+    }
+
+    pub fn amber_instrument() -> Self {
+        Self::signal_dark(
+            ThemeName::AmberInstrument,
+            0x0D0B08, 0x17140F, 0x211D16, 0x090806, 0x26221A, 0xF0EBE0, 0x8D8678, 0xFFB020,
+            [0xF2705F, 0x8DCB6A, 0xFFB020, 0x7FA6D8, 0xC99AD0, 0x6FC3B8],
+        )
+    }
+
+    /// Light sibling: warm paper chassis, the terminal stays a dark screen.
+    pub fn signal_paper() -> Self {
+        Self::from_spec(ThemeSpec {
+            kind: ThemeName::SignalPaper,
+            is_dark_ui: false,
+            is_dark_term: true,
+            bg_ribbon: Color32::from_rgb(0xEE, 0xED, 0xEA),
+            bg_rail: Color32::from_rgb(0xE6, 0xE5, 0xE1),
+            bg_panel: Color32::from_rgb(0xF3, 0xF2, 0xEF),
+            bg_surface: Color32::from_rgb(0xFF, 0xFF, 0xFE),
+            bg_hover: Color32::from_rgb(0xE4, 0xE3, 0xDE),
+            bg_terminal: Color32::from_rgb(0x0D, 0x0E, 0x10),
+            tab_active_bg: Color32::from_rgb(0xFF, 0xFF, 0xFE),
+            tab_inactive_bg: Color32::from_rgb(0xEE, 0xED, 0xEA),
+            fg_primary: Color32::from_rgb(0x17, 0x18, 0x1A),
+            fg_muted: Color32::from_rgb(0x6C, 0x6D, 0x73),
+            term_fg: Color32::from_rgb(0xDD, 0xDE, 0xE2),
+            term_muted: Color32::from_rgb(0x7A, 0x7B, 0x82),
+            accent: Color32::from_rgb(0xE8, 0x55, 0x14),
+            accent_secondary: Color32::from_rgb(0x2F, 0x7F, 0x74),
+            border: Color32::from_rgb(0xD8, 0xD7, 0xD2),
+            status_ok: Color32::from_rgb(0x1F, 0x8A, 0x4C),
+            status_warn: Color32::from_rgb(0xB9, 0x72, 0x0C),
+            status_err: Color32::from_rgb(0xC9, 0x3A, 0x33),
+            cursor_bg: Color32::from_rgb(0xFF, 0x6B, 0x2C),
+            selection_bg: Color32::from_rgba_unmultiplied(0xFF, 0x6B, 0x2C, 78),
+            ansi: [
+                Color32::from_rgb(0x1A, 0x1B, 0x1E),
+                Color32::from_rgb(0xF0, 0x61, 0x5A),
+                Color32::from_rgb(0x58, 0xC7, 0x87),
+                Color32::from_rgb(0xF2, 0xB8, 0x4B),
+                Color32::from_rgb(0x6A, 0xA4, 0xF5),
+                Color32::from_rgb(0xC7, 0x92, 0xEA),
+                Color32::from_rgb(0x5C, 0xC8, 0xD6),
+                Color32::from_rgb(0xD4, 0xD5, 0xD9),
+                Color32::from_rgb(0x5A, 0x5B, 0x62),
+                Color32::from_rgb(0xFF, 0x7B, 0x72),
+                Color32::from_rgb(0x7B, 0xE0, 0xA0),
+                Color32::from_rgb(0xFF, 0xD0, 0x70),
+                Color32::from_rgb(0x8D, 0xBB, 0xFF),
+                Color32::from_rgb(0xDD, 0xA9, 0xFF),
+                Color32::from_rgb(0x84, 0xDC, 0xE8),
+                Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            ],
+        })
+    }
+
+    /// Cupertino Dark theme: layered graphite, crisp hairlines,
+    /// SF-blue accent and generous calm contrast.
+    pub fn cupertino_dark() -> Self {
+        Self {
+            kind: ThemeName::CupertinoDark,
+            is_dark_ui: true,
+            is_dark_term: true,
+            bg_ribbon: Color32::from_rgb(0x16, 0x18, 0x1D),
+            bg_rail: Color32::from_rgb(0x0F, 0x11, 0x15),
+            bg_panel: Color32::from_rgb(0x14, 0x16, 0x1B),
+            bg_surface: Color32::from_rgb(0x1F, 0x23, 0x2C),
+            bg_hover: Color32::from_rgb(0x2A, 0x2F, 0x3A),
+            bg_terminal: Color32::from_rgb(0x0B, 0x0D, 0x11),
+            tab_active_bg: Color32::from_rgb(0x1F, 0x23, 0x2C),
+            tab_inactive_bg: Color32::from_rgb(0x14, 0x16, 0x1B),
+            fg_primary: Color32::from_rgb(0xF2, 0xF4, 0xF8),
+            fg_muted: Color32::from_rgb(0x8E, 0x97, 0xA8),
+            term_fg: Color32::from_rgb(0xE6, 0xE9, 0xEF),
+            term_muted: Color32::from_rgb(0x7D, 0x86, 0x97),
+            accent: Color32::from_rgb(0x4C, 0x9A, 0xFF),
+            accent_secondary: Color32::from_rgb(0x30, 0xD1, 0x58),
+            border: Color32::from_rgb(0x2A, 0x30, 0x3B),
+            status_ok: Color32::from_rgb(0x32, 0xD7, 0x4B),
+            status_warn: Color32::from_rgb(0xFF, 0xD6, 0x0A),
+            status_err: Color32::from_rgb(0xFF, 0x45, 0x3A),
+            cursor_bg: Color32::from_rgb(0x4C, 0x9A, 0xFF),
+            selection_bg: Color32::from_rgba_unmultiplied(0x4C, 0x9A, 0xFF, 96),
+            ansi: [
+                Color32::from_rgb(0x1E, 0x21, 0x28),
+                Color32::from_rgb(0xFF, 0x69, 0x61),
+                Color32::from_rgb(0x4C, 0xD9, 0x64),
+                Color32::from_rgb(0xFF, 0xD6, 0x0A),
+                Color32::from_rgb(0x5A, 0xA7, 0xFF),
+                Color32::from_rgb(0xC7, 0x92, 0xEA),
+                Color32::from_rgb(0x5A, 0xC8, 0xFA),
+                Color32::from_rgb(0xD8, 0xDE, 0xE9),
+                Color32::from_rgb(0x6B, 0x73, 0x85),
+                Color32::from_rgb(0xFF, 0x7B, 0x72),
+                Color32::from_rgb(0x6E, 0xE7, 0x87),
+                Color32::from_rgb(0xFF, 0xE4, 0x5C),
+                Color32::from_rgb(0x82, 0xB8, 0xFF),
+                Color32::from_rgb(0xD9, 0xA8, 0xFF),
+                Color32::from_rgb(0x7B, 0xDC, 0xFA),
+                Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            ],
         }
     }
 
@@ -207,45 +428,109 @@ impl AppTheme {
         ]
     }
 
+    /// Readable ink for text/icons painted on top of an accent-filled surface.
+    pub fn on_accent(&self) -> Color32 {
+        let a = self.accent;
+        let lum = 0.2126 * a.r() as f32 + 0.7152 * a.g() as f32 + 0.0722 * a.b() as f32;
+        if lum > 150.0 {
+            Color32::from_rgb(0x0E, 0x0E, 0x10)
+        } else {
+            Color32::WHITE
+        }
+    }
+
     pub fn apply_egui_visuals(&self, ctx: &egui::Context) {
         let mut visuals = if self.is_dark_ui {
             egui::Visuals::dark()
         } else {
             egui::Visuals::light()
         };
-        let cr = CornerRadius::same(2);
+        let cr = CornerRadius::same(6);
+        let shadow_alpha = if self.is_dark_ui { 110 } else { 38 };
         visuals.panel_fill = self.bg_panel;
-        visuals.window_fill = self.bg_ribbon;
+        visuals.window_fill = self.bg_surface;
         visuals.faint_bg_color = self.bg_surface;
         visuals.extreme_bg_color = self.bg_surface;
+        visuals.hyperlink_color = self.accent;
         visuals.override_text_color = Some(self.fg_primary);
-        visuals.selection.bg_fill = self.accent.gamma_multiply(0.28);
+        visuals.selection.bg_fill = self.accent.gamma_multiply(0.30);
         visuals.selection.stroke = Stroke::new(1.0, self.accent);
-        visuals.window_corner_radius = CornerRadius::same(3);
-        visuals.menu_corner_radius = CornerRadius::same(2);
+        visuals.window_corner_radius = CornerRadius::same(12);
+        visuals.menu_corner_radius = CornerRadius::same(10);
+        visuals.window_stroke = Stroke::new(1.0, self.border);
+        visuals.window_shadow = egui::Shadow {
+            offset: [0, 14],
+            blur: 36,
+            spread: 0,
+            color: Color32::from_black_alpha(shadow_alpha),
+        };
+        visuals.popup_shadow = egui::Shadow {
+            offset: [0, 8],
+            blur: 24,
+            spread: 0,
+            color: Color32::from_black_alpha(shadow_alpha.saturating_sub(24)),
+        };
 
         visuals.widgets.noninteractive.bg_fill = self.bg_panel;
+        visuals.widgets.noninteractive.weak_bg_fill = self.bg_panel;
         visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, self.border);
         visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, self.fg_primary);
         visuals.widgets.noninteractive.corner_radius = cr;
 
         visuals.widgets.inactive.bg_fill = self.bg_surface;
+        visuals.widgets.inactive.weak_bg_fill = self.bg_surface;
         visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, self.border);
         visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, self.fg_primary);
         visuals.widgets.inactive.corner_radius = cr;
 
         visuals.widgets.hovered.bg_fill = self.bg_hover;
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, self.accent);
+        visuals.widgets.hovered.weak_bg_fill = self.bg_hover;
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, self.border.gamma_multiply(1.6));
         visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, self.fg_primary);
         visuals.widgets.hovered.corner_radius = cr;
 
-        visuals.widgets.active.bg_fill = self.accent.gamma_multiply(0.26);
+        visuals.widgets.active.bg_fill = self.accent.gamma_multiply(0.24);
+        visuals.widgets.active.weak_bg_fill = self.accent.gamma_multiply(0.24);
         visuals.widgets.active.bg_stroke = Stroke::new(1.0, self.accent);
         visuals.widgets.active.fg_stroke = Stroke::new(1.0, self.fg_primary);
         visuals.widgets.active.corner_radius = cr;
 
-        visuals.window_stroke = Stroke::new(1.0, self.border);
+        visuals.widgets.open.bg_fill = self.bg_hover;
+        visuals.widgets.open.weak_bg_fill = self.bg_hover;
+        visuals.widgets.open.bg_stroke = Stroke::new(1.0, self.border.gamma_multiply(1.6));
+        visuals.widgets.open.fg_stroke = Stroke::new(1.0, self.fg_primary);
+        visuals.widgets.open.corner_radius = cr;
+
         ctx.set_visuals(visuals);
+        ctx.all_styles_mut(|style| {
+            style.spacing.item_spacing = egui::Vec2::new(8.0, 6.0);
+            style.spacing.button_padding = egui::Vec2::new(10.0, 5.0);
+            style.spacing.interact_size.y = 26.0;
+            style.spacing.window_margin = egui::Margin::same(16);
+            style.spacing.menu_margin = egui::Margin::same(8);
+            style.spacing.scroll = egui::style::ScrollStyle::floating();
+            style.spacing.scroll.bar_width = 8.0;
+            style.text_styles.insert(
+                egui::TextStyle::Body,
+                FontId::proportional(13.0),
+            );
+            style.text_styles.insert(
+                egui::TextStyle::Button,
+                FontId::proportional(12.5),
+            );
+            style.text_styles.insert(
+                egui::TextStyle::Small,
+                FontId::proportional(11.0),
+            );
+            style.text_styles.insert(
+                egui::TextStyle::Heading,
+                FontId::proportional(18.0),
+            );
+            style.text_styles.insert(
+                egui::TextStyle::Monospace,
+                FontId::monospace(13.0),
+            );
+        });
     }
 
     pub fn resolve_color(&self, color: Color) -> Color32 {
@@ -696,31 +981,31 @@ impl AppTheme {
         })
     }
 
-    fn cupertino_silver() -> Self {
+    pub fn cupertino_silver() -> Self {
         Self::from_spec(ThemeSpec {
             kind: ThemeName::CupertinoSilver,
             is_dark_ui: false,
             is_dark_term: true,
-            bg_ribbon: Color32::from_rgb(0xED, 0xF1, 0xF7),
-            bg_rail: Color32::from_rgb(0xE3, 0xE8, 0xF0),
-            bg_panel: Color32::from_rgb(0xF4, 0xF7, 0xFB),
+            bg_ribbon: Color32::from_rgb(0xEE, 0xF1, 0xF6),
+            bg_rail: Color32::from_rgb(0xE5, 0xE9, 0xF0),
+            bg_panel: Color32::from_rgb(0xF5, 0xF7, 0xFA),
             bg_surface: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-            bg_hover: Color32::from_rgb(0xDF, 0xE6, 0xF0),
-            bg_terminal: Color32::from_rgb(0x12, 0x14, 0x1B),
-            tab_active_bg: Color32::from_rgb(0x12, 0x14, 0x1B),
-            tab_inactive_bg: Color32::from_rgb(0xDF, 0xE5, 0xEF),
-            fg_primary: Color32::from_rgb(0x1D, 0x24, 0x32),
-            fg_muted: Color32::from_rgb(0x5C, 0x66, 0x7A),
-            term_fg: Color32::from_rgb(0xF5, 0xF7, 0xFA),
-            term_muted: Color32::from_rgb(0x8E, 0x95, 0xA4),
+            bg_hover: Color32::from_rgb(0xE3, 0xE8, 0xF1),
+            bg_terminal: Color32::from_rgb(0x10, 0x13, 0x19),
+            tab_active_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            tab_inactive_bg: Color32::from_rgb(0xEE, 0xF1, 0xF6),
+            fg_primary: Color32::from_rgb(0x1C, 0x1F, 0x26),
+            fg_muted: Color32::from_rgb(0x69, 0x73, 0x86),
+            term_fg: Color32::from_rgb(0xF2, 0xF5, 0xFA),
+            term_muted: Color32::from_rgb(0x8A, 0x93, 0xA6),
             accent: Color32::from_rgb(0x00, 0x7A, 0xFF),
-            accent_secondary: Color32::from_rgb(0x30, 0xD1, 0x58),
-            border: Color32::from_rgb(0xC9, 0xD2, 0xE0),
+            accent_secondary: Color32::from_rgb(0x28, 0xCD, 0x41),
+            border: Color32::from_rgb(0xD6, 0xDD, 0xE8),
             status_ok: Color32::from_rgb(0x28, 0xCD, 0x41),
             status_warn: Color32::from_rgb(0xFF, 0x9F, 0x0A),
-            status_err: Color32::from_rgb(0xFF, 0x45, 0x3A),
-            cursor_bg: Color32::from_rgb(0x0A, 0x84, 0xFF),
-            selection_bg: Color32::from_rgba_unmultiplied(0x0A, 0x84, 0xFF, 96),
+            status_err: Color32::from_rgb(0xFF, 0x3B, 0x30),
+            cursor_bg: Color32::from_rgb(0x00, 0x7A, 0xFF),
+            selection_bg: Color32::from_rgba_unmultiplied(0x00, 0x7A, 0xFF, 96),
             // Apple accessible system ANSI palette
             ansi: [
                 Color32::from_rgb(0x22, 0x2D, 0x40),
@@ -814,10 +1099,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_eleven_themes_construct_and_cycle_cleanly() {
-        assert_eq!(ThemeName::ALL.len(), 13);
+    fn all_themes_construct_and_cycle_cleanly() {
+        assert_eq!(ThemeName::ALL.len(), 21);
 
-        let mut cur = ThemeName::MobaGraphite;
+        let mut cur = ThemeName::MonoIce;
         for expected in ThemeName::ALL {
             assert_eq!(cur, expected);
             let built = AppTheme::from_name(expected);
@@ -828,6 +1113,7 @@ mod tests {
                 !matches!(
                     expected,
                     ThemeName::PaperLight
+                        | ThemeName::SignalPaper
                         | ThemeName::MobaClassic
                         | ThemeName::Win2kSteel
                         | ThemeName::WarmParchment
@@ -837,6 +1123,6 @@ mod tests {
             assert_eq!(built.is_dark_term, expected != ThemeName::PaperLight);
             cur = cur.next();
         }
-        assert_eq!(cur, ThemeName::MobaGraphite);
+        assert_eq!(cur, ThemeName::MonoIce);
     }
 }

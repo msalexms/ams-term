@@ -1,19 +1,25 @@
 use std::sync::Arc;
 
-use ams_core::{AgentPermissionMode, DetectedShell, SavedProtocol, SessionManager, ShellType};
+use ams_core::{
+    DetectedShell, SavedProtocol, SavedSession, SessionManager, ShellType,
+};
+use chrono::{DateTime, Utc};
 use egui::{
-    Align, Color32, CornerRadius, CursorIcon, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke,
+    Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, RichText, Sense, Stroke,
     StrokeKind, Ui, Vec2,
 };
 
 use crate::actions::{AppAction, SidebarTab};
+use crate::fonts::label_font;
 use crate::pixel_icons::{PixelIcon, PixelIconAtlas};
 use crate::theme::AppTheme;
 
-const HOME_CONTENT_WIDTH: f32 = 860.0;
-const TILE_SIZE: Vec2 = Vec2::new(198.0, 58.0);
-const CARD_MIN_HEIGHT: f32 = 176.0;
+const HOME_COL_MAX: f32 = 700.0;
+const ROW_H: f32 = 36.0;
 
+/// Home: a connection launcher. One field takes `user@host`, an `ssh …`
+/// command or a search over saved hosts (↑/↓ + Enter); below it, recents and
+/// local shells.
 #[allow(clippy::too_many_arguments)]
 pub fn render_home_dashboard(
     ui: &mut Ui,
@@ -26,681 +32,489 @@ pub fn render_home_dashboard(
     actions: &mut Vec<AppAction>,
 ) {
     let saved = manager.saved_sessions();
-    let favorites: Vec<_> = saved.iter().filter(|s| s.favorite).cloned().collect();
-    let settings = manager.settings();
     let permission_mode = manager.permission_mode();
-    let active_sessions = manager
-        .list_sessions()
-        .iter()
-        .filter(|s| s.status.is_alive())
-        .count();
-    let token_opt = if settings.agent_require_token {
-        Some(settings.agent_token.as_str())
+    let query = quick_connect.trim().to_lowercase();
+
+    // Rows shown on the left: matches while typing, otherwise recents.
+    let (left_title, left_rows): (&str, Vec<SavedSession>) = if !query.is_empty() {
+        let mut m: Vec<SavedSession> = saved
+            .iter()
+            .filter(|s| session_matches(s, &query))
+            .cloned()
+            .collect();
+        m.sort_by(|a, b| rank_key(b).cmp(&rank_key(a)));
+        m.truncate(7);
+        ("Matches", m)
     } else {
-        None
+        let mut used: Vec<SavedSession> =
+            saved.iter().filter(|s| s.last_used.is_some()).cloned().collect();
+        used.sort_by(|a, b| b.last_used.cmp(&a.last_used));
+        if used.is_empty() {
+            let mut all = saved.clone();
+            all.sort_by(|a, b| {
+                b.favorite
+                    .cmp(&a.favorite)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+            all.truncate(7);
+            ("Saved hosts", all)
+        } else {
+            used.truncate(7);
+            ("Recent", used)
+        }
     };
-    let snippets = ams_agent::mcp_config_snippets(agent_port, token_opt);
 
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.add_space(22.0);
+            let full_w = ui.available_width();
+            let col_w = (full_w - 64.0).clamp(320.0, HOME_COL_MAX);
+            let side = ((full_w - col_w) * 0.5).max(24.0);
+            ui.add_space((ui.available_height() * 0.10).clamp(18.0, 80.0));
             ui.horizontal(|ui| {
-                ui.add_space(28.0);
+                ui.add_space(side);
                 ui.vertical(|ui| {
-                    let content_width = ui.available_width().min(HOME_CONTENT_WIDTH);
-                    ui.set_width(content_width);
+                    ui.set_width(col_w);
 
-                    // Header banner + live status pill
+                    // ── Wordmark ─────────────────────────────────────────
                     ui.horizontal(|ui| {
-                        atlas.image(ui, PixelIcon::Logo, 32.0);
-                        ui.add_space(10.0);
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 1.0;
-                            ui.label(
-                                RichText::new("ams-term")
-                                    .size(21.0)
-                                    .strong()
-                                    .color(theme.fg_primary),
-                            );
-                            ui.label(
-                                RichText::new(
-                                    "Native Rust Terminal  •  SSH / SFTP / Tunnels  •  AI MCP Workspace",
-                                )
-                                .size(11.5)
+                        let (logo_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
+                        atlas.paint_colored(ui.painter(), PixelIcon::Logo, logo_rect, theme.accent);
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("ams")
+                                .font(label_font(30.0))
+                                .color(theme.fg_primary),
+                        );
+                        ui.add_space(-6.0);
+                        ui.label(
+                            RichText::new("·term")
+                                .font(label_font(30.0))
                                 .color(theme.fg_muted),
-                            );
-                        });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            render_status_pill(
-                                ui,
-                                active_sessions,
-                                agent_port,
-                                permission_mode,
-                                theme,
-                            );
-                        });
+                        );
                     });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Connect anywhere in two keystrokes.")
+                            .size(13.0)
+                            .color(theme.fg_muted),
+                    );
+                    ui.add_space(22.0);
 
-                    ui.add_space(18.0);
+                    // ── Connect field ───────────────────────────────────
+                    let sel_id = ui.make_persistent_id("ams_home_sel");
+                    let mut sel: usize = ui.data(|d| d.get_temp(sel_id)).unwrap_or(0);
+                    if left_rows.is_empty() {
+                        sel = 0;
+                    } else {
+                        sel = sel.min(left_rows.len() - 1);
+                    }
 
-                    // Quick Connect + New Session Row
+                    let button_w = 118.0;
+                    let mut submitted = false;
+                    let mut field_resp = None;
                     egui::Frame::new()
                         .fill(theme.bg_panel)
                         .stroke(Stroke::new(1.0, theme.border))
-                        .corner_radius(CornerRadius::same(3))
-                        .inner_margin(egui::Margin::same(12))
+                        .corner_radius(CornerRadius::same(15))
+                        .inner_margin(egui::Margin {
+                            left: 16,
+                            right: 8,
+                            top: 8,
+                            bottom: 8,
+                        })
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             ui.horizontal(|ui| {
-                                atlas.image(ui, PixelIcon::QuickConnect, 16.0);
-                                ui.add_space(2.0);
-                                ui.label(
-                                    RichText::new("Quick SSH Connect")
-                                        .size(12.5)
-                                        .strong()
-                                        .color(theme.fg_primary),
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                let (icon_rect, _) =
+                                    ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                                atlas.paint_colored(
+                                    ui.painter(),
+                                    PixelIcon::QuickConnect,
+                                    icon_rect,
+                                    theme.accent,
                                 );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(
-                                        RichText::new("Paste ssh user@host -p 2222")
-                                            .size(10.5)
-                                            .color(theme.fg_muted),
-                                    );
-                                });
-                            });
-                            ui.add_space(7.0);
-                            ui.horizontal(|ui| {
-                                let resp = ui.add(
+                                let text_w = (ui.available_width() - button_w - 10.0).max(120.0);
+                                let resp = ui.add_sized(
+                                    [text_w, 36.0],
                                     egui::TextEdit::singleline(quick_connect)
-                                        .hint_text("user@host[:22]  or  ssh user@host -p 2222")
-                                        .desired_width(320.0),
+                                        .frame(egui::Frame::NONE)
+                                        .margin(egui::Margin::symmetric(0, 9))
+                                        .font(FontId::monospace(13.5))
+                                        .text_color(theme.fg_primary)
+                                        .hint_text("name, user@host or ssh user@host -p 2222"),
                                 );
-                                let enter = resp.lost_focus()
-                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                let connect_clicked =
-                                    compact_button(ui, None, None, "Connect", true, theme);
-                                if (connect_clicked || enter)
-                                    && !quick_connect.trim().is_empty()
-                                    && let Some(spec) = normalize_quick_connect(quick_connect)
-                                {
-                                    actions.push(AppAction::QuickConnectSsh(spec));
+                                if resp.has_focus() {
+                                    let (down, up, enter) = ui.input(|i| {
+                                        (
+                                            i.key_pressed(egui::Key::ArrowDown),
+                                            i.key_pressed(egui::Key::ArrowUp),
+                                            i.key_pressed(egui::Key::Enter),
+                                        )
+                                    });
+                                    if down && !left_rows.is_empty() {
+                                        sel = (sel + 1).min(left_rows.len() - 1);
+                                    }
+                                    if up {
+                                        sel = sel.saturating_sub(1);
+                                    }
+                                    if enter {
+                                        submitted = true;
+                                    }
                                 }
-                                ui.add_space(4.0);
-                                if compact_button(
-                                    ui,
-                                    Some(atlas),
-                                    Some(PixelIcon::NewSession),
-                                    "New Session Wizard",
-                                    false,
-                                    theme,
-                                ) {
-                                    actions.push(AppAction::OpenSessionEditor(None));
-                                }
-                                if compact_button(
-                                    ui,
-                                    Some(atlas),
-                                    Some(PixelIcon::Key),
-                                    "Import ~/.ssh/config",
-                                    false,
-                                    theme,
-                                ) {
-                                    actions.push(AppAction::ImportSshConfig);
+                                field_resp = Some(resp);
+                                if primary_button(ui, "Connect  ↵", button_w, 36.0, theme) {
+                                    submitted = true;
                                 }
                             });
                         });
+                    // Land on Home ready to type, unless something else has focus.
+                    if let Some(r) = &field_resp
+                        && !r.has_focus()
+                        && ui.memory(|m| m.focused().is_none())
+                    {
+                        r.request_focus();
+                    }
+                    ui.data_mut(|d| d.insert_temp(sel_id, sel));
 
-                    ui.add_space(16.0);
+                    if submitted && !quick_connect.trim().is_empty() {
+                        let raw = quick_connect.trim().to_string();
+                        let looks_remote = raw.contains('@')
+                            || raw.to_ascii_lowercase().starts_with("ssh ")
+                            || raw.contains(':');
+                        if looks_remote && let Some(spec) = normalize_quick_connect(&raw) {
+                            quick_connect.clear();
+                            actions.push(AppAction::QuickConnectSsh(spec));
+                        } else if let Some(hit) = left_rows.get(sel) {
+                            quick_connect.clear();
+                            actions.push(AppAction::LaunchSavedSession(hit.id.clone()));
+                        } else if let Some(spec) = normalize_quick_connect(&raw) {
+                            quick_connect.clear();
+                            actions.push(AppAction::QuickConnectSsh(spec));
+                        }
+                    }
 
-                    // Local Shells full-card tiles
-                    ui.label(
-                        RichText::new("LOCAL SHELLS")
-                            .size(11.0)
-                            .strong()
-                            .color(theme.fg_muted),
-                    );
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 18.0;
+                        if link_action(ui, atlas, PixelIcon::NewSession, "New SSH session", theme) {
+                            actions.push(AppAction::OpenSessionEditor(None));
+                        }
+                        if link_action(ui, atlas, PixelIcon::Key, "Import ~/.ssh/config", theme) {
+                            actions.push(AppAction::ImportSshConfig);
+                        }
+                        if link_action(ui, atlas, PixelIcon::Snippets, "Snippets", theme) {
+                            actions.push(AppAction::SelectSidebarTab(SidebarTab::Snippets));
+                        }
+                    });
+
+                    ui.add_space(26.0);
+
+                    // ── Lists ───────────────────────────────────────────
+                    let two_cols = col_w >= 560.0;
+                    let gap = 36.0;
+                    let list_w = if two_cols { (col_w - gap) * 0.5 } else { col_w };
+                    let render_left = |ui: &mut Ui, actions: &mut Vec<AppAction>| {
+                        ui.set_width(list_w);
+                        list_header(ui, left_title, theme);
+                        if left_rows.is_empty() {
+                            let msg = if query.is_empty() {
+                                "No saved hosts yet. Type user@host above and press Enter."
+                            } else {
+                                "No saved match. Press Enter to try it as a host."
+                            };
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(msg).size(12.0).color(theme.fg_muted));
+                        }
+                        for (i, s) in left_rows.iter().enumerate() {
+                            let (icon, meta) = saved_row_info(s);
+                            let selected = !query.is_empty() && i == sel;
+                            let resp = list_row(
+                                ui, atlas, icon, &s.name, &meta, selected, s.favorite, theme,
+                            );
+                            if resp.clicked() {
+                                actions.push(AppAction::LaunchSavedSession(s.id.clone()));
+                            }
+                        }
+                    };
+                    let render_right = |ui: &mut Ui, actions: &mut Vec<AppAction>| {
+                        ui.set_width(list_w);
+                        list_header(ui, "Local shells", theme);
                         for sh in shells {
                             let icon = icon_for_shell_type(&sh.shell_type);
-                            let subtitle = match &sh.shell_type {
-                                ShellType::Wsl(_) => "WSL2",
-                                _ => "Local Shell",
+                            let meta = match &sh.shell_type {
+                                ShellType::Wsl(_) => "wsl",
+                                ShellType::PowerShell => "powershell",
+                                ShellType::Pwsh => "pwsh",
+                                ShellType::Cmd => "cmd",
+                                ShellType::Bash => "bash",
+                                ShellType::PosixSsh => "ssh",
                             };
-                            if full_card_tile(
-                                ui, atlas, icon, &sh.label, subtitle, false, theme,
-                            ) {
+                            let resp =
+                                list_row(ui, atlas, icon, &sh.label, meta, false, false, theme);
+                            if resp.clicked() {
                                 actions.push(AppAction::OpenLocalShell {
                                     shell: sh.id.clone(),
                                     title: Some(sh.label.clone()),
                                 });
                             }
                         }
-                    });
-
-                    ui.add_space(16.0);
-
-                    // Favorite Sessions full-card tiles
-                    ui.label(
-                        RichText::new("FAVORITE SESSIONS")
-                            .size(11.0)
-                            .strong()
-                            .color(theme.fg_muted),
-                    );
-                    ui.add_space(6.0);
-                    if favorites.is_empty() {
-                        ui.label(
-                            RichText::new(
-                                "Star any saved session in the left Sessions tree to pin it here for 1-click launch.",
-                            )
-                            .size(12.0)
-                            .color(theme.fg_muted),
-                        );
-                    } else {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                            for fav in &favorites {
-                                let icon = if fav.protocol == SavedProtocol::Ssh {
-                                    PixelIcon::SshServer
-                                } else {
-                                    icon_for_shell_type(&ShellType::from_shell_hint(
-                                        fav.shell.as_deref(),
-                                    ))
-                                };
-                                let sub = if fav.protocol == SavedProtocol::Ssh {
-                                    if fav.username.trim().is_empty() {
-                                        format!("{}:{}", fav.host, fav.port)
-                                    } else {
-                                        format!(
-                                            "{}@{}:{}",
-                                            fav.username, fav.host, fav.port
-                                        )
-                                    }
-                                } else {
-                                    match ShellType::from_shell_hint(fav.shell.as_deref()) {
-                                        ShellType::Wsl(_) => "WSL2".to_string(),
-                                        _ => "Local Shell".to_string(),
-                                    }
-                                };
-                                if full_card_tile(
-                                    ui, atlas, icon, &fav.name, &sub, true, theme,
-                                ) {
-                                    actions.push(AppAction::LaunchSavedSession(
-                                        fav.id.clone(),
-                                    ));
-                                }
-                            }
+                    };
+                    if two_cols {
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            ui.vertical(|ui| render_left(ui, actions));
+                            ui.vertical(|ui| render_right(ui, actions));
                         });
+                    } else {
+                        ui.vertical(|ui| render_left(ui, actions));
+                        ui.add_space(18.0);
+                        ui.vertical(|ui| render_right(ui, actions));
                     }
 
-                    ui.add_space(18.0);
+                    ui.add_space(30.0);
 
-                    // AI Agent Quick-Connect + Keyboard Shortcuts split cards
-                    ui.columns(2, |cols| {
-                        egui::Frame::new()
-                            .fill(theme.bg_panel)
-                            .stroke(Stroke::new(1.0, theme.border))
-                            .corner_radius(CornerRadius::same(3))
-                            .inner_margin(egui::Margin::same(12))
-                            .show(&mut cols[0], |ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.set_min_height(CARD_MIN_HEIGHT);
-                                ui.horizontal(|ui| {
-                                    atlas.image(ui, PixelIcon::AiRobot, 18.0);
-                                    ui.add_space(2.0);
-                                    ui.label(
-                                        RichText::new("AI Agent Quick-Connect (MCP)")
-                                            .size(12.5)
-                                            .strong()
-                                            .color(theme.fg_primary),
-                                    );
-                                });
-                                ui.add_space(8.0);
-                                ui.horizontal(|ui| {
-                                    egui::Frame::new()
-                                        .fill(theme.bg_surface)
-                                        .stroke(Stroke::new(1.0, theme.border))
-                                        .corner_radius(CornerRadius::same(3))
-                                        .inner_margin(egui::Margin::symmetric(8, 5))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                let mcp_dot = if agent_port > 0
-                                                    && permission_mode
-                                                        != AgentPermissionMode::Paused
-                                                {
-                                                    theme.status_ok
-                                                } else if permission_mode
-                                                    == AgentPermissionMode::Paused
-                                                {
-                                                    theme.status_warn
-                                                } else {
-                                                    theme.status_err
-                                                };
-                                                status_dot(ui, mcp_dot, 7.0);
-                                                let (endpoint, endpoint_col) =
-                                                    if agent_port > 0 {
-                                                        (
-                                                            format!(
-                                                                "http://127.0.0.1:{agent_port}/mcp"
-                                                            ),
-                                                            theme.accent_secondary,
-                                                        )
-                                                    } else {
-                                                        (
-                                                            "MCP Offline".to_string(),
-                                                            theme.fg_muted,
-                                                        )
-                                                    };
-                                                ui.label(
-                                                    RichText::new(endpoint)
-                                                        .size(11.5)
-                                                        .monospace()
-                                                        .color(endpoint_col),
-                                                );
-                                            });
-                                        });
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        let guard_dot =
-                                            permission_mode_color(permission_mode, theme);
-                                        egui::Frame::new()
-                                            .fill(theme.bg_surface)
-                                            .stroke(Stroke::new(1.0, theme.border))
-                                            .corner_radius(CornerRadius::same(3))
-                                            .inner_margin(egui::Margin::symmetric(8, 5))
-                                            .show(ui, |ui| {
-                                                ui.horizontal(|ui| {
-                                                    status_dot(ui, guard_dot, 7.0);
-                                                    ui.label(
-                                                        RichText::new(permission_mode.label())
-                                                            .size(11.0)
-                                                            .color(theme.fg_primary),
-                                                    );
-                                                });
-                                            });
-                                    });
-                                });
-                                ui.add_space(10.0);
-                                ui.label(
-                                    RichText::new("ONE-CLICK MCP CLIENT CONFIG")
-                                        .size(10.0)
-                                        .strong()
-                                        .color(theme.fg_muted),
-                                );
-                                ui.add_space(6.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                                    if compact_button(
-                                        ui,
-                                        Some(atlas),
-                                        Some(PixelIcon::Copy),
-                                        "Copy OpenCode",
-                                        false,
-                                        theme,
-                                    ) {
-                                        actions.push(AppAction::CopyText {
-                                            text: snippets.opencode.clone(),
-                                            toast: "Copied OpenCode MCP config".to_string(),
-                                        });
-                                    }
-                                    if compact_button(
-                                        ui,
-                                        Some(atlas),
-                                        Some(PixelIcon::Copy),
-                                        "Copy Claude Code",
-                                        false,
-                                        theme,
-                                    ) {
-                                        actions.push(AppAction::CopyText {
-                                            text: snippets.claude_code.clone(),
-                                            toast: "Copied Claude Code MCP config".to_string(),
-                                        });
-                                    }
-                                    if compact_button(
-                                        ui,
-                                        Some(atlas),
-                                        Some(PixelIcon::Copy),
-                                        "Copy Cursor",
-                                        false,
-                                        theme,
-                                    ) {
-                                        actions.push(AppAction::CopyText {
-                                            text: snippets.cursor.clone(),
-                                            toast: "Copied Cursor MCP config".to_string(),
-                                        });
-                                    }
-                                });
-                                ui.add_space(10.0);
-                                ui.horizontal(|ui| {
-                                    if compact_button(
-                                        ui,
-                                        Some(atlas),
-                                        Some(PixelIcon::AiRobot),
-                                        "View AI Hub",
-                                        false,
-                                        theme,
-                                    ) {
-                                        actions.push(AppAction::SelectSidebarTab(SidebarTab::AiHub));
-                                    }
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.label(
-                                            RichText::new("Live activity feed & guard mode")
-                                                .size(10.5)
-                                                .color(theme.fg_muted),
-                                        );
-                                    });
-                                });
-                            });
-
-                        egui::Frame::new()
-                            .fill(theme.bg_panel)
-                            .stroke(Stroke::new(1.0, theme.border))
-                            .corner_radius(CornerRadius::same(3))
-                            .inner_margin(egui::Margin::same(12))
-                            .show(&mut cols[1], |ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.set_min_height(CARD_MIN_HEIGHT);
-                                ui.horizontal(|ui| {
-                                    atlas.image(ui, PixelIcon::CommandPalette, 18.0);
-                                    ui.add_space(2.0);
-                                    ui.label(
-                                        RichText::new("Keyboard Shortcuts")
-                                            .size(12.5)
-                                            .strong()
-                                            .color(theme.fg_primary),
-                                    );
-                                });
-                                ui.add_space(8.0);
-                                let shortcuts = [
-                                    ("Ctrl+K", "Command Palette"),
-                                    ("Ctrl+T", "New Shell Tab"),
-                                    ("Ctrl+1..9", "Switch Tab"),
-                                    ("Ctrl+Shift+D/E", "Split Pane"),
-                                    ("Ctrl+F", "Search Scrollback"),
-                                    ("Ctrl+B", "Toggle Sidebar"),
-                                    ("Ctrl+/-", "Zoom"),
-                                ];
-                                let key_font = FontId::monospace(10.5);
-                                let key_col_w = shortcuts
-                                    .iter()
-                                    .map(|(key, _)| {
-                                        let width = ui
-                                            .painter()
-                                            .layout_no_wrap(
-                                                (*key).to_string(),
-                                                key_font.clone(),
-                                                Color32::WHITE,
-                                            )
-                                            .size()
-                                            .x;
-                                        (width + 12.0).max(26.0)
-                                    })
-                                    .fold(0.0_f32, f32::max)
-                                    + 10.0;
-                                for (idx, (key, desc)) in shortcuts.iter().enumerate() {
-                                    if idx > 0 {
-                                        ui.add_space(4.0);
-                                    }
-                                    shortcut_row(
-                                        ui, key, desc, key_col_w, &key_font, theme,
-                                    );
-                                }
-                            });
+                    // ── Footer: agents + shortcuts ──────────────────────
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                        let dot = match permission_mode {
+                            ams_core::AgentPermissionMode::FullAccess => theme.status_ok,
+                            ams_core::AgentPermissionMode::ReadOnly => theme.status_warn,
+                            ams_core::AgentPermissionMode::Paused => theme.status_err,
+                        };
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                        ui.painter().circle_filled(r.center(), 3.0, dot);
+                        let label = if agent_port > 0 {
+                            format!("Agents · MCP :{agent_port} · {}", permission_mode.label())
+                        } else {
+                            "Agents · MCP off".to_string()
+                        };
+                        if ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(label).size(11.5).color(theme.fg_muted),
+                                )
+                                .sense(Sense::click()),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            actions.push(AppAction::SelectSidebarTab(SidebarTab::AiHub));
+                        }
+                        ui.add_space(14.0);
+                        for (k, d) in [
+                            ("Ctrl K", "palette"),
+                            ("Ctrl T", "new shell"),
+                            ("Ctrl Shift D", "split"),
+                            ("Ctrl F", "find"),
+                        ] {
+                            kbd_chip(ui, k, theme);
+                            ui.label(RichText::new(d).size(11.0).color(theme.fg_muted));
+                            ui.add_space(6.0);
+                        }
                     });
+                    ui.add_space(24.0);
                 });
             });
         });
 }
 
-fn render_status_pill(
-    ui: &mut Ui,
-    active_sessions: usize,
-    agent_port: u16,
-    permission_mode: AgentPermissionMode,
-    theme: &AppTheme,
-) {
-    egui::Frame::new()
-        .fill(theme.bg_panel)
-        .stroke(Stroke::new(1.0, theme.border))
-        .corner_radius(CornerRadius::same(3))
-        .inner_margin(egui::Margin::symmetric(10, 5))
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 7.0;
-            ui.horizontal(|ui| {
-                let session_txt = if active_sessions == 1 {
-                    "1 active session".to_string()
-                } else {
-                    format!("{active_sessions} active sessions")
-                };
-                ui.label(
-                    RichText::new(session_txt)
-                        .size(11.5)
-                        .strong()
-                        .color(theme.fg_primary),
-                );
-                ui.label(RichText::new("│").size(10.0).color(theme.border));
-
-                let (mcp_txt, mcp_col) = if agent_port > 0 {
-                    (format!("MCP :{agent_port}"), theme.accent_secondary)
-                } else {
-                    ("MCP Offline".to_string(), theme.fg_muted)
-                };
-                ui.label(RichText::new(mcp_txt).size(11.5).strong().color(mcp_col));
-                ui.label(RichText::new("│").size(10.0).color(theme.border));
-
-                let dot_col = permission_mode_color(permission_mode, theme);
-                status_dot(ui, dot_col, 7.0);
-                ui.label(
-                    RichText::new(permission_mode.label())
-                        .size(11.5)
-                        .color(theme.fg_primary),
-                );
-            });
-        });
+fn rank_key(s: &SavedSession) -> (bool, u32, Option<DateTime<Utc>>) {
+    (s.favorite, s.use_count, s.last_used)
 }
 
-fn permission_mode_color(mode: AgentPermissionMode, theme: &AppTheme) -> Color32 {
-    match mode {
-        AgentPermissionMode::FullAccess => theme.status_ok,
-        AgentPermissionMode::ReadOnly => theme.status_warn,
-        AgentPermissionMode::Paused => theme.status_err,
+fn session_matches(s: &SavedSession, q: &str) -> bool {
+    let hay = format!(
+        "{} {} {} {} {}",
+        s.name,
+        s.host,
+        s.username,
+        s.folder,
+        s.tags.join(" ")
+    )
+    .to_lowercase();
+    q.split_whitespace().all(|tok| hay.contains(tok))
+}
+
+fn saved_row_info(s: &SavedSession) -> (PixelIcon, String) {
+    if s.protocol == SavedProtocol::Ssh {
+        let meta = if s.username.trim().is_empty() {
+            format!("{}:{}", s.host, s.port)
+        } else {
+            format!("{}@{}", s.username, s.host)
+        };
+        (PixelIcon::SshServer, meta)
+    } else {
+        let st = ShellType::from_shell_hint(s.shell.as_deref());
+        (icon_for_shell_type(&st), "local".to_string())
     }
 }
 
-fn status_dot(ui: &mut Ui, color: Color32, diameter: f32) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(diameter), Sense::hover());
-    ui.painter()
-        .circle_filled(rect.center(), diameter * 0.5, color);
-    response
+fn list_header(ui: &mut Ui, title: &str, theme: &AppTheme) {
+    ui.label(
+        RichText::new(title.to_uppercase())
+            .font(label_font(10.5))
+            .color(theme.fg_muted),
+    );
+    ui.add_space(6.0);
 }
 
 #[allow(clippy::too_many_arguments)]
-fn full_card_tile(
+fn list_row(
     ui: &mut Ui,
     atlas: &PixelIconAtlas,
     icon: PixelIcon,
     title: &str,
-    subtitle: &str,
-    starred: bool,
+    meta: &str,
+    selected: bool,
+    pinned: bool,
     theme: &AppTheme,
-) -> bool {
-    let (rect, response) = ui.allocate_exact_size(TILE_SIZE, Sense::click());
-    let hovered = response.hovered();
-    let radius = CornerRadius::same(3);
-    let fill = if hovered {
-        theme.bg_hover
-    } else {
-        theme.bg_panel
-    };
-    let border = if hovered { theme.accent } else { theme.border };
-
-    let title_font = FontId::proportional(12.5);
-    let subtitle_font = FontId::proportional(10.5);
-    let icon_rect = Rect::from_min_size(
-        Pos2::new(
-            (rect.left() + 10.0).round(),
-            (rect.center().y - 12.0).round(),
-        ),
-        Vec2::splat(24.0),
-    );
-    let text_left = icon_rect.right() + 9.0;
-    let star_space = if starred { 17.0 } else { 0.0 };
-    let max_text_w = (rect.right() - 9.0 - star_space - text_left).max(0.0);
-    let title_text = elide_text(ui, title, title_font.clone(), max_text_w);
-    let subtitle_text = elide_text(ui, subtitle, subtitle_font.clone(), max_text_w);
-    let title_galley = ui
-        .painter()
-        .layout_no_wrap(title_text, title_font, Color32::WHITE);
-    let subtitle_galley = ui
-        .painter()
-        .layout_no_wrap(subtitle_text, subtitle_font, Color32::WHITE);
-    let title_h = title_galley.size().y;
-    let subtitle_h = subtitle_galley.size().y;
-    let text_block_h = title_h + 1.0 + subtitle_h;
-    let text_top = (rect.center().y - text_block_h * 0.5).round();
-
+) -> egui::Response {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, ROW_H), Sense::click());
+    let hovered = resp.hovered();
     let painter = ui.painter();
-    painter.rect_filled(rect, radius, fill);
-    painter.rect_stroke(rect, radius, Stroke::new(1.0, border), StrokeKind::Inside);
-    atlas.paint(painter, icon, icon_rect, Color32::WHITE);
-    painter.galley_with_override_text_color(
-        Pos2::new(text_left.round(), text_top),
-        title_galley,
+    if selected || hovered {
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(8),
+            theme.fg_primary.gamma_multiply(if selected { 0.08 } else { 0.05 }),
+        );
+    } else {
+        painter.line_segment(
+            [
+                Pos2::new(rect.left() + 4.0, rect.bottom() - 0.5),
+                Pos2::new(rect.right() - 4.0, rect.bottom() - 0.5),
+            ],
+            Stroke::new(1.0, theme.border.gamma_multiply(0.7)),
+        );
+    }
+    if selected {
+        painter.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(rect.left(), rect.top() + 8.0),
+                Pos2::new(rect.left() + 2.0, rect.bottom() - 8.0),
+            ),
+            CornerRadius::same(2),
+            theme.accent,
+        );
+    }
+    atlas.paint_colored(
+        painter,
+        icon,
+        Rect::from_center_size(
+            Pos2::new(rect.left() + 20.0, rect.center().y),
+            Vec2::splat(16.0),
+        ),
+        if selected || hovered {
+            theme.fg_primary
+        } else {
+            theme.fg_muted
+        },
+    );
+    let meta_galley = painter.layout_no_wrap(
+        meta.to_string(),
+        FontId::monospace(10.5),
+        theme.fg_muted.gamma_multiply(0.9),
+    );
+    let meta_w = meta_galley.size().x.min(w * 0.45);
+    let title_max = (w - 44.0 - meta_w - 22.0 - if pinned { 16.0 } else { 0.0 }).max(40.0);
+    let title_txt = elide_text(ui, title, FontId::proportional(13.0), title_max);
+    let painter = ui.painter();
+    let tg = painter.layout_no_wrap(
+        title_txt,
+        FontId::proportional(13.0),
         theme.fg_primary,
     );
-    painter.galley_with_override_text_color(
-        Pos2::new(text_left.round(), text_top + title_h + 1.0),
-        subtitle_galley,
+    let tw = tg.size().x;
+    painter.galley(
+        Pos2::new(rect.left() + 38.0, rect.center().y - tg.size().y * 0.5),
+        tg,
+        theme.fg_primary,
+    );
+    if pinned {
+        atlas.paint_colored(
+            painter,
+            PixelIcon::StarFilled,
+            Rect::from_center_size(
+                Pos2::new(rect.left() + 38.0 + tw + 14.0, rect.center().y),
+                Vec2::splat(11.0),
+            ),
+            theme.fg_muted,
+        );
+    }
+    painter.with_clip_rect(Rect::from_min_max(
+        Pos2::new(rect.right() - 10.0 - meta_w, rect.top()),
+        rect.right_bottom(),
+    ))
+    .galley(
+        Pos2::new(rect.right() - 10.0 - meta_galley.size().x.min(meta_w), rect.center().y - meta_galley.size().y * 0.5),
+        meta_galley,
         theme.fg_muted,
     );
-    if starred {
-        let star_rect = Rect::from_min_size(
-            Pos2::new((rect.right() - 16.0).round(), (rect.top() + 6.0).round()),
-            Vec2::splat(12.0),
-        );
-        atlas.paint(painter, PixelIcon::StarFilled, star_rect, theme.status_warn);
-    }
-
-    response
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(format!("{title}\n{subtitle}"))
-        .clicked()
+    resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-fn compact_button(
+fn link_action(
     ui: &mut Ui,
-    atlas: Option<&PixelIconAtlas>,
-    icon: Option<PixelIcon>,
+    atlas: &PixelIconAtlas,
+    icon: PixelIcon,
     label: &str,
-    accent_fill: bool,
     theme: &AppTheme,
 ) -> bool {
-    let font = FontId::proportional(11.5);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font, Color32::WHITE);
-    let icon_size = if icon.is_some() { 16.0 } else { 0.0 };
-    let gap = if icon.is_some() { 5.0 } else { 0.0 };
-    let pad_x = 10.0;
-    let height = 28.0;
-    let min_width = if accent_fill { 76.0 } else { 0.0 };
-    let width = (pad_x * 2.0 + icon_size + gap + galley.size().x).max(min_width);
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
-    let hovered = response.hovered();
-    let radius = CornerRadius::same(3);
-
-    let (fill, stroke, text_col) = if accent_fill {
-        let fill = if hovered {
-            theme.accent.gamma_multiply(0.86)
-        } else {
-            theme.accent
-        };
-        let text_col = if theme.is_dark_ui {
-            theme.bg_terminal
-        } else {
-            theme.bg_surface
-        };
-        (fill, Stroke::new(1.0, theme.accent), text_col)
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        FontId::proportional(12.0),
+        theme.fg_muted,
+    );
+    let w = 20.0 + galley.size().x;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::click());
+    let col = if resp.hovered() {
+        theme.fg_primary
     } else {
-        let fill = if hovered {
-            theme.bg_hover
-        } else {
-            theme.bg_surface
-        };
-        let stroke = if hovered {
-            Stroke::new(1.0, theme.accent)
-        } else {
-            Stroke::new(1.0, theme.border)
-        };
-        (fill, stroke, theme.fg_primary)
+        theme.fg_muted
     };
-
-    let content_w = icon_size + gap + galley.size().x;
-    let start_x = (rect.center().x - content_w * 0.5).round();
-    let text_y = (rect.center().y - galley.size().y * 0.5).round();
     let painter = ui.painter();
-    painter.rect_filled(rect, radius, fill);
-    painter.rect_stroke(rect, radius, stroke, StrokeKind::Inside);
-    let text_x = if let (Some(atlas), Some(icon)) = (atlas, icon) {
-        let icon_rect = Rect::from_min_size(
-            Pos2::new(start_x, (rect.center().y - icon_size * 0.5).round()),
-            Vec2::splat(icon_size),
-        );
-        atlas.paint(painter, icon, icon_rect, Color32::WHITE);
-        icon_rect.right() + gap
-    } else {
-        start_x
-    };
-    painter.galley_with_override_text_color(Pos2::new(text_x.round(), text_y), galley, text_col);
-
-    response.on_hover_cursor(CursorIcon::PointingHand).clicked()
+    atlas.paint_colored(
+        painter,
+        icon,
+        Rect::from_center_size(
+            Pos2::new(rect.left() + 7.0, rect.center().y),
+            Vec2::splat(14.0),
+        ),
+        col,
+    );
+    painter.galley_with_override_text_color(
+        Pos2::new(rect.left() + 20.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        col,
+    );
+    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
-fn shortcut_row(
-    ui: &mut Ui,
-    key: &str,
-    desc: &str,
-    key_col_w: f32,
-    key_font: &FontId,
-    theme: &AppTheme,
-) {
-    let row_w = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(row_w, 18.0), Sense::hover());
-    let key_galley = ui
-        .painter()
-        .layout_no_wrap(key.to_string(), key_font.clone(), Color32::WHITE);
-    let desc_galley =
-        ui.painter()
-            .layout_no_wrap(desc.to_string(), FontId::proportional(11.0), Color32::WHITE);
-    let keycap_w = (key_galley.size().x + 12.0).max(26.0);
-    let keycap_rect = Rect::from_min_size(
-        Pos2::new(rect.left().round(), (rect.center().y - 9.0).round()),
-        Vec2::new(keycap_w.round(), 18.0),
+fn kbd_chip(ui: &mut Ui, text: &str, theme: &AppTheme) {
+    let galley = ui.painter().layout_no_wrap(
+        text.to_string(),
+        FontId::monospace(10.0),
+        theme.fg_muted,
+    );
+    let (rect, _) = ui.allocate_exact_size(
+        Vec2::new(galley.size().x + 12.0, 20.0),
+        Sense::hover(),
     );
     let painter = ui.painter();
-    let radius = CornerRadius::same(2);
-    painter.rect_filled(keycap_rect, radius, theme.bg_surface);
+    painter.rect_filled(rect, CornerRadius::same(6), theme.bg_panel);
     painter.rect_stroke(
-        keycap_rect,
-        radius,
+        rect,
+        CornerRadius::same(6),
         Stroke::new(1.0, theme.border),
         StrokeKind::Inside,
     );
     painter.galley_with_override_text_color(
-        Pos2::new(
-            (keycap_rect.center().x - key_galley.size().x * 0.5).round(),
-            (keycap_rect.center().y - key_galley.size().y * 0.5).round(),
-        ),
-        key_galley,
-        theme.fg_primary,
-    );
-    let desc_x = rect.left() + key_col_w;
-    painter.galley_with_override_text_color(
-        Pos2::new(
-            desc_x.round(),
-            (rect.center().y - desc_galley.size().y * 0.5).round(),
-        ),
-        desc_galley,
+        Pos2::new(rect.left() + 6.0, rect.center().y - galley.size().y * 0.5),
+        galley,
         theme.fg_muted,
     );
 }
@@ -730,12 +544,32 @@ fn elide_text(ui: &Ui, text: &str, font: FontId, max_width: f32) -> String {
     "…".to_string()
 }
 
-/// Normalizes the home quick-connect input before dispatching.
-///
-/// Accepts both the compact `user@host[:port]` form and pasted ssh commands
-/// such as `ssh user@host -p 2222` (also `-p2222`, `-l user`, `--port`), and
-/// rewrites the port into the inline `user@host:port` form expected by the
-/// SSH request parser.
+fn primary_button(ui: &mut Ui, label: &str, width: f32, height: f32, theme: &AppTheme) -> bool {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let hovered = response.hovered();
+    let pressed = response.is_pointer_button_down_on();
+    let fill = if pressed {
+        theme.accent.gamma_multiply(0.82)
+    } else if hovered {
+        theme.accent.gamma_multiply(0.92)
+    } else {
+        theme.accent
+    };
+    let radius = CornerRadius::same(10);
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius, fill);
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(13.0),
+        theme.on_accent(),
+    );
+    response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .clicked()
+}
+
 fn normalize_quick_connect(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {

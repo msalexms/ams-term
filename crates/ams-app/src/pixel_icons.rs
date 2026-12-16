@@ -10,9 +10,11 @@ use std::collections::HashMap;
 
 use ams_core::IconPack;
 use egui::{
-    Color32, ColorImage, CornerRadius, CursorIcon, FontId, Pos2, Rect, Response, Sense, Stroke,
-    StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
+    Align2, Color32, ColorImage, CornerRadius, CursorIcon, FontId, Pos2, Rect, Response, Sense,
+    Shape, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
 };
+
+use crate::signal_icons::draw_signal_icon;
 
 const ICON_COUNT: usize = 44;
 const SIZE_32: usize = 32;
@@ -53,7 +55,9 @@ fn pack_atlases(pack: IconPack) -> (&'static [u8], &'static [u8]) {
         IconPack::Pc98Hardware => (ATLAS_PC98_HARDWARE_32, ATLAS_PC98_HARDWARE_16),
         IconPack::CrtDither => (ATLAS_CRT_DITHER_32, ATLAS_CRT_DITHER_16),
         IconPack::AnomalyEditorial => (ATLAS_ANOMALY_EDITORIAL_32, ATLAS_ANOMALY_EDITORIAL_16),
-        IconPack::AppleCupertino => (ATLAS_APPLE_CUPERTINO_32, ATLAS_APPLE_CUPERTINO_16),
+        IconPack::AppleCupertino | IconPack::Signal => {
+            (ATLAS_APPLE_CUPERTINO_32, ATLAS_APPLE_CUPERTINO_16)
+        }
     }
 }
 
@@ -299,13 +303,26 @@ pub fn icon_image_16(icon: PixelIcon) -> ColorImage {
 /// Call [`PixelIconAtlas::ensure_loaded_pack`] once per frame (idempotent and
 /// cheap after the first call), then paint icons via [`PixelIconAtlas::paint`],
 /// [`PixelIconAtlas::image`], or [`PixelIconAtlas::image_tinted`].
-#[derive(Clone, Default)]
 pub struct PixelIconAtlas {
     active_pack: IconPack,
     loaded_pack: Option<IconPack>,
     textures_32: HashMap<PixelIcon, TextureHandle>,
     textures_16: HashMap<PixelIcon, TextureHandle>,
     preview_textures: HashMap<(IconPack, PixelIcon), TextureHandle>,
+    vector_tint: Color32,
+}
+
+impl Default for PixelIconAtlas {
+    fn default() -> Self {
+        Self {
+            active_pack: IconPack::default(),
+            loaded_pack: None,
+            textures_32: HashMap::new(),
+            textures_16: HashMap::new(),
+            preview_textures: HashMap::new(),
+            vector_tint: Color32::from_rgb(0xE6, 0xE9, 0xEF),
+        }
+    }
 }
 
 impl PixelIconAtlas {
@@ -389,6 +406,21 @@ impl PixelIconAtlas {
         }
     }
 
+    /// Sets the fallback tint used by the crisp vector icon pack (`AppleCupertino`).
+    pub fn set_vector_tint(&mut self, tint: Color32) {
+        self.vector_tint = tint;
+    }
+
+    /// Paints an icon in an explicit semantic color when the active pack supports
+    /// tinting (Cupertino SF). Legacy pixel-art packs keep their original palette.
+    pub fn paint_colored(&self, painter: &egui::Painter, icon: PixelIcon, rect: Rect, color: Color32) {
+        if is_vector_pack(self.active_pack) {
+            draw_vector_icon(self.active_pack, painter, icon, rect, color);
+        } else {
+            self.paint(painter, icon, rect, Color32::WHITE);
+        }
+    }
+
     /// Paints a preview icon belonging to any `pack` (used in Settings cards).
     pub fn paint_preview(
         &self,
@@ -397,6 +429,23 @@ impl PixelIconAtlas {
         icon: PixelIcon,
         rect: Rect,
     ) {
+        if pack == IconPack::Signal {
+            let tint = match icon {
+                PixelIcon::Logo => Color32::from_rgb(0xFF, 0x6B, 0x2C),
+                _ => Color32::from_rgb(0xDD, 0xDE, 0xE2),
+            };
+            draw_signal_icon(painter, icon, rect, tint);
+            return;
+        }
+        if pack == IconPack::AppleCupertino {
+            let tint = match icon {
+                PixelIcon::Logo | PixelIcon::ShellPowerShell | PixelIcon::ShellCmd
+                | PixelIcon::ShellWsl | PixelIcon::ShellBash => Color32::WHITE,
+                _ => Color32::from_rgb(0x5A, 0xA7, 0xFF),
+            };
+            draw_cupertino_icon(painter, icon, rect, tint);
+            return;
+        }
         if let Some(tex) = self.preview_textures.get(&(pack, icon)) {
             painter.image(
                 tex.id(),
@@ -427,6 +476,15 @@ impl PixelIconAtlas {
     /// Uses the `16x16` sprite sheet when painted at `<= 18px` and the `32x32`
     /// sprite sheet for ribbon and larger sizes.
     pub fn paint(&self, painter: &egui::Painter, icon: PixelIcon, rect: Rect, tint: Color32) {
+        if is_vector_pack(self.active_pack) {
+            let color = if tint == Color32::WHITE {
+                self.vector_tint
+            } else {
+                tint
+            };
+            draw_vector_icon(self.active_pack, painter, icon, rect, color);
+            return;
+        }
         let tex = if rect.width().max(rect.height()) <= 18.0 {
             self.textures_16
                 .get(&icon)
@@ -530,6 +588,7 @@ pub fn file_icon_for_name(name: &str, is_dir: bool) -> PixelIcon {
 
 /// Renders a MobaXterm-style ribbon button with a 32x32 (or 16x16 compact)
 /// retro pixel-art icon and a crisp 10px label.
+#[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 pub fn toolbar_button(
     ui: &mut Ui,
@@ -571,7 +630,7 @@ pub fn toolbar_button(
 
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     let hovered = response.hovered();
-    let radius = CornerRadius::same(2);
+    let radius = CornerRadius::same(7);
     let text_color = if active || hovered { fg } else { muted };
 
     let painter = ui.painter();
@@ -596,7 +655,7 @@ pub fn toolbar_button(
             Pos2::new(rect.left() + 6.0, rect.bottom() - 3.0),
             Pos2::new(rect.right() - 6.0, rect.bottom() - 1.0),
         );
-        painter.rect_filled(bar, CornerRadius::same(1), accent);
+        painter.rect_filled(bar, CornerRadius::same(8), accent);
     } else if hovered {
         painter.rect_stroke(
             rect,
@@ -635,61 +694,6 @@ pub fn toolbar_button(
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-/// Renders a 38x38 activity-rail button with a centered 24x24 retro pixel icon.
-#[allow(clippy::too_many_arguments)]
-pub fn rail_button(
-    ui: &mut Ui,
-    atlas: &PixelIconAtlas,
-    icon: PixelIcon,
-    tooltip: &str,
-    active: bool,
-    accent: Color32,
-    bg_hover: Color32,
-    bg_active: Color32,
-) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::click());
-    let hovered = response.hovered();
-    let painter = ui.painter();
-    let radius = CornerRadius::same(3);
-
-    let fill = if active {
-        bg_active
-    } else if hovered {
-        bg_hover
-    } else {
-        Color32::TRANSPARENT
-    };
-    if fill != Color32::TRANSPARENT {
-        painter.rect_filled(rect, radius, fill);
-    }
-    if active {
-        painter.rect_stroke(
-            rect,
-            radius,
-            Stroke::new(1.0, accent.gamma_multiply(0.45)),
-            StrokeKind::Inside,
-        );
-        let bar = Rect::from_min_max(
-            Pos2::new(rect.left(), rect.top() + 7.0),
-            Pos2::new(rect.left() + 3.0, rect.bottom() - 7.0),
-        );
-        painter.rect_filled(bar, CornerRadius::same(1), accent);
-    }
-
-    let icon_rect = Rect::from_min_size(
-        Pos2::new(
-            (rect.center().x - 12.0).round(),
-            (rect.center().y - 12.0).round(),
-        ),
-        Vec2::splat(24.0),
-    );
-    atlas.paint(painter, icon, icon_rect, Color32::WHITE);
-
-    response
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(tooltip)
-}
-
 /// Renders a compact icon-only button (`size` x `size` pixel icon inside a
 /// `size + 8` clickable square, at least 24x24) with a subtle hover plate and
 /// the given tooltip.
@@ -714,7 +718,7 @@ pub fn icon_button(
 
     let painter = ui.painter();
     if hovered {
-        let radius = CornerRadius::same(4);
+        let radius = CornerRadius::same(8);
         painter.rect_filled(rect, radius, hover_fill);
         painter.rect_stroke(
             rect,
@@ -739,6 +743,444 @@ pub fn icon_button(
 }
 
 // ============================================================================
+// Cupertino SF vector icon set
+// ============================================================================
+
+fn is_vector_pack(pack: IconPack) -> bool {
+    matches!(pack, IconPack::Signal | IconPack::AppleCupertino)
+}
+
+fn draw_vector_icon(
+    pack: IconPack,
+    painter: &egui::Painter,
+    icon: PixelIcon,
+    rect: Rect,
+    tint: Color32,
+) {
+    if pack == IconPack::Signal {
+        draw_signal_icon(painter, icon, rect, tint);
+    } else {
+        draw_cupertino_icon(painter, icon, rect, tint);
+    }
+}
+
+fn cupertino_arc(cx: f32, cy: f32, r: f32, start_deg: f32, end_deg: f32, steps: usize) -> Vec<(f32, f32)> {
+    (0..=steps)
+        .map(|i| {
+            let t = i as f32 / steps.max(1) as f32;
+            let a = (start_deg + (end_deg - start_deg) * t).to_radians();
+            (cx + r * a.cos(), cy + r * a.sin())
+        })
+        .collect()
+}
+
+fn cupertino_star_points(cx: f32, cy: f32, outer: f32, inner: f32) -> Vec<(f32, f32)> {
+    (0..10)
+        .map(|i| {
+            let a = (-90.0 + i as f32 * 36.0).to_radians();
+            let r = if i % 2 == 0 { outer } else { inner };
+            (cx + r * a.cos(), cy + r * a.sin())
+        })
+        .collect()
+}
+
+fn draw_cupertino_icon(painter: &egui::Painter, icon: PixelIcon, rect: Rect, tint: Color32) {
+    let tint = match icon {
+        PixelIcon::FolderClosed
+        | PixelIcon::FolderOpen
+        | PixelIcon::FileParent
+        | PixelIcon::NewFolder => Color32::from_rgb(0x5A, 0xA7, 0xFF),
+        PixelIcon::StarFilled => Color32::from_rgb(0xFF, 0xD6, 0x0A),
+        PixelIcon::FileCode => Color32::from_rgb(0x64, 0xD2, 0xFF),
+        PixelIcon::FileArchive => Color32::from_rgb(0xF5, 0xA6, 0x23),
+        PixelIcon::FileBinary => Color32::from_rgb(0xC7, 0x92, 0xEA),
+        _ => tint,
+    };
+    let s = rect.width().min(rect.height()).max(4.0);
+    let ox = rect.center().x - s * 0.5;
+    let oy = rect.center().y - s * 0.5;
+    let p = |x: f32, y: f32| Pos2::new(ox + x / 24.0 * s, oy + y / 24.0 * s);
+    let sw = (s * 0.072).clamp(1.25, 2.0);
+    let stroke = Stroke::new(sw, tint);
+    let line = |a: (f32, f32), b: (f32, f32)| {
+        painter.line_segment([p(a.0, a.1), p(b.0, b.1)], stroke);
+    };
+    let poly = |points: &[(f32, f32)]| {
+        let pts = points.iter().map(|&(x, y)| p(x, y)).collect::<Vec<_>>();
+        painter.add(Shape::line(pts, stroke));
+    };
+    let closed = |points: &[(f32, f32)]| {
+        let pts = points.iter().map(|&(x, y)| p(x, y)).collect::<Vec<_>>();
+        painter.add(Shape::closed_line(pts, Stroke::new(sw, tint)));
+    };
+    let fill_poly = |points: &[(f32, f32)]| {
+        let pts = points.iter().map(|&(x, y)| p(x, y)).collect::<Vec<_>>();
+        painter.add(Shape::convex_polygon(pts, tint, Stroke::NONE));
+    };
+    let circle = |cx: f32, cy: f32, r: f32| {
+        painter.circle_stroke(p(cx, cy), r / 24.0 * s, Stroke::new(sw, tint));
+    };
+    let dot = |cx: f32, cy: f32, r: f32| {
+        painter.circle_filled(p(cx, cy), r / 24.0 * s, tint);
+    };
+    let radius_px = |units: f32| -> u8 { (units / 24.0 * s).round().clamp(1.0, 255.0) as u8 };
+    let rrect = |x: f32, y: f32, w: f32, h: f32, rad: f32| {
+        let rr = Rect::from_min_max(p(x, y), p(x + w, y + h));
+        painter.rect_stroke(
+            rr,
+            CornerRadius::same(radius_px(rad)),
+            Stroke::new(sw, tint),
+            StrokeKind::Inside,
+        );
+    };
+    let fill_rrect = |x: f32, y: f32, w: f32, h: f32, rad: f32, fill: Color32| {
+        let rr = Rect::from_min_max(p(x, y), p(x + w, y + h));
+        painter.rect_filled(rr, CornerRadius::same(radius_px(rad)), fill);
+    };
+    let prompt_glyph = |color: Color32| {
+        let color = if color == Color32::WHITE && tint != Color32::WHITE {
+            tint
+        } else {
+            color
+        };
+        let st = Stroke::new((s * 0.085).clamp(1.4, 2.3), color);
+        painter.line_segment([p(7.0, 8.4), p(10.8, 12.0)], st);
+        painter.line_segment([p(10.8, 12.0), p(7.0, 15.6)], st);
+        painter.line_segment([p(13.0, 15.8), p(17.0, 15.8)], st);
+    };
+
+    match icon {
+        PixelIcon::Logo => {
+            fill_rrect(1.5, 1.5, 21.0, 21.0, 6.0, Color32::from_rgb(0x18, 0x7A, 0xF2));
+            let rr = Rect::from_min_max(p(1.5, 1.5), p(22.5, 22.5));
+            painter.rect_stroke(
+                rr,
+                CornerRadius::same(radius_px(6.0)),
+                Stroke::new(1.0, Color32::from_white_alpha(60)),
+                StrokeKind::Inside,
+            );
+            // Subtle top gloss
+            let gloss = Rect::from_min_max(p(3.2, 2.4), p(20.8, 10.5));
+            painter.rect_filled(
+                gloss,
+                CornerRadius::same(radius_px(4.0)),
+                Color32::from_white_alpha(18),
+            );
+            let st = Stroke::new((s * 0.09).clamp(1.5, 2.4), Color32::WHITE);
+            painter.line_segment([p(6.8, 8.6), p(10.8, 12.0)], st);
+            painter.line_segment([p(10.8, 12.0), p(6.8, 15.4)], st);
+            painter.line_segment([p(13.2, 15.6), p(17.2, 15.6)], st);
+        }
+        PixelIcon::ShellPowerShell => {
+            fill_rrect(2.0, 2.5, 20.0, 19.0, 5.0, Color32::from_rgb(0x1F, 0x6F, 0xE5));
+            prompt_glyph(Color32::WHITE);
+        }
+        PixelIcon::ShellCmd => {
+            fill_rrect(2.0, 2.5, 20.0, 19.0, 5.0, Color32::from_rgb(0x4B, 0x52, 0x61));
+            prompt_glyph(Color32::WHITE);
+        }
+        PixelIcon::ShellWsl => {
+            fill_rrect(2.0, 2.5, 20.0, 19.0, 5.0, Color32::from_rgb(0x14, 0x17, 0x1D));
+            let rr = Rect::from_min_max(p(2.0, 2.5), p(22.0, 21.5));
+            painter.rect_stroke(
+                rr,
+                CornerRadius::same(radius_px(5.0)),
+                Stroke::new(1.0, Color32::from_white_alpha(40)),
+                StrokeKind::Inside,
+            );
+            let st = Stroke::new((s * 0.085).clamp(1.4, 2.3), Color32::from_rgb(0xF6, 0xA6, 0x23));
+            painter.line_segment([p(7.0, 8.4), p(10.8, 12.0)], st);
+            painter.line_segment([p(10.8, 12.0), p(7.0, 15.6)], st);
+            painter.line_segment([p(13.0, 15.8), p(17.0, 15.8)], st);
+        }
+        PixelIcon::ShellBash => {
+            fill_rrect(2.0, 2.5, 20.0, 19.0, 5.0, Color32::from_rgb(0x2E, 0x34, 0x40));
+            prompt_glyph(Color32::from_rgb(0x6E, 0xE7, 0x87));
+        }
+        PixelIcon::Home => {
+            poly(&[(3.2, 11.2), (12.0, 3.8), (20.8, 11.2)]);
+            poly(&[(5.6, 9.6), (5.6, 20.2), (18.4, 20.2), (18.4, 9.6)]);
+            poly(&[(10.0, 20.2), (10.0, 14.4), (14.0, 14.4), (14.0, 20.2)]);
+        }
+        PixelIcon::NewSession => {
+            line((12.0, 5.0), (12.0, 19.0));
+            line((5.0, 12.0), (19.0, 12.0));
+        }
+        PixelIcon::SplitSingle => rrect(3.5, 4.5, 17.0, 15.0, 3.5),
+        PixelIcon::SplitH => {
+            rrect(3.0, 4.5, 18.0, 15.0, 3.5);
+            line((12.0, 4.5), (12.0, 19.5));
+        }
+        PixelIcon::SplitV => {
+            rrect(3.0, 4.5, 18.0, 15.0, 3.5);
+            line((3.0, 12.0), (21.0, 12.0));
+        }
+        PixelIcon::SplitQuad => {
+            rrect(3.0, 4.5, 18.0, 15.0, 3.5);
+            line((12.0, 4.5), (12.0, 19.5));
+            line((3.0, 12.0), (21.0, 12.0));
+        }
+        PixelIcon::MultiExec => {
+            dot(12.0, 12.0, 2.1);
+            let right1 = cupertino_arc(12.0, 12.0, 5.2, -52.0, 52.0, 8);
+            let left1 = cupertino_arc(12.0, 12.0, 5.2, 128.0, 232.0, 8);
+            let right2 = cupertino_arc(12.0, 12.0, 9.0, -48.0, 48.0, 10);
+            let left2 = cupertino_arc(12.0, 12.0, 9.0, 132.0, 228.0, 10);
+            poly(&right1);
+            poly(&left1);
+            poly(&right2);
+            poly(&left2);
+        }
+        PixelIcon::Sftp => {
+            closed(&[
+                (3.0, 7.0),
+                (9.0, 7.0),
+                (11.0, 9.5),
+                (21.0, 9.5),
+                (21.0, 19.0),
+                (3.0, 19.0),
+            ]);
+            line((9.3, 16.5), (9.3, 12.0));
+            poly(&[(7.5, 13.7), (9.3, 11.9), (11.1, 13.7)]);
+            line((14.7, 12.0), (14.7, 16.5));
+            poly(&[(12.9, 14.8), (14.7, 16.6), (16.5, 14.8)]);
+        }
+        PixelIcon::Tunnel => {
+            line((4.5, 8.5), (19.0, 8.5));
+            poly(&[(15.8, 5.6), (19.2, 8.5), (15.8, 11.4)]);
+            line((19.5, 15.5), (5.0, 15.5));
+            poly(&[(8.2, 12.6), (4.8, 15.5), (8.2, 18.4)]);
+        }
+        PixelIcon::Snippets => {
+            poly(&[(9.0, 6.5), (4.5, 12.0), (9.0, 17.5)]);
+            poly(&[(15.0, 6.5), (19.5, 12.0), (15.0, 17.5)]);
+            line((13.4, 5.6), (10.6, 18.4));
+        }
+        PixelIcon::AiRobot | PixelIcon::AiSpark => {
+            let big = icon == PixelIcon::AiRobot;
+            let (cx, cy, outer) = if big { (10.5, 11.2, 6.8) } else { (12.0, 12.0, 8.5) };
+            let spark = |cx: f32, cy: f32, outer: f32| {
+                let inner = outer * 0.30;
+                closed(&[
+                    (cx, cy - outer),
+                    (cx + inner, cy - inner),
+                    (cx + outer, cy),
+                    (cx + inner, cy + inner),
+                    (cx, cy + outer),
+                    (cx - inner, cy + inner),
+                    (cx - outer, cy),
+                    (cx - inner, cy - inner),
+                ]);
+            };
+            spark(cx, cy, outer);
+            if big {
+                spark(18.0, 18.2, 3.2);
+                dot(18.0, 5.2, 1.2);
+            } else {
+                dot(cx, cy, 1.8);
+            }
+        }
+        PixelIcon::Search => {
+            circle(10.3, 10.3, 5.6);
+            line((14.6, 14.6), (20.2, 20.2));
+        }
+        PixelIcon::CommandPalette => {
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "⌘",
+                FontId::proportional(s * 0.94),
+                tint,
+            );
+        }
+        PixelIcon::Settings => {
+            line((4.0, 6.5), (8.8, 6.5));
+            line((13.2, 6.5), (20.0, 6.5));
+            circle(11.0, 6.5, 2.1);
+            line((4.0, 12.0), (13.3, 12.0));
+            line((17.7, 12.0), (20.0, 12.0));
+            circle(15.5, 12.0, 2.1);
+            line((4.0, 17.5), (6.3, 17.5));
+            line((10.7, 17.5), (20.0, 17.5));
+            circle(8.5, 17.5, 2.1);
+        }
+        PixelIcon::SidebarDock => {
+            rrect(3.0, 4.5, 18.0, 15.0, 4.0);
+            line((9.0, 4.5), (9.0, 19.5));
+        }
+        PixelIcon::ExportLog => {
+            poly(&[(4.0, 14.5), (4.0, 20.0), (20.0, 20.0), (20.0, 14.5)]);
+            line((12.0, 16.0), (12.0, 4.0));
+            poly(&[(7.4, 8.6), (12.0, 4.0), (16.6, 8.6)]);
+        }
+        PixelIcon::SshServer => {
+            rrect(3.5, 4.0, 17.0, 6.5, 2.8);
+            rrect(3.5, 13.5, 17.0, 6.5, 2.8);
+            dot(7.2, 7.25, 1.1);
+            dot(7.2, 16.75, 1.1);
+            line((11.0, 7.25), (17.2, 7.25));
+            line((11.0, 16.75), (17.2, 16.75));
+        }
+        PixelIcon::QuickConnect => {
+            closed(&[
+                (13.2, 2.6),
+                (5.2, 13.4),
+                (11.0, 13.4),
+                (10.4, 21.4),
+                (18.8, 10.2),
+                (13.0, 10.2),
+            ]);
+        }
+        PixelIcon::FolderClosed => {
+            closed(&[
+                (3.0, 7.0),
+                (9.0, 7.0),
+                (11.0, 9.4),
+                (21.0, 9.4),
+                (21.0, 19.0),
+                (3.0, 19.0),
+            ]);
+            line((3.0, 11.2), (21.0, 11.2));
+        }
+        PixelIcon::FolderOpen => {
+            closed(&[
+                (3.0, 7.0),
+                (9.0, 7.0),
+                (11.0, 9.4),
+                (20.2, 9.4),
+                (18.6, 19.0),
+                (3.0, 19.0),
+            ]);
+            line((3.0, 11.4), (20.4, 11.4));
+        }
+        PixelIcon::FileText => {
+            closed(&[(6.0, 3.2), (14.2, 3.2), (19.0, 8.0), (19.0, 20.8), (6.0, 20.8)]);
+            poly(&[(14.2, 3.2), (14.2, 8.0), (19.0, 8.0)]);
+            line((9.0, 12.2), (16.0, 12.2));
+            line((9.0, 15.4), (16.0, 15.4));
+            line((9.0, 18.4), (13.5, 18.4));
+        }
+        PixelIcon::FileCode => {
+            closed(&[(6.0, 3.2), (14.2, 3.2), (19.0, 8.0), (19.0, 20.8), (6.0, 20.8)]);
+            poly(&[(14.2, 3.2), (14.2, 8.0), (19.0, 8.0)]);
+            poly(&[(10.2, 12.6), (8.0, 15.4), (10.2, 18.2)]);
+            poly(&[(14.8, 12.6), (17.0, 15.4), (14.8, 18.2)]);
+        }
+        PixelIcon::FileArchive => {
+            closed(&[(6.0, 3.2), (14.2, 3.2), (19.0, 8.0), (19.0, 20.8), (6.0, 20.8)]);
+            poly(&[(14.2, 3.2), (14.2, 8.0), (19.0, 8.0)]);
+            poly(&[(10.6, 11.2), (13.2, 12.8), (10.6, 14.4), (13.2, 16.0), (10.6, 17.6)]);
+            line((12.0, 17.6), (12.0, 19.2));
+        }
+        PixelIcon::FileBinary => {
+            closed(&[(6.0, 3.2), (14.2, 3.2), (19.0, 8.0), (19.0, 20.8), (6.0, 20.8)]);
+            poly(&[(14.2, 3.2), (14.2, 8.0), (19.0, 8.0)]);
+            rrect(9.2, 12.2, 6.6, 5.0, 1.3);
+            line((10.2, 12.2), (10.2, 10.8));
+            line((14.8, 12.2), (14.8, 10.8));
+            line((10.2, 17.2), (10.2, 18.6));
+            line((14.8, 17.2), (14.8, 18.6));
+        }
+        PixelIcon::FileParent => {
+            closed(&[
+                (3.0, 7.0),
+                (9.0, 7.0),
+                (11.0, 9.4),
+                (21.0, 9.4),
+                (21.0, 19.0),
+                (3.0, 19.0),
+            ]);
+            line((12.0, 16.4), (12.0, 11.8));
+            poly(&[(9.8, 13.8), (12.0, 11.6), (14.2, 13.8)]);
+        }
+        PixelIcon::StarOutline => {
+            let pts = cupertino_star_points(12.0, 12.4, 8.6, 3.9);
+            closed(&pts);
+        }
+        PixelIcon::StarFilled => {
+            let pts = cupertino_star_points(12.0, 12.4, 8.6, 3.9);
+            let center = p(12.0, 12.4);
+            for i in 0..10 {
+                let a = p(pts[i].0, pts[i].1);
+                let b = p(pts[(i + 1) % 10].0, pts[(i + 1) % 10].1);
+                painter.add(Shape::convex_polygon(vec![center, a, b], tint, Stroke::NONE));
+            }
+        }
+        PixelIcon::Upload => {
+            poly(&[(4.0, 14.8), (4.0, 20.0), (20.0, 20.0), (20.0, 14.8)]);
+            line((12.0, 16.0), (12.0, 4.0));
+            poly(&[(7.4, 8.6), (12.0, 4.0), (16.6, 8.6)]);
+        }
+        PixelIcon::Download => {
+            poly(&[(4.0, 14.8), (4.0, 20.0), (20.0, 20.0), (20.0, 14.8)]);
+            line((12.0, 4.0), (12.0, 16.0));
+            poly(&[(7.4, 11.4), (12.0, 16.0), (16.6, 11.4)]);
+        }
+        PixelIcon::NewFolder => {
+            closed(&[
+                (3.0, 7.0),
+                (9.0, 7.0),
+                (11.0, 9.4),
+                (21.0, 9.4),
+                (21.0, 19.0),
+                (3.0, 19.0),
+            ]);
+            line((16.2, 11.8), (16.2, 16.6));
+            line((13.8, 14.2), (18.6, 14.2));
+        }
+        PixelIcon::Trash => {
+            line((5.0, 7.0), (19.0, 7.0));
+            poly(&[(9.2, 7.0), (9.9, 4.4), (14.1, 4.4), (14.8, 7.0)]);
+            poly(&[(6.5, 7.0), (7.4, 20.0), (16.6, 20.0), (17.5, 7.0)]);
+            line((10.2, 10.6), (10.2, 16.8));
+            line((13.8, 10.6), (13.8, 16.8));
+        }
+        PixelIcon::Refresh => {
+            let arc = cupertino_arc(12.0, 12.0, 7.0, -55.0, 235.0, 22);
+            let pts = arc.iter().map(|&(x, y)| p(x, y)).collect::<Vec<_>>();
+            painter.add(Shape::line(pts, stroke));
+            let (ex, ey) = *arc.last().unwrap();
+            let end = p(ex, ey);
+            let back = p(ex - 3.4, ey + 2.6);
+            let side = p(ex + 2.4, ey + 3.4);
+            painter.line_segment([end, back], stroke);
+            painter.line_segment([end, side], stroke);
+        }
+        PixelIcon::Edit => {
+            closed(&[
+                (4.0, 20.0),
+                (4.9, 15.4),
+                (15.4, 4.9),
+                (19.1, 8.6),
+                (8.6, 19.1),
+            ]);
+            line((13.2, 7.1), (16.9, 10.8));
+        }
+        PixelIcon::Play => {
+            fill_poly(&[(8.0, 5.0), (19.0, 12.0), (8.0, 19.0)]);
+        }
+        PixelIcon::Copy | PixelIcon::Duplicate => {
+            rrect(3.8, 3.8, 11.4, 11.4, 2.8);
+            rrect(8.8, 8.8, 11.4, 11.4, 2.8);
+            if icon == PixelIcon::Duplicate {
+                line((14.5, 12.0), (14.5, 17.0));
+                line((12.0, 14.5), (17.0, 14.5));
+            }
+        }
+        PixelIcon::Key => {
+            circle(8.2, 15.8, 4.2);
+            line((11.3, 12.7), (20.2, 3.8));
+            line((16.4, 7.6), (18.7, 9.9));
+            line((18.4, 5.6), (20.4, 7.6));
+        }
+        PixelIcon::Close => {
+            line((6.2, 6.2), (17.8, 17.8));
+            line((17.8, 6.2), (6.2, 17.8));
+        }
+    }
+}
+
+// ============================================================================
 // Tests
 // ============================================================================
 
@@ -750,7 +1192,7 @@ mod tests {
     fn every_icon_has_valid_32x32_and_16x16_rgba_without_magenta_leaks() {
         assert_eq!(PixelIcon::ALL.len(), ICON_COUNT, "expected all 44 icons");
         assert_eq!(ALL.len(), PixelIcon::ALL.len());
-        assert_eq!(IconPack::ALL.len(), 7);
+        assert_eq!(IconPack::ALL.len(), 8);
 
         let mut seen = std::collections::HashSet::new();
         let mut names = std::collections::HashSet::new();
@@ -800,7 +1242,7 @@ mod tests {
     fn atlas_switches_packs_and_loads_previews() {
         let ctx = egui::Context::default();
         let mut atlas = PixelIconAtlas::default();
-        assert_eq!(atlas.active_pack(), IconPack::Win2kClassic);
+        assert_eq!(atlas.active_pack(), IconPack::Signal);
         atlas.ensure_loaded_pack(&ctx, IconPack::IsoBeos);
         assert_eq!(atlas.active_pack(), IconPack::IsoBeos);
         let t32 = atlas.get(PixelIcon::Logo).expect("beos logo should load");
@@ -911,11 +1353,17 @@ mod tests {
         for &icon in PixelIcon::ALL {
             let t32 = atlas.get(icon).expect("32x32 icon should be loaded");
             assert_eq!(t32.resolution(), [32, 32]);
-            assert_eq!(t32.name(), format!("ams_pixel_icon32_{}", icon.name()));
+            assert_eq!(
+                t32.name(),
+                format!("ams_pixel_icon32_signal_{}", icon.name())
+            );
 
             let t16 = atlas.get_16(icon).expect("16x16 icon should be loaded");
             assert_eq!(t16.resolution(), [16, 16]);
-            assert_eq!(t16.name(), format!("ams_pixel_icon16_{}", icon.name()));
+            assert_eq!(
+                t16.name(),
+                format!("ams_pixel_icon16_signal_{}", icon.name())
+            );
         }
 
         let ids_before: Vec<_> = PixelIcon::ALL
@@ -994,28 +1442,6 @@ mod tests {
                     }
                 });
                 ui.horizontal(|ui| {
-                    let rail_active = rail_button(
-                        ui,
-                        &atlas,
-                        PixelIcon::AiRobot,
-                        "AI Hub",
-                        true,
-                        accent,
-                        bg_hover,
-                        bg_active,
-                    );
-                    assert_eq!(rail_active.rect.size(), Vec2::splat(38.0));
-                    let rail_idle = rail_button(
-                        ui,
-                        &atlas,
-                        PixelIcon::SshServer,
-                        "Hosts",
-                        false,
-                        accent,
-                        bg_hover,
-                        bg_active,
-                    );
-                    assert_eq!(rail_idle.rect.size(), Vec2::splat(38.0));
                     let close = icon_button(ui, &atlas, PixelIcon::Close, 16.0, "Close");
                     assert_eq!(close.rect.size(), Vec2::splat(24.0));
                     let settings = icon_button(ui, &atlas, PixelIcon::Settings, 24.0, "Settings");

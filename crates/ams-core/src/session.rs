@@ -827,6 +827,12 @@ impl SessionManager {
         Ok(removed)
     }
 
+    pub fn mark_saved_used(&self, id: &str) {
+        let mut store = self.saved_store.write();
+        store.mark_used(id);
+        let _ = self.persist_saved_store(&store);
+    }
+
     pub fn toggle_saved_favorite(&self, id: &str) -> anyhow::Result<bool> {
         let mut store = self.saved_store.write();
         let favorite = store.toggle_favorite(id)?;

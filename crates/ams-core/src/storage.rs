@@ -28,6 +28,16 @@ pub enum AuthMethod {
 #[serde(rename_all = "snake_case")]
 pub enum ThemeName {
     #[default]
+    MonoIce,
+    #[serde(alias = "signal_graphite")]
+    SignalOrange,
+    AcidLime,
+    VioletNight,
+    MintPhosphor,
+    AmberInstrument,
+    SignalPaper,
+    #[serde(alias = "aurora", alias = "midnight")]
+    CupertinoDark,
     #[serde(alias = "obsidian", alias = "moba_dark")]
     MobaGraphite,
     #[serde(alias = "tokyo_night")]
@@ -48,6 +58,14 @@ pub enum ThemeName {
 impl ThemeName {
     pub fn label(self) -> &'static str {
         match self {
+            Self::MonoIce => "Mono Ice",
+            Self::SignalOrange => "Signal Orange",
+            Self::AcidLime => "Acid Lime",
+            Self::VioletNight => "Violet Night",
+            Self::MintPhosphor => "Mint Phosphor",
+            Self::AmberInstrument => "Amber Instrument",
+            Self::SignalPaper => "Signal Paper",
+            Self::CupertinoDark => "Cupertino Dark",
             Self::MobaGraphite => "Moba Graphite",
             Self::MobaClassic => "Moba Classic",
             Self::CarbonMono => "Carbon Mono",
@@ -69,7 +87,15 @@ impl ThemeName {
         Self::ALL[(idx + 1) % Self::ALL.len()]
     }
 
-    pub const ALL: [ThemeName; 13] = [
+    pub const ALL: [ThemeName; 21] = [
+        Self::MonoIce,
+        Self::SignalOrange,
+        Self::AcidLime,
+        Self::VioletNight,
+        Self::MintPhosphor,
+        Self::AmberInstrument,
+        Self::SignalPaper,
+        Self::CupertinoDark,
         Self::MobaGraphite,
         Self::MobaClassic,
         Self::CarbonMono,
@@ -90,6 +116,7 @@ impl ThemeName {
 #[serde(rename_all = "snake_case")]
 pub enum IconPack {
     #[default]
+    Signal,
     Win2kClassic,
     IsoBeos,
     IndieAseprite,
@@ -102,18 +129,20 @@ pub enum IconPack {
 impl IconPack {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Signal => "Signal",
             Self::Win2kClassic => "Win2K Classic",
             Self::IsoBeos => "Isometric BeOS",
             Self::IndieAseprite => "Indie Aseprite",
             Self::Pc98Hardware => "PC-98 Enamel",
             Self::CrtDither => "CRT Dither",
             Self::AnomalyEditorial => "Anomaly Editorial",
-            Self::AppleCupertino => "Apple Cupertino",
+            Self::AppleCupertino => "Cupertino SF",
         }
     }
 
     pub fn slug(self) -> &'static str {
         match self {
+            Self::Signal => "signal",
             Self::Win2kClassic => "win2k",
             Self::IsoBeos => "iso_beos",
             Self::IndieAseprite => "indie_aseprite",
@@ -129,14 +158,15 @@ impl IconPack {
         Self::ALL[(idx + 1) % Self::ALL.len()]
     }
 
-    pub const ALL: [IconPack; 7] = [
+    pub const ALL: [IconPack; 8] = [
+        Self::Signal,
+        Self::AppleCupertino,
         Self::Win2kClassic,
         Self::IsoBeos,
         Self::IndieAseprite,
         Self::Pc98Hardware,
         Self::CrtDither,
         Self::AnomalyEditorial,
-        Self::AppleCupertino,
     ];
 }
 
@@ -170,6 +200,11 @@ pub struct SavedSession {
     pub favorite: bool,
     #[serde(default = "Utc::now")]
     pub created_at: DateTime<Utc>,
+    /// Last time this entry was launched (drives "Recent" on Home).
+    #[serde(default)]
+    pub last_used: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub use_count: u32,
 }
 
 fn default_ssh_port() -> u16 {
@@ -199,6 +234,8 @@ impl SavedSession {
             startup_command: None,
             favorite: false,
             created_at: Utc::now(),
+            last_used: None,
+            use_count: 0,
         }
     }
 
@@ -219,6 +256,8 @@ impl SavedSession {
             startup_command: None,
             favorite: false,
             created_at: Utc::now(),
+            last_used: None,
+            use_count: 0,
         }
     }
 }
@@ -276,6 +315,14 @@ impl SessionStore {
         let before = self.sessions.len();
         self.sessions.retain(|s| s.id != id);
         self.sessions.len() != before
+    }
+
+    /// Records a launch of `id` (recency + frequency). Missing ids are ignored.
+    pub fn mark_used(&mut self, id: &str) {
+        if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
+            s.last_used = Some(Utc::now());
+            s.use_count = s.use_count.saturating_add(1);
+        }
     }
 
     /// Flips the `favorite` flag of a saved session and returns the new value.
@@ -347,13 +394,16 @@ pub struct AppSettings {
     pub compact_toolbar: bool,
     #[serde(default = "default_true")]
     pub sftp_follow_terminal: bool,
+    /// Internal schema version for one-time appearance upgrades.
+    #[serde(default)]
+    pub appearance_version: u8,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            theme: ThemeName::MobaGraphite,
-            icon_pack: IconPack::Win2kClassic,
+            theme: ThemeName::MonoIce,
+            icon_pack: IconPack::Signal,
             font_size: 14.0,
             font_family: "Cascadia Mono".to_string(),
             scrollback_lines: 10_000,
@@ -364,9 +414,10 @@ impl Default for AppSettings {
             right_click_paste: true,
             copy_on_select: false,
             sidebar_visible: true,
-            sidebar_width: 268.0,
+            sidebar_width: 288.0,
             compact_toolbar: false,
             sftp_follow_terminal: true,
+            appearance_version: 3,
         }
     }
 }
@@ -379,10 +430,40 @@ impl AppSettings {
         if !path.exists() {
             return Self::default();
         }
-        std::fs::read_to_string(&path)
+        let parsed = std::fs::read_to_string(&path)
             .ok()
-            .and_then(|s| toml::from_str(&s).ok())
-            .unwrap_or_default()
+            .and_then(|s| toml::from_str::<Self>(&s).ok());
+        let Some(mut settings) = parsed else {
+            return Self::default();
+        };
+        if settings.appearance_version == 0 {
+            if settings.theme == ThemeName::MobaGraphite {
+                settings.theme = ThemeName::CupertinoDark;
+            }
+            if settings.icon_pack == IconPack::Win2kClassic {
+                settings.icon_pack = IconPack::AppleCupertino;
+            }
+            settings.appearance_version = 2;
+            let _ = settings.save_default();
+        }
+        if settings.appearance_version < 3 {
+            // Signal identity: move users still on the previous house look.
+            if matches!(
+                settings.theme,
+                ThemeName::CupertinoDark | ThemeName::MobaGraphite
+            ) {
+                settings.theme = ThemeName::MonoIce;
+            }
+            if matches!(
+                settings.icon_pack,
+                IconPack::AppleCupertino | IconPack::Win2kClassic
+            ) {
+                settings.icon_pack = IconPack::Signal;
+            }
+            settings.appearance_version = 3;
+            let _ = settings.save_default();
+        }
+        settings
     }
 
     pub fn save_default(&self) -> anyhow::Result<()> {
@@ -630,5 +711,13 @@ font_size = 13.0
         let parsed: AppSettings = toml::from_str(legacy_toml).unwrap();
         assert!(parsed.sftp_follow_terminal);
         assert!(AppSettings::default().sftp_follow_terminal);
+    }
+
+    #[test]
+    fn default_appearance_is_mono_ice_with_signal_icons() {
+        let defaults = AppSettings::default();
+        assert_eq!(defaults.theme, ThemeName::MonoIce);
+        assert_eq!(defaults.icon_pack, IconPack::Signal);
+        assert_eq!(defaults.appearance_version, 3);
     }
 }

@@ -12,13 +12,13 @@ use egui::{
 
 use crate::actions::{AppAction, SftpBrowserState, SidebarTab};
 use crate::home::icon_for_shell_type;
-use crate::pixel_icons::{PixelIcon, PixelIconAtlas, icon_button, rail_button};
+use crate::pixel_icons::{PixelIcon, PixelIconAtlas, icon_button};
 use crate::split_pane::SplitDir;
 use crate::theme::AppTheme;
 
-const TREE_ROW_HEIGHT: f32 = 26.0;
-const COMPACT_ROW_HEIGHT: f32 = 24.0;
-const ROW_TRIGGER_SIZE: f32 = 18.0;
+const TREE_ROW_HEIGHT: f32 = 32.0;
+const COMPACT_ROW_HEIGHT: f32 = 30.0;
+const ROW_TRIGGER_SIZE: f32 = 20.0;
 
 #[derive(Debug, Clone)]
 pub struct TunnelDraftState {
@@ -62,86 +62,6 @@ impl SidebarState {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn render_activity_rail(
-    ui: &mut Ui,
-    atlas: &PixelIconAtlas,
-    sidebar_visible: bool,
-    active_tab: SidebarTab,
-    theme: &AppTheme,
-    actions: &mut Vec<AppAction>,
-) {
-    ui.vertical_centered(|ui| {
-        ui.add_space(4.0);
-        let items = [
-            (SidebarTab::Sessions, PixelIcon::SshServer, "Sessions Tree"),
-            (SidebarTab::Sftp, PixelIcon::Sftp, "SFTP Browser"),
-            (SidebarTab::Snippets, PixelIcon::Snippets, "Snippets & Macros"),
-            (SidebarTab::Tunnels, PixelIcon::Tunnel, "SSH Tunnels (-L)"),
-            (SidebarTab::AiHub, PixelIcon::AiRobot, "AI MCP Hub"),
-        ];
-
-        for (tab, icon, tooltip) in items {
-            let is_active = sidebar_visible && active_tab == tab;
-            if rail_button(
-                ui,
-                atlas,
-                icon,
-                tooltip,
-                is_active,
-                theme.accent,
-                theme.bg_hover,
-                theme.bg_surface,
-            )
-            .clicked()
-            {
-                if is_active {
-                    actions.push(AppAction::ToggleSidebar);
-                } else {
-                    actions.push(AppAction::SelectSidebarTab(tab));
-                }
-            }
-            ui.add_space(2.0);
-        }
-
-        ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-            ui.add_space(4.0);
-            if rail_button(
-                ui,
-                atlas,
-                PixelIcon::Settings,
-                "Settings",
-                false,
-                theme.accent,
-                theme.bg_hover,
-                theme.bg_surface,
-            )
-            .clicked()
-            {
-                actions.push(AppAction::OpenSettingsModal);
-            }
-            if rail_button(
-                ui,
-                atlas,
-                PixelIcon::SidebarDock,
-                if sidebar_visible {
-                    "Collapse Sidebar (Ctrl+B)"
-                } else {
-                    "Expand Sidebar (Ctrl+B)"
-                },
-                sidebar_visible,
-                theme.accent,
-                theme.bg_hover,
-                theme.bg_surface,
-            )
-            .clicked()
-            {
-                actions.push(AppAction::ToggleSidebar);
-            }
-        });
-    });
-}
-
-#[allow(clippy::too_many_arguments)]
 pub fn render_sidebar_drawer(
     ui: &mut Ui,
     atlas: &PixelIconAtlas,
@@ -153,29 +73,46 @@ pub fn render_sidebar_drawer(
     theme: &AppTheme,
     actions: &mut Vec<AppAction>,
 ) {
-    let (header_icon, header_title) = match state.active_tab {
-        SidebarTab::Sessions => (PixelIcon::SshServer, "SESSIONS"),
-        SidebarTab::Sftp => (PixelIcon::Sftp, "SFTP BROWSER"),
-        SidebarTab::Snippets => (PixelIcon::Snippets, "SNIPPETS & MACROS"),
-        SidebarTab::Tunnels => (PixelIcon::Tunnel, "SSH TUNNELS"),
-        SidebarTab::AiHub => (PixelIcon::AiRobot, "AI MCP HUB"),
+    let (header_icon, header_title, header_subtitle) = match state.active_tab {
+        SidebarTab::Sessions => (PixelIcon::SshServer, "Sessions", "Local shells & SSH hosts"),
+        SidebarTab::Sftp => (PixelIcon::Sftp, "Files", "Remote SFTP browser"),
+        SidebarTab::Snippets => (PixelIcon::Snippets, "Snippets", "Saved commands & macros"),
+        SidebarTab::Tunnels => (PixelIcon::Tunnel, "Tunnels", "SSH port forwarding"),
+        SidebarTab::AiHub => (PixelIcon::AiRobot, "AI Hub", "MCP server & agent activity"),
     };
 
     ui.horizontal(|ui| {
-        atlas.image(ui, header_icon, 16.0);
-        ui.label(
-            RichText::new(header_title)
-                .size(11.0)
-                .strong()
-                .color(theme.fg_primary),
-        );
+        let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+        atlas.paint_colored(ui.painter(), header_icon, icon_rect, theme.accent);
+        ui.add_space(2.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.label(
+                RichText::new(header_title)
+                    .size(15.0)
+                    .color(theme.fg_primary),
+            );
+            ui.label(
+                RichText::new(header_subtitle)
+                    .size(10.5)
+                    .color(theme.fg_muted),
+            );
+        });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if icon_button(ui, atlas, PixelIcon::Close, 12.0, "Collapse Sidebar").clicked() {
+            if icon_button(
+                ui,
+                atlas,
+                PixelIcon::SidebarDock,
+                13.0,
+                "Collapse sidebar (Ctrl+B)",
+            )
+            .clicked()
+            {
                 actions.push(AppAction::ToggleSidebar);
             }
         });
     });
-    ui.separator();
+    ui.add_space(10.0);
 
     match state.active_tab {
         SidebarTab::Sessions => {
@@ -203,6 +140,39 @@ pub fn render_sidebar_drawer(
             render_ai_hub_tab(ui, atlas, state, manager, agent_port, theme, actions);
         }
     }
+}
+
+/// Files island: the SFTP browser as its own screen next to the terminal.
+pub fn render_sftp_island(
+    ui: &mut Ui,
+    atlas: &PixelIconAtlas,
+    state: &mut SidebarState,
+    manager: &Arc<SessionManager>,
+    active_session_id: Option<&str>,
+    theme: &AppTheme,
+    actions: &mut Vec<AppAction>,
+) {
+    ui.horizontal(|ui| {
+        let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+        atlas.paint_colored(ui.painter(), PixelIcon::Sftp, icon_rect, theme.fg_muted);
+        ui.add_space(2.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.label(RichText::new("Files").size(15.0).color(theme.fg_primary));
+            ui.label(
+                RichText::new("Remote SFTP browser")
+                    .size(10.5)
+                    .color(theme.fg_muted),
+            );
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if icon_button(ui, atlas, PixelIcon::Close, 12.0, "Close files").clicked() {
+                actions.push(AppAction::ToggleSftpPanel);
+            }
+        });
+    });
+    ui.add_space(10.0);
+    render_sftp_tab(ui, atlas, state, manager, active_session_id, theme, actions);
 }
 
 fn paint_text_left(
@@ -254,6 +224,25 @@ fn paint_text_right(
     );
 }
 
+fn section_title(ui: &mut Ui, title: &str, count: Option<usize>, theme: &AppTheme) {
+    ui.horizontal(|ui| {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(title.to_uppercase())
+                .size(10.0)
+                .color(theme.fg_muted),
+        );
+        if let Some(c) = count {
+            ui.label(
+                RichText::new(format!("{c}"))
+                    .size(10.0)
+                    .color(theme.fg_muted.gamma_multiply(0.65)),
+            );
+        }
+    });
+    ui.add_space(2.0);
+}
+
 fn paint_compact_trigger(
     ui: &Ui,
     atlas: &PixelIconAtlas,
@@ -265,16 +254,20 @@ fn paint_compact_trigger(
 ) {
     let painter = ui.painter();
     if hovered {
-        painter.rect_filled(rect, CornerRadius::same(2), theme.bg_surface);
+        painter.rect_filled(rect, CornerRadius::same(7), theme.bg_surface);
         painter.rect_stroke(
             rect,
-            CornerRadius::same(2),
-            Stroke::new(1.0, theme.accent),
+            CornerRadius::same(7),
+            Stroke::new(1.0, theme.border),
             StrokeKind::Inside,
         );
     }
     let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(icon_size));
-    atlas.paint(painter, icon, icon_rect, Color32::WHITE);
+    if hovered {
+        atlas.paint_colored(painter, icon, icon_rect, theme.fg_primary);
+    } else {
+        atlas.paint(painter, icon, icon_rect, Color32::WHITE);
+    }
 }
 
 fn pill_button(ui: &mut Ui, label: &str, selected: bool, theme: &AppTheme) -> bool {
@@ -297,11 +290,11 @@ fn pill_button(ui: &mut Ui, label: &str, selected: bool, theme: &AppTheme) -> bo
         (Color32::TRANSPARENT, theme.border, theme.fg_muted)
     };
     if fill != Color32::TRANSPARENT {
-        painter.rect_filled(rect, CornerRadius::same(2), fill);
+        painter.rect_filled(rect, CornerRadius::same(7), fill);
     }
     painter.rect_stroke(
         rect,
-        CornerRadius::same(2),
+        CornerRadius::same(7),
         Stroke::new(1.0, stroke_color),
         StrokeKind::Inside,
     );
@@ -331,7 +324,7 @@ fn compact_copy_button(
     let painter = ui.painter();
     painter.rect_filled(
         rect,
-        CornerRadius::same(2),
+        CornerRadius::same(7),
         if hovered {
             theme.bg_hover
         } else {
@@ -340,7 +333,7 @@ fn compact_copy_button(
     );
     painter.rect_stroke(
         rect,
-        CornerRadius::same(2),
+        CornerRadius::same(7),
         Stroke::new(1.0, if hovered { theme.accent } else { theme.border }),
         StrokeKind::Inside,
     );
@@ -534,7 +527,7 @@ fn render_breadcrumbs(
             let hovered = response.hovered();
             if hovered {
                 ui.painter()
-                    .rect_filled(rect, CornerRadius::same(2), theme.bg_hover);
+                    .rect_filled(rect, CornerRadius::same(7), theme.bg_hover);
             }
             let is_current = target_path == path;
             let color = if hovered {
@@ -581,32 +574,87 @@ fn render_sessions_tab(
     theme: &AppTheme,
     actions: &mut Vec<AppAction>,
 ) {
-    // Quick SSH connect bar
+    // Quick SSH connect
     ui.horizontal(|ui| {
-        let resp = ui.add(
-            egui::TextEdit::singleline(&mut state.quick_connect)
-                .hint_text("user@host[:22]")
-                .desired_width((ui.available_width() - 34.0).max(90.0)),
-        );
-        let enter_pressed = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        if (icon_button(ui, atlas, PixelIcon::QuickConnect, 15.0, "Quick Connect SSH").clicked()
-            || enter_pressed)
-            && !state.quick_connect.trim().is_empty()
-        {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let button_w = 24.0;
+        let field_w = (ui.available_width() - button_w - 6.0).max(120.0);
+        let text_w = (field_w - 20.0 - 14.0 - 7.0 - 8.0).max(60.0);
+        let quick = egui::Frame::new()
+            .fill(theme.bg_surface)
+            .stroke(Stroke::new(1.0, theme.border))
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(egui::Margin::symmetric(10, 4))
+            .show(ui, |ui| {
+                ui.set_min_width(field_w - 20.0);
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 7.0;
+                    let (icon_rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                    atlas.paint_colored(
+                        ui.painter(),
+                        PixelIcon::QuickConnect,
+                        icon_rect,
+                        theme.accent,
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.quick_connect)
+                            .frame(egui::Frame::NONE)
+                            .margin(egui::Margin::ZERO)
+                            .font(FontId::proportional(12.5))
+                            .text_color(theme.fg_primary)
+                            .hint_text("Quick SSH · user@host[:22]")
+                            .desired_width(text_w),
+                    )
+                })
+                .inner
+            })
+            .inner;
+        let enter_pressed = (quick.lost_focus() || quick.has_focus())
+            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let connect_clicked =
+            icon_button(ui, atlas, PixelIcon::QuickConnect, 15.0, "Connect with SSH").clicked();
+        if (connect_clicked || enter_pressed) && !state.quick_connect.trim().is_empty() {
             actions.push(AppAction::QuickConnectSsh(
                 state.quick_connect.trim().to_string(),
             ));
         }
     });
 
-    ui.add_space(3.0);
+    ui.add_space(6.0);
     ui.horizontal(|ui| {
-        ui.add(
-            egui::TextEdit::singleline(&mut state.filter)
-                .hint_text("Filter sessions...")
-                .desired_width((ui.available_width() - 60.0).max(80.0)),
-        );
-        if icon_button(ui, atlas, PixelIcon::NewSession, 15.0, "New Session Wizard").clicked() {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let field_w = (ui.available_width() - 24.0 * 2.0 - 6.0 * 2.0).max(110.0);
+        let text_w = (field_w - 20.0 - 14.0 - 7.0 - 8.0).max(40.0);
+        egui::Frame::new()
+            .fill(theme.bg_surface)
+            .stroke(Stroke::new(1.0, theme.border))
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(egui::Margin::symmetric(10, 4))
+            .show(ui, |ui| {
+                ui.set_min_width(field_w - 20.0);
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 7.0;
+                    let (icon_rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                    atlas.paint_colored(
+                        ui.painter(),
+                        PixelIcon::Search,
+                        icon_rect,
+                        theme.fg_muted,
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.filter)
+                            .frame(egui::Frame::NONE)
+                            .margin(egui::Margin::ZERO)
+                            .font(FontId::proportional(12.5))
+                            .text_color(theme.fg_primary)
+                            .hint_text("Search sessions…")
+                            .desired_width(text_w),
+                    )
+                });
+            });
+        if icon_button(ui, atlas, PixelIcon::NewSession, 15.0, "New session").clicked() {
             actions.push(AppAction::OpenSessionEditor(None));
         }
         if icon_button(ui, atlas, PixelIcon::Key, 15.0, "Import ~/.ssh/config").clicked() {
@@ -614,8 +662,7 @@ fn render_sessions_tab(
         }
     });
 
-    ui.add_space(4.0);
-    ui.separator();
+    ui.add_space(10.0);
 
     let filter = state.filter.trim().to_lowercase();
     let saved = manager.saved_sessions();
@@ -625,102 +672,86 @@ fn render_sessions_tab(
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            // Active Sessions (live)
+            ui.spacing_mut().item_spacing.y = 1.0;
+
+            // Active sessions (live)
             if !sessions.is_empty() {
-                egui::CollapsingHeader::new(
-                    RichText::new(format!("Active Sessions ({})", sessions.len()))
-                        .size(11.5)
-                        .strong()
-                        .color(theme.accent),
-                )
-                .id_salt("active_sessions_section")
-                .default_open(true)
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    for sess in &sessions {
-                        let is_active = active_session_id == Some(sess.id.as_str());
-                        render_active_session_row(ui, atlas, sess, is_active, theme, actions);
-                    }
-                });
+                section_title(ui, "Active", Some(sessions.len()), theme);
+                for sess in &sessions {
+                    let is_active = active_session_id == Some(sess.id.as_str());
+                    render_active_session_row(ui, atlas, sess, is_active, theme, actions);
+                }
+                ui.add_space(10.0);
             }
 
             // Favorites
-            if !favorites.is_empty() {
-                egui::CollapsingHeader::new(
-                    RichText::new(format!("Favorites ({})", favorites.len()))
-                        .size(11.5)
-                        .strong()
-                        .color(theme.accent),
-                )
-                .default_open(true)
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    for fav in &favorites {
-                        if !filter.is_empty()
-                            && !fav.name.to_lowercase().contains(&filter)
-                            && !fav.host.to_lowercase().contains(&filter)
-                        {
-                            continue;
-                        }
-                        render_saved_session_row(ui, atlas, fav, theme, actions);
-                    }
-                });
+            let visible_favorites: Vec<&SavedSession> = favorites
+                .iter()
+                .filter(|fav| {
+                    filter.is_empty()
+                        || fav.name.to_lowercase().contains(&filter)
+                        || fav.host.to_lowercase().contains(&filter)
+                })
+                .collect();
+            if !visible_favorites.is_empty() {
+                section_title(ui, "Pinned", Some(visible_favorites.len()), theme);
+                for fav in visible_favorites {
+                    render_saved_session_row(ui, atlas, fav, theme, actions);
+                }
+                ui.add_space(10.0);
             }
 
-            // Local Shells
-            egui::CollapsingHeader::new(
-                RichText::new("Local Shells")
-                    .size(11.5)
-                    .strong()
-                    .color(theme.fg_primary),
-            )
-            .default_open(true)
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
-                for sh in shells {
-                    if !filter.is_empty() && !sh.label.to_lowercase().contains(&filter) {
-                        continue;
-                    }
+            // Local shells
+            let visible_shells: Vec<&DetectedShell> = shells
+                .iter()
+                .filter(|sh| filter.is_empty() || sh.label.to_lowercase().contains(&filter))
+                .collect();
+            if !visible_shells.is_empty() {
+                section_title(ui, "Local shells", None, theme);
+                for sh in visible_shells {
                     let (rect, response) = ui.allocate_exact_size(
-                        Vec2::new(ui.available_width(), TREE_ROW_HEIGHT),
+                        Vec2::new(ui.available_width(), COMPACT_ROW_HEIGHT),
                         Sense::click(),
                     );
                     let response = response
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text(sh.id.as_str());
-                    if ui.rect_contains_pointer(rect) {
-                        ui.painter().rect_filled(
-                            rect,
-                            CornerRadius::same(2),
-                            theme.bg_hover,
-                        );
+                    let hovered = response.hovered();
+                    if hovered {
+                        ui.painter()
+                            .rect_filled(rect, CornerRadius::same(8), theme.bg_hover);
                     }
                     let icon = icon_for_shell_type(&sh.shell_type);
                     let icon_rect = Rect::from_min_size(
-                        Pos2::new(rect.left() + 5.0, rect.center().y - 8.0),
+                        Pos2::new(rect.left() + 8.0, rect.center().y - 8.0),
                         Vec2::splat(16.0),
                     );
                     atlas.paint(ui.painter(), icon, icon_rect, Color32::WHITE);
-                    let text_x = icon_rect.right() + 6.0;
+                    let text_x = icon_rect.right() + 9.0;
                     paint_text_left(
                         ui.painter(),
                         text_x,
                         rect.center().y,
-                        (rect.right() - 6.0 - text_x).max(20.0),
+                        (rect.right() - 8.0 - text_x).max(20.0),
                         &sh.label,
-                        FontId::proportional(12.0),
-                        theme.fg_primary,
+                        FontId::proportional(12.5),
+                        if hovered {
+                            theme.fg_primary
+                        } else {
+                            theme.fg_primary.gamma_multiply(0.92)
+                        },
                     );
-                    if response.clicked() || response.double_clicked() {
+                    if response.clicked() {
                         actions.push(AppAction::OpenLocalShell {
                             shell: sh.id.clone(),
                             title: Some(sh.label.clone()),
                         });
                     }
                 }
-            });
+                ui.add_space(10.0);
+            }
 
-            // Saved Sessions by folder
+            // Saved sessions by folder
             let mut folders: BTreeMap<String, Vec<SavedSession>> = BTreeMap::new();
             for s in saved {
                 let hay =
@@ -729,7 +760,7 @@ fn render_sessions_tab(
                     continue;
                 }
                 let folder_name = if s.folder.trim().is_empty() {
-                    "User Sessions".to_string()
+                    "Saved sessions".to_string()
                 } else {
                     s.folder.clone()
                 };
@@ -737,27 +768,32 @@ fn render_sessions_tab(
             }
 
             if folders.is_empty() {
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new("No saved SSH sessions.\nClick + New or Import ~/.ssh/config.")
-                        .size(11.5)
-                        .color(theme.fg_muted),
-                );
+                ui.add_space(2.0);
+                egui::Frame::new()
+                    .fill(theme.bg_surface.gamma_multiply(0.55))
+                    .stroke(Stroke::new(1.0, theme.border.gamma_multiply(0.8)))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(egui::Margin::symmetric(12, 11))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(
+                            RichText::new("No saved SSH sessions yet.")
+                                .size(12.0)
+                                .color(theme.fg_primary),
+                        );
+                        ui.label(
+                            RichText::new("Create one with + or import ~/.ssh/config.")
+                                .size(11.0)
+                                .color(theme.fg_muted),
+                        );
+                    });
             } else {
                 for (folder, items) in folders {
-                    egui::CollapsingHeader::new(
-                        RichText::new(format!("{folder} ({})", items.len()))
-                            .size(11.5)
-                            .strong()
-                            .color(theme.fg_primary),
-                    )
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        for item in items {
-                            render_saved_session_row(ui, atlas, &item, theme, actions);
-                        }
-                    });
+                    section_title(ui, &folder, Some(items.len()), theme);
+                    for item in items {
+                        render_saved_session_row(ui, atlas, &item, theme, actions);
+                    }
+                    ui.add_space(8.0);
                 }
             }
         });
@@ -777,25 +813,34 @@ fn render_active_session_row(
     );
     let row_id = response.id;
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
-    let row_hovered = ui.rect_contains_pointer(rect);
+    let row_hovered = response.hovered();
     let painter = ui.painter();
 
-    let fill = if row_hovered {
+    let fill = if is_active {
+        Color32::from_rgba_unmultiplied(theme.accent.r(), theme.accent.g(), theme.accent.b(), 36)
+    } else if row_hovered {
         theme.bg_hover
-    } else if is_active {
-        theme.bg_surface
     } else {
         Color32::TRANSPARENT
     };
     if fill != Color32::TRANSPARENT {
-        painter.rect_filled(rect, CornerRadius::same(2), fill);
+        painter.rect_filled(rect, CornerRadius::same(8), fill);
     }
     if is_active {
-        let accent_bar = Rect::from_min_max(
-            Pos2::new(rect.left(), rect.top() + 1.0),
-            Pos2::new(rect.left() + 2.5, rect.bottom() - 1.0),
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(8),
+            Stroke::new(
+                1.0,
+                Color32::from_rgba_unmultiplied(
+                    theme.accent.r(),
+                    theme.accent.g(),
+                    theme.accent.b(),
+                    80,
+                ),
+            ),
+            StrokeKind::Inside,
         );
-        painter.rect_filled(accent_bar, CornerRadius::same(1), theme.accent);
     }
 
     let dot_color = match sess.status {
@@ -803,7 +848,7 @@ fn render_active_session_row(
         SessionStatus::Connecting => theme.status_warn,
         SessionStatus::Exited(_) | SessionStatus::Error(_) => theme.status_err,
     };
-    let dot_center = Pos2::new(rect.left() + 10.5, rect.center().y);
+    let dot_center = Pos2::new(rect.left() + 11.0, rect.center().y);
     painter.circle_filled(dot_center, 3.0, dot_color);
 
     let icon = match &sess.kind {
@@ -811,10 +856,14 @@ fn render_active_session_row(
         SessionKind::Local { .. } => icon_for_shell_type(&sess.shell_type),
     };
     let icon_rect = Rect::from_min_size(
-        Pos2::new(rect.left() + 17.0, rect.center().y - 7.5),
-        Vec2::splat(15.0),
+        Pos2::new(rect.left() + 19.0, rect.center().y - 8.0),
+        Vec2::splat(16.0),
     );
-    atlas.paint(painter, icon, icon_rect, Color32::WHITE);
+    if is_active {
+        atlas.paint_colored(painter, icon, icon_rect, theme.accent);
+    } else {
+        atlas.paint(painter, icon, icon_rect, Color32::WHITE);
+    }
 
     let close_rect = Rect::from_center_size(
         Pos2::new(
@@ -843,18 +892,18 @@ fn render_active_session_row(
         .unwrap_or(close_rect.left() - 4.0);
     let active_title =
         crate::app::shorten_windows_title(&sess.title, &sess.shell_type.display_name());
-    let text_x = icon_rect.right() + 5.0;
+    let text_x = icon_rect.right() + 7.0;
     paint_text_left(
         painter,
         text_x,
         rect.center().y,
         (text_right - text_x).max(20.0),
         &active_title,
-        FontId::proportional(12.0),
+        FontId::proportional(12.5),
         theme.fg_primary,
     );
     if let Some(spark) = spark_rect {
-        atlas.paint(painter, PixelIcon::AiSpark, spark, Color32::WHITE);
+        atlas.paint_colored(painter, PixelIcon::AiSpark, spark, theme.accent);
     }
     if row_hovered || close_hovered {
         paint_compact_trigger(
@@ -901,11 +950,11 @@ fn render_saved_session_row(
     let response = response
         .on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text(hover.as_str());
-    let row_hovered = ui.rect_contains_pointer(rect);
+    let row_hovered = response.hovered();
 
     if row_hovered {
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(2), theme.bg_hover);
+            .rect_filled(rect, CornerRadius::same(8), theme.bg_hover);
     }
 
     let trash_rect = Rect::from_center_size(
@@ -951,11 +1000,11 @@ fn render_saved_session_row(
     let trash_clicked = trash_response.clicked();
 
     let icon_rect = Rect::from_min_size(
-        Pos2::new(rect.left() + 5.0, rect.center().y - 8.0),
+        Pos2::new(rect.left() + 8.0, rect.center().y - 8.0),
         Vec2::splat(16.0),
     );
     atlas.paint(ui.painter(), icon, icon_rect, Color32::WHITE);
-    let text_x = icon_rect.right() + 6.0;
+    let text_x = icon_rect.right() + 9.0;
     let text_max_w = (star_rect.left() - 6.0 - text_x).max(20.0);
     let subtitle = if item.protocol == SavedProtocol::Ssh && !item.host.trim().is_empty() {
         let host = item.host.trim();
@@ -975,16 +1024,16 @@ fn render_saved_session_row(
             rect.center().y - 5.0,
             text_max_w,
             &item.name,
-            FontId::proportional(12.0),
+            FontId::proportional(12.5),
             theme.fg_primary,
         );
         paint_text_left(
             ui.painter(),
             text_x,
-            rect.center().y + 5.5,
+            rect.center().y + 6.5,
             text_max_w,
             subtitle,
-            FontId::proportional(9.5),
+            FontId::proportional(10.0),
             theme.fg_muted,
         );
     } else {
@@ -994,7 +1043,7 @@ fn render_saved_session_row(
             rect.center().y,
             text_max_w,
             &item.name,
-            FontId::proportional(12.0),
+            FontId::proportional(12.5),
             theme.fg_primary,
         );
     }
@@ -1164,10 +1213,10 @@ fn render_sftp_tab(
         let (bar_rect, bar_response) =
             ui.allocate_exact_size(Vec2::new(bar_w, 24.0), Sense::hover());
         let painter = ui.painter();
-        painter.rect_filled(bar_rect, CornerRadius::same(2), theme.bg_surface);
+        painter.rect_filled(bar_rect, CornerRadius::same(7), theme.bg_surface);
         painter.rect_stroke(
             bar_rect,
-            CornerRadius::same(2),
+            CornerRadius::same(7),
             Stroke::new(1.0, theme.border),
             StrokeKind::Inside,
         );
@@ -1434,11 +1483,11 @@ fn render_sftp_tab(
                 let response = response
                     .on_hover_cursor(CursorIcon::PointingHand)
                     .on_hover_text(format!("{}  {}", entry.path, perms_str));
-                let row_hovered = ui.rect_contains_pointer(rect);
+                let row_hovered = response.hovered();
 
                 if row_hovered {
                     ui.painter()
-                        .rect_filled(rect, CornerRadius::same(2), theme.bg_hover);
+                        .rect_filled(rect, CornerRadius::same(8), theme.bg_hover);
                 }
                 let icon = PixelIconAtlas::file_icon_for_name(&entry.name, entry.is_dir);
                 let icon_rect = Rect::from_min_size(
@@ -1665,13 +1714,13 @@ fn render_snippets_tab(
                         egui::Frame::new()
                             .fill(theme.bg_surface)
                             .stroke(Stroke::new(1.0, theme.border))
-                            .corner_radius(CornerRadius::same(2))
-                            .inner_margin(egui::Margin::symmetric(6, 5))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(egui::Margin::symmetric(10, 7))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         RichText::new(&sn.name)
-                                            .size(12.0)
+                                            .size(12.5)
                                             .strong()
                                             .color(theme.fg_primary),
                                     );
@@ -1682,7 +1731,7 @@ fn render_snippets_tab(
                                                 ui,
                                                 atlas,
                                                 PixelIcon::Trash,
-                                                12.0,
+                                                15.0,
                                                 "Delete snippet",
                                             )
                                             .clicked()
@@ -1694,7 +1743,7 @@ fn render_snippets_tab(
                                                 ui,
                                                 atlas,
                                                 PixelIcon::Edit,
-                                                12.0,
+                                                15.0,
                                                 "Edit snippet",
                                             )
                                             .clicked()
@@ -1707,7 +1756,7 @@ fn render_snippets_tab(
                                                 ui,
                                                 atlas,
                                                 PixelIcon::MultiExec,
-                                                12.0,
+                                                15.0,
                                                 "Run in ALL visible panes",
                                             )
                                             .clicked()
@@ -1722,7 +1771,7 @@ fn render_snippets_tab(
                                                 ui,
                                                 atlas,
                                                 PixelIcon::Play,
-                                                13.0,
+                                                16.0,
                                                 "Run in active terminal",
                                             )
                                             .clicked()
@@ -1793,7 +1842,7 @@ fn render_tunnels_tab(
     egui::Frame::new()
         .fill(theme.bg_surface)
         .stroke(Stroke::new(1.0, theme.border))
-        .corner_radius(CornerRadius::same(2))
+        .corner_radius(CornerRadius::same(7))
         .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
             ui.label(
@@ -1887,7 +1936,7 @@ fn render_tunnels_tab(
                     egui::Frame::new()
                         .fill(theme.bg_surface)
                         .stroke(Stroke::new(1.0, theme.border))
-                        .corner_radius(CornerRadius::same(2))
+                        .corner_radius(CornerRadius::same(7))
                         .inner_margin(egui::Margin::symmetric(8, 6))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
@@ -1950,28 +1999,40 @@ fn render_ai_hub_tab(
     let perm = manager.permission_mode();
 
     egui::Frame::new()
-        .fill(theme.bg_surface)
+        .fill(theme.bg_panel)
         .stroke(Stroke::new(1.0, theme.border))
-        .corner_radius(CornerRadius::same(2))
-        .inner_margin(egui::Margin::same(8))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(egui::Margin::same(12))
         .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            let (dot_col, status_txt) = if agent_port > 0 && perm != AgentPermissionMode::Paused
+            {
+                (theme.status_ok, format!("MCP server ready · :{agent_port}"))
+            } else if perm == AgentPermissionMode::Paused {
+                (theme.status_warn, format!("MCP paused · :{agent_port}"))
+            } else {
+                (theme.status_err, "MCP offline".to_string())
+            };
             ui.horizontal(|ui| {
-                atlas.image(ui, PixelIcon::AiRobot, 18.0);
-                let (dot_col, status_txt) = if agent_port > 0 && perm != AgentPermissionMode::Paused
-                {
-                    (theme.status_ok, format!("MCP Ready :{agent_port}"))
-                } else if perm == AgentPermissionMode::Paused {
-                    (theme.status_warn, format!("MCP Paused :{agent_port}"))
-                } else {
-                    (theme.status_err, "MCP Offline".to_string())
-                };
-                ui.colored_label(dot_col, "●");
-                ui.label(RichText::new(status_txt).size(12.0).strong());
+                let (icon_rect, _) =
+                    ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                atlas.paint_colored(ui.painter(), PixelIcon::AiRobot, icon_rect, theme.accent);
+                ui.add_space(2.0);
+                let (dot_rect, _) =
+                    ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                ui.painter()
+                    .circle_filled(dot_rect.center(), 3.5, dot_col);
+                ui.label(
+                    RichText::new(status_txt)
+                        .size(12.5)
+                        .color(theme.fg_primary),
+                );
             });
             if agent_port > 0 {
+                ui.add_space(4.0);
                 ui.label(
                     RichText::new(format!("http://127.0.0.1:{agent_port}/mcp"))
-                        .size(11.0)
+                        .size(11.5)
                         .monospace()
                         .color(theme.accent_secondary),
                 );
@@ -1991,7 +2052,7 @@ fn render_ai_hub_tab(
     egui::Frame::new()
         .fill(theme.bg_rail)
         .stroke(Stroke::new(1.0, theme.border))
-        .corner_radius(CornerRadius::same(2))
+        .corner_radius(CornerRadius::same(7))
         .inner_margin(egui::Margin::same(2))
         .show(ui, |ui| {
             let modes = [
@@ -2015,12 +2076,12 @@ fn render_ai_hub_tab(
                         Color32::TRANSPARENT
                     };
                     if fill != Color32::TRANSPARENT {
-                        ui.painter().rect_filled(rect, CornerRadius::same(2), fill);
+                        ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
                     }
                     if selected {
                         ui.painter().rect_stroke(
                             rect,
-                            CornerRadius::same(2),
+                            CornerRadius::same(7),
                             Stroke::new(1.0, tone),
                             StrokeKind::Inside,
                         );
@@ -2103,7 +2164,7 @@ fn render_ai_hub_tab(
             )
             .fill(if active { theme.bg_surface } else { theme.bg_panel })
             .stroke(Stroke::new(1.0, if active { theme.accent } else { theme.border }))
-            .corner_radius(CornerRadius::same(2));
+            .corner_radius(CornerRadius::same(7));
             if ui.add(btn).on_hover_cursor(CursorIcon::PointingHand).clicked() {
                 state.ai_config_tab = idx;
             }
@@ -2115,14 +2176,14 @@ fn render_ai_hub_tab(
     egui::Frame::new()
         .fill(theme.bg_terminal)
         .stroke(Stroke::new(1.0, theme.border))
-        .corner_radius(CornerRadius::same(2))
-        .inner_margin(egui::Margin::same(6))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::same(9))
         .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(client_lbl)
-                        .size(10.0)
-                        .strong()
+                        .size(10.5)
                         .color(theme.fg_muted),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2134,12 +2195,14 @@ fn render_ai_hub_tab(
                     }
                 });
             });
+            ui.add_space(2.0);
             egui::ScrollArea::vertical()
-                .max_height(88.0)
+                .id_salt("ams_ai_cfg_preview")
+                .max_height(108.0)
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new(cfg_text)
-                            .size(10.0)
+                            .size(10.5)
                             .monospace()
                             .color(if theme.is_dark_term {
                                 theme.term_fg
@@ -2183,7 +2246,7 @@ fn render_ai_hub_tab(
                     egui::Frame::new()
                         .fill(theme.bg_surface)
                         .stroke(Stroke::new(1.0, theme.border))
-                        .corner_radius(CornerRadius::same(2))
+                        .corner_radius(CornerRadius::same(7))
                         .inner_margin(egui::Margin::symmetric(6, 4))
                         .show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
@@ -2191,7 +2254,7 @@ fn render_ai_hub_tab(
                                 egui::Frame::new()
                                     .fill(badge_col.gamma_multiply(0.18))
                                     .stroke(Stroke::new(1.0, badge_col.gamma_multiply(0.7)))
-                                    .corner_radius(CornerRadius::same(2))
+                                    .corner_radius(CornerRadius::same(7))
                                     .inner_margin(egui::Margin::symmetric(4, 1))
                                     .show(ui, |ui| {
                                         ui.label(

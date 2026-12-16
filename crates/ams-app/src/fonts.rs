@@ -1,7 +1,12 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use egui::{FontData, FontDefinitions, FontFamily};
+use egui::{FontData, FontDefinitions, FontFamily, FontId};
+
+/// Technical micro-label face (Bahnschrift where available, UI font otherwise).
+pub fn label_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("ams_label".into()))
+}
 
 pub fn install_fonts(ctx: &egui::Context, preferred_mono: &str) {
     let mut fonts = FontDefinitions::default();
@@ -41,19 +46,71 @@ pub fn install_fonts(ctx: &egui::Context, preferred_mono: &str) {
         }
     }
 
-    let ui_font = Path::new(r"C:\Windows\Fonts\segoeui.ttf");
-    if ui_font.exists()
-        && let Ok(bytes) = std::fs::read(ui_font)
+    let ui_font_candidates = [
+        r"C:\Windows\Fonts\SegUIVar.ttf",
+        r"C:\Windows\Fonts\segoeui.ttf",
+    ];
+    for path_str in ui_font_candidates {
+        let p = Path::new(path_str);
+        if p.exists()
+            && let Ok(bytes) = std::fs::read(p)
+        {
+            fonts
+                .font_data
+                .insert("ams_ui".to_owned(), Arc::new(FontData::from_owned(bytes)));
+            fonts
+                .families
+                .entry(FontFamily::Proportional)
+                .or_default()
+                .insert(0, "ams_ui".to_owned());
+            break;
+        }
+    }
+
+    let symbol_font = Path::new(r"C:\Windows\Fonts\seguisym.ttf");
+    if symbol_font.exists()
+        && let Ok(bytes) = std::fs::read(symbol_font)
     {
         fonts
             .font_data
-            .insert("ams_ui".to_owned(), Arc::new(FontData::from_owned(bytes)));
+            .insert("ams_symbols".to_owned(), Arc::new(FontData::from_owned(bytes)));
+        let prop = fonts.families.entry(FontFamily::Proportional).or_default();
+        let fallback_pos = prop
+            .iter()
+            .position(|f| f == "ams_ui")
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        prop.insert(fallback_pos, "ams_symbols".to_owned());
+        let mono = fonts.families.entry(FontFamily::Monospace).or_default();
+        let mono_pos = mono
+            .iter()
+            .position(|f| f == "ams_mono")
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        mono.insert(mono_pos, "ams_symbols".to_owned());
+    }
+
+    // Condensed DIN-style face for section labels, status readouts and kbd hints.
+    let label_font_path = Path::new(r"C:\Windows\Fonts\bahnschrift.ttf");
+    let mut label_stack: Vec<String> = Vec::new();
+    if label_font_path.exists()
+        && let Ok(bytes) = std::fs::read(label_font_path)
+    {
+        fonts
+            .font_data
+            .insert("ams_label".to_owned(), Arc::new(FontData::from_owned(bytes)));
+        label_stack.push("ams_label".to_owned());
+    }
+    label_stack.extend(
         fonts
             .families
-            .entry(FontFamily::Proportional)
-            .or_default()
-            .insert(0, "ams_ui".to_owned());
-    }
+            .get(&FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default(),
+    );
+    fonts
+        .families
+        .insert(FontFamily::Name("ams_label".into()), label_stack);
 
     ctx.set_fonts(fonts);
 }

@@ -110,7 +110,7 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
 name = "ams-agent"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "ams-core",
  "anyhow",
@@ -126,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "ams-app"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "alacritty_terminal",
  "ams-agent",
@@ -150,7 +150,7 @@ dependencies = [
 
 [[package]]
 name = "ams-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -169,7 +169,7 @@ dependencies = [
 
 [[package]]
 name = "ams-mcp"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "ams-core",
  "anyhow",
@@ -183,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "ams-pty"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "ams-core",
  "anyhow",
@@ -196,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "ams-ssh"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "ams-core",
  "anyhow",

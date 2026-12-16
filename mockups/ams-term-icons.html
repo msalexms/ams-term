@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ams-term · Iconografía original</title>
+<style>
+  :root{
+    --bg:#0a0b0d;
+    --fg:#e8e8e9;
+    --muted:#7a7a80;
+    --line:#20222a;
+    --accent:#f97316;
+    --accent2:#2563eb;
+    --mono:"Cascadia Mono",Consolas,monospace;
+    --sans:"Segoe UI Variable Display","Segoe UI",system-ui,sans-serif;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0;color:var(--fg);font-family:var(--sans);background:transparent}
+  body{padding:8px 0 20px}
+  main{width:100%;max-width:980px;margin:0 auto;padding:0 12px}
+  .intro{max-width:760px;margin:0 auto 16px;padding:0 6px}
+  .intro h1{margin:0 0 4px;font-size:22px;letter-spacing:-.02em}
+  .intro p{margin:0;color:var(--muted);font-size:13px;line-height:1.5}
+  .grid{display:grid;gap:18px}
+  .card{position:relative;border-radius:18px;background:var(--bg);border:1px solid var(--line);overflow:hidden}
+  .card::after{content:"";position:absolute;inset:0;background:linear-gradient(90deg,rgba(255,255,255,.03) 0 1px,transparent 1px 64px),linear-gradient(rgba(255,255,255,.025) 0 1px,transparent 1px 44px);pointer-events:none}
+  .head{display:flex;align-items:end;justify-content:space-between;gap:12px;padding:14px 16px 0}
+  .title{display:flex;align-items:baseline;gap:8px}
+  .idx{font-family:var(--mono);font-size:11px;color:var(--muted)}
+  .name{font-size:17px;font-weight:700;letter-spacing:-.01em}
+  .tags{display:flex;gap:6px}
+  .tag{font-size:10px;letter-spacing:.02em;color:#cfcfd6;border:1px solid #2c2f36;border-radius:999px;padding:3px 8px;background:#101115}
+  .icon-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;padding:16px}
+  .icon-cell{position:relative;height:78px;border-radius:14px;border:1px solid #22242b;background:#0c0d10;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px}
+  .icon-cell svg{width:30px;height:30px}
+  .icon-name{font-size:9.5px;letter-spacing:.08em;text-transform:uppercase;color:#8f8f98}
+  .note{margin:0;padding:0 18px 14px;color:#8e8e96;font-size:12.5px;line-height:1.45}
+  .mock{position:relative;height:330px;border-radius:20px;overflow:hidden;box-shadow:0 20px 55px rgba(0,0,0,.35);background:var(--bg)}
+  .mock-grid{position:absolute;inset:0;display:grid;grid-template-columns:160px 1fr;grid-template-rows:44px 1fr 28px}
+  .top{grid-column:1 / span 2;position:relative;display:flex;align-items:center;gap:10px;padding:0 12px;background:#0d0f12;border-bottom:1px solid #1d1f26}
+  .side{grid-row:2;position:relative;padding:10px;background:#0b0c0f;border-right:1px solid #1a1c21}
+  .main{grid-row:2;position:relative;overflow:hidden}
+  .status{grid-column:1 / span 2;position:relative;display:flex;align-items:center;justify-content:space-between;padding:0 12px;background:#0b0c0f;border-top:1px solid #1a1c21;font-size:10px;color:#7c7c84}
+  .brand{display:flex;align-items:center;gap:8px;font-weight:700}
+  .logo{width:24px;height:24px;border-radius:8px;display:grid;place-items:center;background:linear-gradient(145deg,#2563eb,#f97316);color:#fff;font-family:var(--mono);font-size:10px;font-weight:800}
+  .cmd{flex:1;max-width:360px;height:28px;margin:0 auto;display:flex;align-items:center;gap:8px;padding:0 10px;border-radius:999px;border:1px solid #26282f;background:#0f1013;color:#8a8a92;font-size:10.5px}
+  .cmd .k{margin-left:auto;font-family:var(--mono);font-size:9px;padding:2px 5px;border-radius:4px;background:#14151a;border:1px solid #24252b;color:#8b8b93}
+  .actions{display:flex;align-items:center;gap:8px}
+  .chip{display:inline-flex;align-items:center;gap:6px;height:24px;padding:0 8px;border-radius:7px;border:1px solid #26282f;background:#101114;font-size:10px;color:#dcdde2}
+  .iconbtn{width:26px;height:26px;border-radius:8px;display:grid;place-items:center;border:1px solid #26282f;background:#101114;color:#dcdde2}
+  .dot{width:5px;height:5px;border-radius:999px;background:#f97316}
+  .section-label{margin:8px 4px 5px;font-size:8px;letter-spacing:.18em;text-transform:uppercase;color:#6f6f78}
+  .row{display:flex;align-items:center;gap:8px;height:26px;padding:0 7px;border-radius:8px;font-size:10.5px;color:#d3d3d8}
+  .row.active{background:#121316;border:1px solid #2b2c31}
+  .row small{margin-left:auto;font-family:var(--mono);font-size:9px;color:#72727a}
+  .term{position:absolute;inset:12px 14px 13px;display:flex;flex-direction:column;gap:5px;padding:12px;border-radius:12px;border:1px solid #22242b;background:#08090b;font-family:var(--mono);font-size:10.5px;line-height:1.4}
+  .line{white-space:nowrap}
+  .tabs{position:absolute;top:0;left:14px;right:14px;height:32px;display:flex;align-items:end;gap:5px;padding:0 5px 0;background:#0b0c0f;border-bottom:1px solid #1a1c21}
+  .tab{height:25px;display:flex;align-items:center;gap:6px;padding:0 9px;border-radius:8px 8px 0 0;font-size:10px;color:#8c8c94}
+  .tab.active{background:#0e0f12;color:#fff;box-shadow:inset 0 -2px 0 #f97316}
+  .tab.add{width:25px;justify-content:center}
+  .status-left,.status-right{display:flex;align-items:center;gap:9px}
+  .sep{width:1px;height:10px;opacity:.2;background:#fff}
+  .term-content{position:absolute;inset:0;padding:14px 16px;overflow:hidden}
+  .term-glow{position:absolute;left:-60px;right:-60px;bottom:-30px;height:160px;background:radial-gradient(closest-side,rgba(249,115,22,.25),transparent);opacity:.16;pointer-events:none}
+  .sigil svg{stroke-width:2.1}
+  .circuit svg{stroke-width:1.35}
+  .strokes svg{stroke-width:.95}
+  svg{fill:none;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round}
+</style>
+</head>
+<body>
+<main>
+  <header class="intro">
+    <h1>ams-term · Iconografía original</h1>
+    <p>Tres sistemas de iconos hechos a medida para la línea Graphite + Signal. No son iconos de librería: cada uno tiene su propia gramática.</p>
+  </header>
+
+  <div class="grid">
+    <section class="card">
+      <header class="head">
+        <div class="title"><span class="idx">A</span><span class="name">Sigil</span></div>
+        <div class="tags"><span class="tag">Emblema</span><span class="tag">Bold</span><span class="tag">Branded</span></div>
+      </header>
+      <div class="icon-grid sigil">
+        <div class="icon-cell">
+          <svg viewBox="0 0 24 24"><path d="M5 7l5 5-5 5"/><path d="M13 17h6"/></svg>
+          <div class="icon-name">Shell</div>
+        </div>
+        <div class="icon-cell">
+          <svg viewBox="0 0 24 24"><circle cx="8" cy="16" r="3.2"/><path d="M11 13l7-7"/><path d="M15 5h3v3"/></svg>
+          <div class="icon-name">SSH</div>
+        </div>
+        <div class="icon-cell">
+          <svg viewBox="0 0 24 24"><path d="M4 8h5l2 2h9v8H4z"/><path d="M12 12v4m-2-2h4"/></svg>
+          <div class="icon-name">SFTP</div>
+        </div>
+        <div class="icon-cell">
+          <svg viewBox="0 0 24 24"><path d="M7 8h10v8H7z"/><path d="M10 12h4v3h-4z"/></svg>
+          <div class="icon-name">Agent</div>
+        </div>
+        <div class="icon-cell">
+          <svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="4.5"/><path d="M14 14l5 5"/></svg>
+          <div class="icon-name">Search</div>
+        </div>
+        <div class="icon-cell">
+          <svg viewBox="0 0 24 24"><rect x="4" y="7" width="16" height="10" rx="2"/><path d="M12 7v10"/></svg>
+          <div class="icon-name">Split</div>
+        </div>
+        <div class="icon-cell">
+          <svg viewBox="0 0 24 24"><path d="M5 8h14M5 12h14M5 16h14"/><circle cx="9" cy="8" r="1.5"/><circle cx="15" cy="12" r="1.5"/><circle cx="9" cy="16" r="1.5"/></svg>
+          <div class="icon-name">Settings</div>
+        </div>
+        <div class="icon-cell">
+          <svg viewBox="0 0 24 24"><path d="M8 7H5v10h3"/><path d="M16 7h3v10h-3"/></svg>
+          <div class="icon-name">Snippet</div>
+        </div>
+      </div>
+      <p class="note"><strong>Sigil</strong> es la familia más brand: trazos gruesos y formas compactas, como un emblema técnico.</p>
+    </section>
+
+    <section class="card">
+      <header class="head">
+        <div class="title"><span class="idx">B</span><span class="name">Circuit</span></div>
+        <div class="tags"><span class="tag">Esquemático</span><span class="tag">PCB</span><span class="tag">Preciso</span></div>
+      </header>
+      <div class="icon-grid circuit">
+        <div class="icon-cell">
+          <svg viewBox="0 0 24 24"><path d="M5 7h3v5h3v5h6"/><circle cx="17" cy="17" r="1.6"/></svg>
+          <div class="icon-name">Shell</div>
+        </div>
+        <div class="icon-cell">
+          <svg viewBox="0 0 24 24"><path d="M6 18v-6h5V6h7"/><circle cx="18" cy="6" r="1.6"/></svg>
+          <div class="icon-name">SSH</div>
+        </div>
+        <div class="icon-cell">
+          <svg viewBox="0 0 24 24"><path d="M4 9h5v5h6"/><path d="M12 5v5"/><circle cx="17" cy="14" r="1.6"/></svg>
+          <div class="icon-name">SFTP</div>
+        </div>
+        <div class="icon-cell">
+          <svg viewBox="0 0 24 24"><path d="M7 9h7v6H9"/><circle cx="17" cy="9" r="1.6"/></svg>
+          <div class="icon-name">Agent</div>
+        </div>
+        <div class="icon-cell">
+          <svg viewBox="0 0 24 24"><path d="M6 18v-7h7"/><circle cx="13" cy="11" r="1.6"/><path d="M13 11h5"/></svg>
+          <div class="icon-name">Search</div>
+        </div>
+        <div class="icon-cell">
+          <svg viewBox="0 0 24 24"><path d="M5 8h6v8H5z"/><path d="M11 12h8"/></svg>
+          <div class="icon-name">Split</div>
+        </div>
+        <div class="icon-cell">
+          <svg viewBox="0 0 24 24"><path d="M5 9h6M13 9h6M5 15h6M13 15h6"/><circle cx="11" cy="9" r="1.5"/><circle cx="13" cy="15" r="1.5"/></svg>
+          <div class="icon-name">Settings</div>
+        </div>
+        <div class="icon-cell">
+          <svg viewBox="0 0 24 24"><path d="M8 6v12"/><path d="M16 6v12"/><path d="M8 12h8"/></svg>
+          <div class="icon-name">Snippet</div>
+        </div>
+      </div>
+      <p class="note"><strong>Circuit</strong> es la más técnica: cada icono es una miniatura de esquemático, con nodos y trazos ortogonales.</p>
+    </section>
+
+    <section class="card">
+      <header class="head">
+        <div class="title"><span class="idx">C</span><span class="name">Strokes</span></div>
+        <div class="tags"><span class="tag">Caligráfico</span><span class="tag">Fino</span><span class="tag">Editorial</span></div>
+      </header>
+      <div class="icon-grid strokes">
+        <div class="icon-cell">
+          <svg viewBox="0 0 24 24"><path d="M6 8c3 2 3 6 0 8"/><path d="M12 16c2 0 4-1 5-4"/></svg>
+          <div class="icon-name">Shell</div>
+        </div>
+        <div class="icon-cell">
+          <svg viewBox="0 0 24 24"><path d="M7 17c0-4 5-4 5 0"/><path d="M12 14l5-8"/></svg>
+          <div class="icon-name">SSH</div>
+        </div>
+        <div class="icon-cell">
+          <svg viewBox="0 0 24 24"><path d="M4 9h5c3 0 3 6 6 6h5"/><path d="M12 5v5"/></svg>
+          <div class="icon-name">SFTP</div>
+        </div>
+        <div class="icon-cell">
+          <svg viewBox="0 0 24 24"><path d="M8 8h8v8H8z"/><path d="M11 12h2v2h-2z"/></svg>
+          <div class="icon-name">Agent</div>
+        </div>
+        <div class="icon-cell">
+          <svg viewBox="0 0 24 24"><path d="M10 10a4 4 0 1 0 0 8"/><path d="M13 13l5 5"/></svg>
+          <div class="icon-name">Search</div>
+        </div>
+        <div class="icon-cell">
+          <svg viewBox="0 0 24 24"><path d="M5 9h6v6H5z"/><path d="M11 12h8"/></svg>
+          <div class="icon-name">Split</div>
+        </div>
+        <div class="icon-cell">
+          <svg viewBox="0 0 24 24"><path d="M5 8h14"/><path d="M5 12h14"/><path d="M5 16h14"/><circle cx="9" cy="8" r="1.2"/><circle cx="15" cy="12" r="1.2"/></svg>
+          <div class="icon-name">Settings</div>
+        </div>
+        <div class="icon-cell">
+          <svg viewBox="0 0 24 24"><path d="M8 7v10"/><path d="M16 7v10"/><path d="M8 12h8"/></svg>
+          <div class="icon-name">Snippet</div>
+        </div>
+      </div>
+      <p class="note"><strong>Strokes</strong> es la más editorial: líneas finas, casi caligráficas, para una interfaz más silenciosa.</p>
+    </section>
+
+    <section class="card">
+      <header class="head">
+        <div class="title"><span class="idx">D</span><span class="name">Graphite Signal</span></div>
+        <div class="tags"><span class="tag">UI</span><span class="tag">Circuit icons</span><span class="tag">Final</span></div>
+      </header>
+      <div class="mock">
+        <div class="mock-grid">
+          <div class="top">
+            <div class="brand"><div class="logo">A</div><span>AMS</span></div>
+            <div class="cmd">Search or command<span class="k">⌘K</span></div>
+            <div class="actions">
+              <div class="chip"><span class="dot"></span>MCP</div>
+              <div class="iconbtn">◎</div>
+            </div>
+          </div>
+          <aside class="side">
+            <div class="section-label">Sessions</div>
+            <div class="row active"><span class="dot"></span>prod-edge-01<small>SSH</small></div>
+            <div class="row"><span class="dot"></span>db-primary<small>SSH</small></div>
+            <div class="row"><span class="dot"></span>PowerShell<small>LOCAL</small></div>
+          </aside>
+          <div class="main">
+            <div class="tabs">
+              <div class="tab active"><span class="dot"></span>prod-edge-01</div>
+              <div class="tab"><span class="dot"></span>db-primary</div>
+              <div class="tab add">+</div>
+            </div>
+            <div class="term">
+              <div class="term-content">
+                <div class="line">› ~/apps/edge</div>
+                <div class="line">Deploying…</div>
+                <div class="line" style="color:#f97316">✓ ready</div>
+                <div class="line" style="color:#8a8a92">⚠ cache</div>
+                <div class="line">› status</div>
+              </div>
+              <div class="term-glow"></div>
+            </div>
+          </div>
+          <div class="status">
+            <div class="status-left"><span>PowerShell</span><span class="sep"></span><span>112×34</span></div>
+            <div class="status-right"><span>MCP</span><span class="dot"></span><span>Full access</span></div>
+          </div>
+        </div>
+      </div>
+      <p class="note"><strong>Graphite Signal</strong> es la integración completa: retícula densa, fondo casi negro, un acento naranja y iconografía tipo Circuit.</p>
+    </section>
+  </div>
+</main>
+</body>
+</html>

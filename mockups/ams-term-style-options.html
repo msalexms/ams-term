@@ -1,0 +1,398 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ams-term · Alternativas de estilo</title>
+<style>
+  :root{
+    --background:#f7f7f7;
+    --foreground:#18181b;
+    --muted:#52525b;
+    --border:#d9d9de;
+    --primary:#18181b;
+    --accent:#7c5cff;
+    --radius:16px;
+    --font-sans:"Segoe UI Variable Display","Segoe UI",system-ui,sans-serif;
+    --font-mono:"Cascadia Mono",Consolas,"SFMono-Regular",monospace;
+    --serif:"Iowan Old Style","Palatino Linotype",Georgia,serif;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0;color:var(--foreground);font-family:var(--font-sans);background:transparent}
+  body{margin:0;padding:8px 0 24px}
+  main{width:100%;max-width:980px;margin:0 auto;padding:0 12px}
+  .intro{max-width:760px;margin:0 auto 16px;padding:0 6px}
+  .intro h1{margin:0 0 6px;font-size:24px;letter-spacing:-.02em}
+  .intro p{margin:0;color:#52525b;font-size:14px;line-height:1.55}
+  .options{display:grid;gap:20px}
+  .option{break-inside:avoid}
+  .option-head{display:flex;align-items:end;justify-content:space-between;gap:12px;margin:0 4px 10px}
+  .option-title{display:flex;align-items:baseline;gap:10px}
+  .option-index{font-family:var(--font-mono);font-size:11px;color:#7c7c86}
+  .option-name{font-size:18px;font-weight:650;letter-spacing:-.01em}
+  .option-tags{display:flex;gap:6px;flex:none}
+  .tag{font-size:10px;letter-spacing:.02em;color:#585864;border:1px solid #cfcfd8;border-radius:999px;padding:3px 8px;background:#fff}
+  .option-note{margin:8px 4px 0;color:#54545e;font-size:13px;line-height:1.5}
+  .mock{position:relative;height:360px;border-radius:20px;overflow:hidden;box-shadow:0 22px 60px rgba(15,23,42,.22),0 1px 0 rgba(255,255,255,.5) inset;background:#08090d}
+  .mock-grid{position:absolute;inset:0;display:grid;grid-template-columns:184px 1fr;grid-template-rows:48px 1fr 30px}
+  .top{grid-column:1 / span 2;position:relative;display:flex;align-items:center;gap:10px;padding:0 14px;z-index:3}
+  .side{grid-row:2;position:relative;display:flex;flex-direction:column;padding:10px 10px 12px;z-index:2}
+  .main{grid-row:2;position:relative;overflow:hidden;z-index:1}
+  .status{grid-column:1 / span 2;position:relative;display:flex;align-items:center;justify-content:space-between;padding:0 14px;z-index:3;font-size:10.5px}
+  .brand{display:flex;align-items:center;gap:8px;font-weight:700;letter-spacing:-.01em}
+  .logo{width:24px;height:24px;border-radius:8px;display:grid;place-items:center;font-family:var(--font-mono);font-size:10px;font-weight:800}
+  .cmd{flex:1;max-width:390px;height:30px;margin:0 auto;display:flex;align-items:center;gap:8px;padding:0 10px;border-radius:999px;font-size:11.5px;color:#8f8f99}
+  .cmd .k{margin-left:auto;font-family:var(--font-mono);font-size:9.5px;padding:2px 6px;border-radius:5px}
+  .top-actions{display:flex;align-items:center;gap:8px}
+  .chip{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 9px;border-radius:8px;font-size:10.5px}
+  .iconbtn{width:28px;height:28px;border-radius:9px;display:grid;place-items:center;font-size:12px}
+  .dot{width:6px;height:6px;border-radius:999px;background:#22c55e}
+  .section-label{margin:10px 4px 6px;font-size:8.5px;letter-spacing:.14em;text-transform:uppercase;color:#7d7d86}
+  .row{display:flex;align-items:center;gap:8px;height:29px;padding:0 8px;border-radius:9px;font-size:11.5px}
+  .row small{margin-left:auto;font-family:var(--font-mono);font-size:9.5px;color:#7d7d86}
+  .term{position:absolute;inset:14px 16px 15px;display:flex;flex-direction:column;gap:6px;padding:14px;border-radius:14px;font-family:var(--font-mono);font-size:11.2px;line-height:1.45}
+  .line{white-space:nowrap}
+  .tabs{position:absolute;top:0;left:16px;right:16px;height:36px;display:flex;align-items:end;gap:6px;padding:0 6px 0}
+  .tab{height:28px;display:flex;align-items:center;gap:7px;padding:0 10px;border-radius:9px 9px 0 0;font-size:11px}
+  .tab.active{font-weight:650}
+  .tab.add{width:28px;justify-content:center}
+  .term-body{position:absolute;inset:0;top:0;padding:16px 18px}
+  .status-left,.status-right{display:flex;align-items:center;gap:10px}
+  .sep{width:1px;height:12px;opacity:.25;background:currentColor}
+  .label{font-size:10px;letter-spacing:.1em;text-transform:uppercase;opacity:.75}
+  .value{font-family:var(--font-mono);font-size:10px}
+  .glow{position:absolute;inset:0;pointer-events:none;mix-blend-mode:screen}
+
+  /* A · Aurora Glass */
+  .a{background:radial-gradient(1000px 520px at 50% -80px,#172033 0%,#07080d 56%,#030407 100%);color:#eef0f6}
+  .a::after{content:"";position:absolute;inset:0;background:radial-gradient(420px 240px at 78% 12%,rgba(124,92,255,.20),transparent 70%),radial-gradient(360px 260px at 15% 20%,rgba(34,211,238,.10),transparent 70%);pointer-events:none}
+  .a .top{background:rgba(14,17,25,.72);backdrop-filter:blur(12px);border-bottom:1px solid rgba(255,255,255,.08)}
+  .a .logo{background:linear-gradient(145deg,#7c5cff,#43c6ff);color:#fff;box-shadow:0 8px 24px rgba(91,80,255,.45)}
+  .a .cmd{background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.12);color:#a7adbd}
+  .a .cmd .k{background:rgba(0,0,0,.22);border:1px solid rgba(255,255,255,.10)}
+  .a .chip{background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.10)}
+  .a .side{background:rgba(10,13,20,.82);border-right:1px solid rgba(255,255,255,.07);backdrop-filter:blur(10px)}
+  .a .row{color:#d9dcea}
+  .a .row.active{background:linear-gradient(90deg,rgba(124,92,255,.30),rgba(124,92,255,.10));border:1px solid rgba(124,92,255,.42);box-shadow:inset 0 0 22px rgba(124,92,255,.12)}
+  .a .tabs{background:linear-gradient(180deg,rgba(8,10,16,.35),rgba(8,10,16,.82));border-bottom:1px solid rgba(255,255,255,.08)}
+  .a .tab{color:#9097a8}
+  .a .tab.active{background:#070910;color:#fff;box-shadow:0 -1px 0 rgba(255,255,255,.08),0 12px 30px rgba(0,0,0,.25)}
+  .a .term{background:linear-gradient(180deg,#05070c,#040509);border:1px solid rgba(255,255,255,.08);box-shadow:0 20px 60px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.05)}
+  .a .prompt{color:#8be9fd}.a .path{color:#c7d0ff}.a .out{color:#a9b2c5}.a .ok{color:#22d3ee}.a .warn{color:#facc15}.a .err{color:#fb7185}
+  .a .status{background:rgba(9,12,18,.78);border-top:1px solid rgba(255,255,255,.08);color:#8f96a8}
+  .a .iconbtn{background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.08);color:#c8ceda}
+  .a .chip.mcp{color:#b7f7d0;background:rgba(34,197,94,.10);border-color:rgba(34,197,94,.25)}
+
+  /* B · Graphite Precision */
+  .b{background:#08090a;color:#e7e7ea}
+  .b::after{content:"";position:absolute;inset:0;background:linear-gradient(90deg,rgba(255,255,255,.02) 0 1px,transparent 1px 80px),linear-gradient(rgba(255,255,255,.015) 0 1px,transparent 1px 56px);pointer-events:none}
+  .b .top{background:#0b0c0e;border-bottom:1px solid #1a1b1f}
+  .b .logo{background:#111214;border:1px solid #25262b;color:#d3f26a}
+  .b .cmd{background:#0c0d10;border:1px solid #26272c;color:#767681;border-radius:8px}
+  .b .cmd .k{background:#111214;border:1px solid #27272c;color:#a1a1aa}
+  .b .chip{background:#101114;border:1px solid #24252a;color:#d8d8dc}
+  .b .side{background:#0a0b0d;border-right:1px solid #191a1e}
+  .b .row{border:1px solid transparent;color:#cfd0d5}
+  .b .row.active{background:#101113;border-color:#2b2c31;color:#fff}
+  .b .row.active .led{background:#d3f26a}
+  .b .tabs{background:#0b0c0e;border-bottom:1px solid #1b1c20}
+  .b .tab{color:#787980}
+  .b .tab.active{background:#0e0f12;color:#fff;box-shadow:inset 0 -2px 0 #d3f26a}
+  .b .term{background:#07080a;border:1px solid #1b1c20;border-radius:10px;box-shadow:inset 0 0 0 1px rgba(255,255,255,.02)}
+  .b .prompt{color:#d3f26a}.b .path{color:#e4e4e8}.b .out{color:#8f8f96}.b .ok{color:#7ee787}.b .warn{color:#f2cc60}.b .err{color:#ff7b72}
+  .b .status{background:#0a0b0d;border-top:1px solid #191a1e;color:#7e7f87}
+  .b .iconbtn{background:#0f1013;border:1px solid #24252a;color:#d5d5da}
+  .b .chip.mcp{color:#d3f26a;border-color:#283f16;background:#0e120a}
+
+  /* C · Flight Deck */
+  .c{background:linear-gradient(180deg,#101b1e,#0a1113 60%,#070b0d);color:#e8eef0}
+  .c::after{content:"";position:absolute;inset:0;background:repeating-linear-gradient(90deg,rgba(255,255,255,.025) 0 1px,transparent 1px 64px),repeating-linear-gradient(rgba(255,255,255,.02) 0 1px,transparent 1px 45px);pointer-events:none}
+  .c .top{background:rgba(13,22,25,.92);border-bottom:1px solid rgba(246,168,33,.22)}
+  .c .logo{background:#152326;border:1px solid rgba(246,168,33,.35);color:#f6a821}
+  .c .cmd{background:#0c1518;border:1px solid rgba(246,168,33,.24);border-radius:10px;color:#9fb0b5}
+  .c .cmd .k{background:#132024;border:1px solid rgba(246,168,33,.25);color:#f6a821}
+  .c .chip{background:#0f1a1e;border:1px solid rgba(255,255,255,.10);color:#dbe4e7}
+  .c .side{background:rgba(9,16,18,.94);border-right:1px solid rgba(255,255,255,.08)}
+  .c .row{color:#d7e1e4}
+  .c .row.active{background:rgba(246,168,33,.12);border:1px solid rgba(246,168,33,.42)}
+  .c .tabs{background:rgba(9,15,17,.92);border-bottom:1px solid rgba(255,255,255,.08)}
+  .c .tab{color:#8fa2a8}
+  .c .tab.active{background:#0b1417;color:#fff;box-shadow:inset 0 -2px 0 #f6a821}
+  .c .term{background:#070c0e;border:1px solid rgba(246,168,33,.20);border-radius:12px;box-shadow:inset 0 0 40px rgba(246,168,33,.04)}
+  .c .prompt{color:#f6a821}.c .path{color:#d7e7ea}.c .out{color:#8ea2a8}.c .ok{color:#25d0a7}.c .warn{color:#f6a821}.c .err{color:#ff6f61}
+  .c .status{background:rgba(8,13,15,.94);border-top:1px solid rgba(255,255,255,.08);color:#8fa3a8}
+  .c .iconbtn{background:#101a1d;border:1px solid rgba(255,255,255,.10);color:#e5ecef}
+  .c .chip.mcp{color:#f6a821;border-color:rgba(246,168,33,.30);background:rgba(246,168,33,.10)}
+
+  /* D · Editorial Terminal */
+  .d{background:#f5f1e8;color:#22222a}
+  .d::after{content:"";position:absolute;inset:0;background:linear-gradient(180deg,rgba(35,32,28,.035),transparent 30%);pointer-events:none}
+  .d .top{background:#fffdf8;border-bottom:1px solid #ded8c8;color:#25242c}
+  .d .logo{background:#25242c;color:#f8f4ea;border-radius:7px}
+  .d .brand{font-family:var(--serif);letter-spacing:0}
+  .d .cmd{background:#fffdf8;border:1px solid #ded8c8;color:#75706a;border-radius:999px}
+  .d .cmd .k{background:#f1ece0;border:1px solid #ded8c8;color:#6b665f}
+  .d .chip{background:#fffdf8;border:1px solid #ded8c8;color:#4b4841}
+  .d .side{background:#f8f4ec;border-right:1px solid #ded8c8;color:#2b2a2f}
+  .d .row{color:#2b2a2f}
+  .d .row.active{background:#ece7da;border:1px solid #d8d0bd;color:#211f1d}
+  .d .tabs{background:#f5f1e8;border-bottom:1px solid #ded8c8}
+  .d .tab{color:#777269}
+  .d .tab.active{background:#fffdf8;color:#22222a;box-shadow:inset 0 -2px 0 #8f4f24}
+  .d .term{background:#121212;border:1px solid #2b2b30;border-radius:12px;box-shadow:0 18px 40px rgba(32,29,24,.20)}
+  .d .prompt{color:#e6b566}.d .path{color:#f2f2f2}.d .out{color:#b8b8b8}.d .ok{color:#8ec07c}.d .warn{color:#e5c07b}.d .err{color:#e06c75}
+  .d .status{background:#fffdf8;border-top:1px solid #ded8c8;color:#75706a}
+  .d .iconbtn{background:#fffdf8;border:1px solid #ded8c8;color:#4b4841}
+  .d .chip.mcp{color:#7b5a3a;border-color:#d8c6a9;background:#f7f1e4}
+  .d .section-label{color:#8b867c}
+
+  .term-content{position:absolute;inset:0;padding:16px 18px;overflow:hidden}
+  .term-header{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;font-size:10.5px;letter-spacing:.06em;text-transform:uppercase;opacity:.68}
+  .lines{display:flex;flex-direction:column;gap:5px}
+  .term-glow{position:absolute;left:-60px;right:-60px;bottom:-30px;height:180px;background:radial-gradient(closest-side,currentColor,transparent);opacity:.06;pointer-events:none}
+</style>
+</head>
+<body>
+<main>
+  <header class="intro">
+    <h1>ams-term · 4 alternativas de diseño</h1>
+    <p>Mockups no funcionales. Cada opción conserva el mismo modelo de producto (terminal + SSH/SFTP + IA), pero con una identidad visual y una actitud distinta. Dime cuál prefieres, o qué mezcla quieres, y la implemento en la app real.</p>
+  </header>
+
+  <div class="options">
+    <section class="option">
+      <header class="option-head">
+        <div class="option-title">
+          <span class="option-index">A</span>
+          <span class="option-name">Aurora Glass</span>
+        </div>
+        <div class="option-tags">
+          <span class="tag">Apple Pro</span><span class="tag">Glass</span><span class="tag">Violeta</span>
+        </div>
+      </header>
+      <div class="mock a">
+        <div class="mock-grid">
+          <div class="top">
+            <div class="brand"><div class="logo">&gt;_</div><span>ams-term</span></div>
+            <div class="cmd">Buscar o ejecutar<span class="k">Ctrl K</span></div>
+            <div class="top-actions">
+              <div class="chip mcp"><span class="dot"></span>MCP 7878</div>
+              <div class="iconbtn">◎</div>
+              <div class="iconbtn">⋯</div>
+            </div>
+          </div>
+          <aside class="side">
+            <div class="section-label">Sesiones</div>
+            <div class="row active"><span class="dot"></span>prod-edge-01<small>SSH</small></div>
+            <div class="row"><span class="dot"></span>db-primary<small>SSH</small></div>
+            <div class="row"><span class="dot"></span>Windows PowerShell<small>Local</small></div>
+            <div class="section-label">Atajos</div>
+            <div class="row">⌘K Command palette</div>
+            <div class="row">⌘T New shell</div>
+            <div class="row">⌘F Search output</div>
+          </aside>
+          <div class="main">
+            <div class="tabs">
+              <div class="tab active"><span class="dot"></span>prod-edge-01</div>
+              <div class="tab"><span class="dot"></span>PowerShell</div>
+              <div class="tab add">+</div>
+            </div>
+            <div class="term">
+              <div class="term-content">
+                <div class="line"><span class="prompt">❯</span> <span class="path">~/services/edge</span></div>
+                <div class="line out">Deploying edge service…</div>
+                <div class="line ok">✓ build complete in 4.18s</div>
+                <div class="line warn">⚠ cache rebuilt</div>
+                <div class="line"><span class="prompt">❯</span> sftp pull /var/log/app.log</div>
+                <div class="line out">Downloading 1.2 MB…</div>
+                <div class="line ok">✓ done</div>
+              </div>
+              <div class="term-glow"></div>
+            </div>
+          </div>
+          <div class="status">
+            <div class="status-left"><span>Windows PowerShell</span><span class="sep"></span><span class="value">112×34</span><span class="sep"></span><span>UTF-8</span></div>
+            <div class="status-right"><span class="value">MCP</span><span class="dot"></span><span>Full access</span></div>
+          </div>
+        </div>
+      </div>
+      <p class="option-note"><strong>Por qué no se ve “IA básica”:</strong> capas translúcidas, luz direccional, acento violeta-cian y jerarquía tipográfica más editorial. Es la opción más cercana a macOS/iPad Pro, pero con personalidad de producto técnico.</p>
+    </section>
+
+    <section class="option">
+      <header class="option-head">
+        <div class="option-title">
+          <span class="option-index">B</span>
+          <span class="option-name">Graphite Precision</span>
+        </div>
+        <div class="option-tags">
+          <span class="tag">Linear/Raycast</span><span class="tag">Dense</span><span class="tag">Ácido</span>
+        </div>
+      </header>
+      <div class="mock b">
+        <div class="mock-grid">
+          <div class="top">
+            <div class="brand"><div class="logo">&gt;_</div><span>AMS</span></div>
+            <div class="cmd">Search sessions, shells, actions<span class="k">⌘K</span></div>
+            <div class="top-actions">
+              <div class="chip mcp"><span class="dot"></span>MCP READY</div>
+              <div class="iconbtn">⌕</div>
+              <div class="iconbtn">≡</div>
+            </div>
+          </div>
+          <aside class="side">
+            <div class="section-label">Sessions</div>
+            <div class="row active"><span class="dot"></span>prod-edge-01<small>SSH</small></div>
+            <div class="row"><span class="dot"></span>db-primary<small>SSH</small></div>
+            <div class="row"><span class="dot"></span>PowerShell<small>LOCAL</small></div>
+            <div class="section-label">Recent</div>
+            <div class="row">deploy.sh</div>
+            <div class="row">logs tail</div>
+            <div class="row">docker ps</div>
+          </aside>
+          <div class="main">
+            <div class="tabs">
+              <div class="tab active"><span class="dot"></span>prod-edge-01</div>
+              <div class="tab"><span class="dot"></span>db-primary</div>
+              <div class="tab add">+</div>
+            </div>
+            <div class="term">
+              <div class="term-content">
+                <div class="line"><span class="prompt">$</span> <span class="path">~/apps/edge</span></div>
+                <div class="line out">→ lint</div>
+                <div class="line ok">✔ 0 problems</div>
+                <div class="line"><span class="prompt">$</span> cargo test --workspace</div>
+                <div class="line out">running 56 tests</div>
+                <div class="line ok">✔ 56 passed</div>
+                <div class="line warn">⚠ 2 warnings</div>
+              </div>
+            </div>
+          </div>
+          <div class="status">
+            <div class="status-left"><span>powershell</span><span class="sep"></span><span class="value">112×34</span><span class="sep"></span><span>UTF-8</span></div>
+            <div class="status-right"><span>MCP</span><span class="dot"></span><span>FULL ACCESS</span></div>
+          </div>
+        </div>
+      </div>
+      <p class="option-note"><strong>Por qué no se ve “IA básica”:</strong> cero gradientes decorativos, retícula técnica, microtipografía monoespaciada y un único acento ácido. Es la opción más “pro tool” y la que mejor transmite velocidad y control.</p>
+    </section>
+
+    <section class="option">
+      <header class="option-head">
+        <div class="option-title">
+          <span class="option-index">C</span>
+          <span class="option-name">Flight Deck</span>
+        </div>
+        <div class="option-tags">
+          <span class="tag">Cockpit</span><span class="tag">Instrumental</span><span class="tag">Ámbar</span>
+        </div>
+      </header>
+      <div class="mock c">
+        <div class="mock-grid">
+          <div class="top">
+            <div class="brand"><div class="logo">AM</div><span>AMS FLIGHT DECK</span></div>
+            <div class="cmd">Command / jump to host<span class="k">⌘K</span></div>
+            <div class="top-actions">
+              <div class="chip mcp"><span class="dot"></span>MCP ONLINE</div>
+              <div class="iconbtn">▲</div>
+              <div class="iconbtn">☰</div>
+            </div>
+          </div>
+          <aside class="side">
+            <div class="section-label">Systems</div>
+            <div class="row active"><span class="dot"></span>prod-edge-01<small>SSH</small></div>
+            <div class="row"><span class="dot"></span>db-primary<small>SSH</small></div>
+            <div class="row"><span class="dot"></span>PowerShell<small>LOC</small></div>
+            <div class="section-label">Diagnostics</div>
+            <div class="row">SSH link</div>
+            <div class="row">SFTP bridge</div>
+            <div class="row">AI channel</div>
+          </aside>
+          <div class="main">
+            <div class="tabs">
+              <div class="tab active"><span class="dot"></span>prod-edge-01</div>
+              <div class="tab"><span class="dot"></span>db-primary</div>
+              <div class="tab add">+</div>
+            </div>
+            <div class="term">
+              <div class="term-content">
+                <div class="line"><span class="prompt">&gt;</span> <span class="path">/srv/edge</span></div>
+                <div class="line out">SYSTEM CHECK</div>
+                <div class="line ok">LINK OK · SSH</div>
+                <div class="line ok">SFTP OK · READY</div>
+                <div class="line warn">CACHE WARM</div>
+                <div class="line"><span class="prompt">&gt;</span> status --full</div>
+                <div class="line out">All subsystems nominal</div>
+              </div>
+            </div>
+          </div>
+          <div class="status">
+            <div class="status-left"><span>PowerShell</span><span class="sep"></span><span class="value">112×34</span><span class="sep"></span><span>UTF-8</span></div>
+            <div class="status-right"><span>MCP</span><span class="dot"></span><span>FULL ACCESS</span></div>
+          </div>
+        </div>
+      </div>
+      <p class="option-note"><strong>Por qué no se ve “IA básica”:</strong> se comporta como una consola de vuelo: ámbar instrumental, LEDs, líneas técnicas y etiquetas tipo sistema. Tiene carácter industrial premium y es la más memorable.</p>
+    </section>
+
+    <section class="option">
+      <header class="option-head">
+        <div class="option-title">
+          <span class="option-index">D</span>
+          <span class="option-name">Editorial Terminal</span>
+        </div>
+        <div class="option-tags">
+          <span class="tag">Paper</span><span class="tag">Mac Classic</span><span class="tag">Elegante</span>
+        </div>
+      </header>
+      <div class="mock d">
+        <div class="mock-grid">
+          <div class="top">
+            <div class="brand"><div class="logo">&gt;_</div><span>AMS Term</span></div>
+            <div class="cmd">Search or run a command<span class="k">⌘K</span></div>
+            <div class="top-actions">
+              <div class="chip mcp"><span class="dot"></span>MCP</div>
+              <div class="iconbtn">⌕</div>
+              <div class="iconbtn">⋯</div>
+            </div>
+          </div>
+          <aside class="side">
+            <div class="section-label">Sessions</div>
+            <div class="row active"><span class="dot"></span>prod-edge-01<small>SSH</small></div>
+            <div class="row"><span class="dot"></span>db-primary<small>SSH</small></div>
+            <div class="row"><span class="dot"></span>PowerShell<small>Local</small></div>
+            <div class="section-label">Library</div>
+            <div class="row">Snippets</div>
+            <div class="row">Tunnels</div>
+            <div class="row">AI Hub</div>
+          </aside>
+          <div class="main">
+            <div class="tabs">
+              <div class="tab active"><span class="dot"></span>prod-edge-01</div>
+              <div class="tab"><span class="dot"></span>PowerShell</div>
+              <div class="tab add">+</div>
+            </div>
+            <div class="term">
+              <div class="term-content">
+                <div class="line"><span class="prompt">❯</span> <span class="path">~/services/edge</span></div>
+                <div class="line out">Running integration suite…</div>
+                <div class="line ok">✔ build passed</div>
+                <div class="line"><span class="prompt">❯</span> sftp sync</div>
+                <div class="line out">Remote files indexed</div>
+                <div class="line ok">✔ 18 files</div>
+                <div class="line warn">Draft notes saved</div>
+              </div>
+            </div>
+          </div>
+          <div class="status">
+            <div class="status-left"><span>PowerShell</span><span class="sep"></span><span class="value">112×34</span><span class="sep"></span><span>UTF-8</span></div>
+            <div class="status-right"><span>MCP</span><span class="dot"></span><span>Full access</span></div>
+          </div>
+        </div>
+      </div>
+      <p class="option-note"><strong>Por qué no se ve “AI básica”:</strong> es un modo claro editorial, con papel cálido, serif en marca, sombras suaves y terminal negro tipo “máquina de escribir”. La más distinta si quieres que se sienta como una app de trabajo, no un dashboard.</p>
+    </section>
+  </div>
+</main>
+</body>
+</html>

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use ams_core::{
     AgentPermissionMode, CredentialVault, DetectedShell, IconPack, OpenLocalRequest,
     OpenSshRequest, SavedProtocol, SavedSession, SavedSnippet, SessionHandle, SessionId,
-    SessionManager, SessionStatus, SftpEntry, ShellType, ThemeName, TunnelInfo,
+    SessionManager, SftpEntry, ShellType, ThemeName, TunnelInfo,
 };
 use egui::{Color32, CornerRadius, FontId, Pos2, Rect, RichText, Stroke, Vec2};
 use tokio::sync::mpsc;
@@ -21,8 +21,8 @@ use crate::modals::{
     render_search_overlay, render_session_editor_modal, render_settings_modal,
     render_sftp_preview_modal, render_snippet_editor_modal,
 };
-use crate::pixel_icons::{PixelIcon, PixelIconAtlas, toolbar_button};
-use crate::sidebar::{SidebarState, render_activity_rail, render_sidebar_drawer};
+use crate::pixel_icons::{PixelIcon, PixelIconAtlas};
+use crate::sidebar::{SidebarState, render_sftp_island, render_sidebar_drawer};
 use crate::split_pane::{LayoutPreset, PaneId, PaneNode, SplitDir};
 use crate::terminal_widget::{TerminalPaneOpts, TerminalViewState, render_terminal_pane};
 use crate::theme::AppTheme;
@@ -97,6 +97,7 @@ pub struct AmsTermApp {
     known_sessions: HashSet<SessionId>,
     sidebar: SidebarState,
     sidebar_visible: bool,
+    sftp_visible: bool,
     multi_exec: bool,
     session_editor: Option<SessionEditorState>,
     snippet_editor: Option<SnippetEditorState>,
@@ -156,6 +157,7 @@ impl AmsTermApp {
             known_sessions: HashSet::new(),
             sidebar: SidebarState::default(),
             sidebar_visible: settings.sidebar_visible,
+            sftp_visible: false,
             multi_exec: false,
             session_editor: None,
             snippet_editor: None,
@@ -524,6 +526,7 @@ impl AmsTermApp {
         let Some(saved) = self.manager.get_saved_session(saved_id) else {
             return;
         };
+        self.manager.mark_saved_used(saved_id);
         if saved.protocol == SavedProtocol::Local {
             let sh = saved.shell.unwrap_or_else(|| "powershell".to_string());
             let req = OpenLocalRequest {
@@ -677,6 +680,7 @@ impl AmsTermApp {
                             continue;
                         }
                         let port = ed.port_str.trim().parse::<u16>().unwrap_or(22);
+                        let prev = self.manager.get_saved_session(&ed.id);
                         let saved = SavedSession {
                             id: ed.id.clone(),
                             name: ed.name.trim().to_string(),
@@ -704,7 +708,12 @@ impl AmsTermApp {
                                 Some(ed.startup_command.trim().to_string())
                             },
                             favorite: ed.favorite,
-                            created_at: chrono::Utc::now(),
+                            created_at: prev
+                                .as_ref()
+                                .map(|p| p.created_at)
+                                .unwrap_or_else(chrono::Utc::now),
+                            last_used: prev.as_ref().and_then(|p| p.last_used),
+                            use_count: prev.as_ref().map(|p| p.use_count).unwrap_or(0),
                         };
 
                         if !ed.password.is_empty() {
@@ -1185,11 +1194,18 @@ impl AmsTermApp {
                     self.manager.update_settings(|s| s.sidebar_visible = v);
                 }
                 AppAction::SelectSidebarTab(tab) => {
-                    self.sidebar.active_tab = tab;
-                    if !self.sidebar_visible {
-                        self.sidebar_visible = true;
-                        self.manager.update_settings(|s| s.sidebar_visible = true);
+                    if tab == SidebarTab::Sftp {
+                        self.sftp_visible = true;
+                    } else {
+                        self.sidebar.active_tab = tab;
+                        if !self.sidebar_visible {
+                            self.sidebar_visible = true;
+                            self.manager.update_settings(|s| s.sidebar_visible = true);
+                        }
                     }
+                }
+                AppAction::ToggleSftpPanel => {
+                    self.sftp_visible = !self.sftp_visible;
                 }
                 AppAction::ToggleHomeView(val) => {
                     self.show_home = val;
@@ -1396,9 +1412,6 @@ impl AmsTermApp {
                         s.font_size = (s.font_size + delta).clamp(9.0, 28.0);
                     });
                 }
-                AppAction::SetCompactToolbar(compact) => {
-                    self.manager.update_settings(|s| s.compact_toolbar = compact);
-                }
                 AppAction::OpenSearchOverlay => {
                     self.search_overlay.open = true;
                     self.search_overlay.just_opened = true;
@@ -1474,8 +1487,7 @@ impl AmsTermApp {
     }
 
     fn sync_sftp_follow(&mut self, ctx: &egui::Context) {
-        if !self.sidebar_visible
-            || self.sidebar.active_tab != SidebarTab::Sftp
+        if !self.sftp_visible
             || !self.manager.settings().sftp_follow_terminal
             || self.sidebar.is_sftp_editing_path()
         {
@@ -1628,6 +1640,11 @@ impl eframe::App for AmsTermApp {
             self.last_font_family = settings.font_family.clone();
         }
         let theme = AppTheme::from_name(active_theme_name);
+        self.atlas.set_vector_tint(if theme.is_dark_ui {
+            Color32::from_rgb(0xC9, 0xD1, 0xDE)
+        } else {
+            Color32::from_rgb(0x45, 0x4D, 0x5C)
+        });
 
         if let Some((_, at)) = &self.toast
             && at.elapsed() > Duration::from_millis(3200)
@@ -1639,9 +1656,9 @@ impl eframe::App for AmsTermApp {
         self.handle_global_shortcuts(&ctx, &mut actions);
 
         // ====================================================================
-        // 1. MobaXterm Top Action Ribbon
+        // 1. Top bar: brand · tabs · layout · command
         // ====================================================================
-        let ribbon_h = if settings.compact_toolbar { 34.0 } else { 60.0 };
+        const TAB_STRIP_H: f32 = 46.0;
         let cur_preset = if !self.tabs.is_empty() && !self.show_home {
             let idx = self.active_tab_idx.min(self.tabs.len() - 1);
             Some(self.tabs[idx].root.current_preset())
@@ -1650,654 +1667,146 @@ impl eframe::App for AmsTermApp {
         };
 
         egui::Panel::top("ams_top_ribbon")
-            .exact_size(ribbon_h)
-            .frame(
-                egui::Frame::new()
-                    .fill(theme.bg_ribbon)
-                    .inner_margin(egui::Margin::symmetric(8, 3))
-                    .stroke(Stroke::new(1.0, theme.border)),
-            )
-            .show(ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    let logo_sz = if settings.compact_toolbar { 20.0 } else { 32.0 };
-                    self.atlas.image(ui, PixelIcon::Logo, logo_sz);
-                    ui.add_space(4.0);
-                    ui.separator();
-
-                    // Session actions
-                    if toolbar_button(
-                        ui,
-                        &self.atlas,
-                        PixelIcon::NewSession,
-                        "Session",
-                        self.session_editor.is_some(),
-                        settings.compact_toolbar,
-                        theme.accent,
-                        theme.fg_primary,
-                        theme.fg_muted,
-                        theme.bg_surface,
-                        theme.bg_hover,
-                        theme.border,
-                    )
-                    .clicked()
-                    {
-                        actions.push(AppAction::OpenSessionEditor(None));
-                    }
-
-                    if toolbar_button(
-                        ui,
-                        &self.atlas,
-                        PixelIcon::ShellPowerShell,
-                        "Local",
-                        false,
-                        settings.compact_toolbar,
-                        theme.accent,
-                        theme.fg_primary,
-                        theme.fg_muted,
-                        theme.bg_surface,
-                        theme.bg_hover,
-                        theme.border,
-                    )
-                    .clicked()
-                    {
-                        actions.push(AppAction::OpenLocalShell {
-                            shell: "powershell".to_string(),
-                            title: None,
-                        });
-                    }
-
-                    if toolbar_button(
-                        ui,
-                        &self.atlas,
-                        PixelIcon::QuickConnect,
-                        "Quick SSH",
-                        false,
-                        settings.compact_toolbar,
-                        theme.accent,
-                        theme.fg_primary,
-                        theme.fg_muted,
-                        theme.bg_surface,
-                        theme.bg_hover,
-                        theme.border,
-                    )
-                    .clicked()
-                    {
-                        actions.push(AppAction::SelectSidebarTab(SidebarTab::Sessions));
-                    }
-
-                    ui.separator();
-
-                    // MobaXterm Split Layout Presets + MultiExec
-                    for (preset, icon, lbl) in [
-                        (LayoutPreset::Single, PixelIcon::SplitSingle, "1-Pane"),
-                        (LayoutPreset::TwoCols, PixelIcon::SplitH, "2-Col"),
-                        (LayoutPreset::TwoRows, PixelIcon::SplitV, "2-Row"),
-                        (LayoutPreset::FourGrid, PixelIcon::SplitQuad, "4-Grid"),
-                    ] {
-                        if toolbar_button(
-                            ui,
-                            &self.atlas,
-                            icon,
-                            lbl,
-                            cur_preset == Some(preset),
-                            settings.compact_toolbar,
-                            theme.accent,
-                            theme.fg_primary,
-                            theme.fg_muted,
-                            theme.bg_surface,
-                            theme.bg_hover,
-                            theme.border,
-                        )
-                        .clicked()
-                        {
-                            actions.push(AppAction::ApplyLayoutPreset(preset));
-                        }
-                    }
-
-                    if toolbar_button(
-                        ui,
-                        &self.atlas,
-                        PixelIcon::MultiExec,
-                        "MultiExec",
-                        self.multi_exec,
-                        settings.compact_toolbar,
-                        theme.status_warn,
-                        theme.fg_primary,
-                        theme.fg_muted,
-                        theme.status_warn.gamma_multiply(0.22),
-                        theme.bg_hover,
-                        theme.border,
-                    )
-                    .clicked()
-                    {
-                        actions.push(AppAction::ToggleMultiExec);
-                    }
-
-                    ui.separator();
-
-                    // Tools group
-                    for (tab, icon, lbl) in [
-                        (SidebarTab::Sftp, PixelIcon::Sftp, "SFTP"),
-                        (SidebarTab::Tunnels, PixelIcon::Tunnel, "Tunnels"),
-                        (SidebarTab::Snippets, PixelIcon::Snippets, "Snippets"),
-                    ] {
-                        let is_act = self.sidebar_visible && self.sidebar.active_tab == tab;
-                        if toolbar_button(
-                            ui,
-                            &self.atlas,
-                            icon,
-                            lbl,
-                            is_act,
-                            settings.compact_toolbar,
-                            theme.accent,
-                            theme.fg_primary,
-                            theme.fg_muted,
-                            theme.bg_surface,
-                            theme.bg_hover,
-                            theme.border,
-                        )
-                        .clicked()
-                        {
-                            actions.push(AppAction::SelectSidebarTab(tab));
-                        }
-                    }
-
-                    if toolbar_button(
-                        ui,
-                        &self.atlas,
-                        PixelIcon::ExportLog,
-                        "Export",
-                        false,
-                        settings.compact_toolbar,
-                        theme.accent,
-                        theme.fg_primary,
-                        theme.fg_muted,
-                        theme.bg_surface,
-                        theme.bg_hover,
-                        theme.border,
-                    )
-                    .clicked()
-                        && let Some(sid) = self.active_session_id()
-                    {
-                        actions.push(AppAction::ExportTerminalLog(sid));
-                    }
-
-                    // Right side utilities
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if toolbar_button(
-                            ui,
-                            &self.atlas,
-                            PixelIcon::Settings,
-                            "Settings",
-                            self.settings_modal.open,
-                            settings.compact_toolbar,
-                            theme.accent,
-                            theme.fg_primary,
-                            theme.fg_muted,
-                            theme.bg_surface,
-                            theme.bg_hover,
-                            theme.border,
-                        )
-                        .clicked()
-                        {
-                            actions.push(AppAction::OpenSettingsModal);
-                        }
-
-                        if toolbar_button(
-                            ui,
-                            &self.atlas,
-                            PixelIcon::CommandPalette,
-                            "Palette",
-                            self.command_palette.open,
-                            settings.compact_toolbar,
-                            theme.accent,
-                            theme.fg_primary,
-                            theme.fg_muted,
-                            theme.bg_surface,
-                            theme.bg_hover,
-                            theme.border,
-                        )
-                        .clicked()
-                        {
-                            actions.push(AppAction::OpenCommandPalette);
-                        }
-
-                        if toolbar_button(
-                            ui,
-                            &self.atlas,
-                            PixelIcon::Search,
-                            "Search",
-                            self.search_overlay.open,
-                            settings.compact_toolbar,
-                            theme.accent,
-                            theme.fg_primary,
-                            theme.fg_muted,
-                            theme.bg_surface,
-                            theme.bg_hover,
-                            theme.border,
-                        )
-                        .clicked()
-                        {
-                            actions.push(AppAction::OpenSearchOverlay);
-                        }
-
-                        let perm = self.manager.permission_mode();
-                        let ai_accent = match perm {
-                            AgentPermissionMode::FullAccess => theme.status_ok,
-                            AgentPermissionMode::ReadOnly => theme.status_warn,
-                            AgentPermissionMode::Paused => theme.status_err,
-                        };
-                        let ai_active =
-                            self.sidebar_visible && self.sidebar.active_tab == SidebarTab::AiHub;
-                        if toolbar_button(
-                            ui,
-                            &self.atlas,
-                            PixelIcon::AiRobot,
-                            &format!("AI :{}", self.agent_port),
-                            ai_active,
-                            settings.compact_toolbar,
-                            ai_accent,
-                            theme.fg_primary,
-                            theme.fg_muted,
-                            theme.bg_surface,
-                            theme.bg_hover,
-                            theme.border,
-                        )
-                        .clicked()
-                        {
-                            actions.push(AppAction::SelectSidebarTab(SidebarTab::AiHub));
-                        }
-                    });
-                });
-            });
-
-        // ====================================================================
-        // 2. Micro Status Bar
-        // ====================================================================
-        egui::Panel::bottom("ams_status_bar")
-            .exact_size(24.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(theme.bg_ribbon)
-                    .inner_margin(egui::Margin::symmetric(8, 2))
-                    .stroke(Stroke::new(1.0, theme.border)),
-            )
-            .show(ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    if let Some(sid) = self.active_session_id()
-                        && let Some(sess) = self.manager.get_session(&sid)
-                    {
-                        let (cols, rows) = sess.terminal.dimensions();
-                        let tunnel_count = sess
-                            .tunnels()
-                            .map(|t| t.list_tunnels().len())
-                            .unwrap_or(0);
-                        self.atlas
-                            .image(ui, icon_for_shell_type(&sess.shell_type), 13.0);
-                        ui.label(
-                            RichText::new(format!(
-                                "{}  |  {}×{}  |  {}",
-                                sess.shell_type.display_name(),
-                                cols,
-                                rows,
-                                sid
-                            ))
-                            .size(11.0)
-                            .color(theme.fg_muted),
-                        );
-                        if tunnel_count > 0 {
-                            ui.separator();
-                            self.atlas.image(ui, PixelIcon::Tunnel, 13.0);
-                            ui.label(
-                                RichText::new(format!("{tunnel_count} tunnel(s)"))
-                                    .size(11.0)
-                                    .color(theme.status_ok),
-                            );
-                        }
-                    } else {
-                        self.atlas.image(ui, PixelIcon::Home, 13.0);
-                        ui.label(RichText::new("Home").size(11.0).color(theme.fg_muted));
-                    }
-
-                    let split_leaf_count = if self.show_home {
-                        0
-                    } else {
-                        self.tabs
-                            .get(self.active_tab_idx)
-                            .map(|t| t.root.leaf_count())
-                            .unwrap_or(0)
-                    };
-                    if split_leaf_count > 1 {
-                        ui.separator();
-                        ui.label(
-                            RichText::new(format!("{} panes", split_leaf_count))
-                                .size(11.0)
-                                .color(theme.fg_muted),
-                        );
-                    }
-
-                    if self.multi_exec {
-                        ui.separator();
-                        ui.colored_label(
-                            theme.status_warn,
-                            RichText::new("MULTI-EXEC BROADCAST ON")
-                                .size(11.0)
-                                .strong(),
-                        );
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let perm = self.manager.permission_mode();
-                        let dot_col = match perm {
-                            AgentPermissionMode::FullAccess => theme.status_ok,
-                            AgentPermissionMode::ReadOnly => theme.status_warn,
-                            AgentPermissionMode::Paused => theme.status_err,
-                        };
-                        ui.scope(|ui| {
-                            ui.spacing_mut().button_padding = Vec2::new(6.0, 1.0);
-                            let visuals = ui.visuals_mut();
-                            visuals.widgets.inactive.bg_fill = theme.bg_surface;
-                            visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, theme.border);
-                            visuals.widgets.inactive.corner_radius = CornerRadius::same(2);
-                            visuals.widgets.hovered.bg_fill = theme.bg_hover;
-                            visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, theme.accent);
-                            visuals.widgets.hovered.corner_radius = CornerRadius::same(2);
-                            visuals.widgets.active.bg_fill = theme.bg_hover;
-                            visuals.widgets.active.bg_stroke = Stroke::new(1.0, theme.accent);
-                            visuals.widgets.active.corner_radius = CornerRadius::same(2);
-                            let _ = ui.menu_button(
-                                RichText::new(format!(
-                                    "● MCP :{} ({})",
-                                    self.agent_port,
-                                    perm.label()
-                                ))
-                                .size(11.0)
-                                .color(dot_col),
-                                |ui| {
-                                    ui.set_min_width(196.0);
-                                    ui.horizontal(|ui| {
-                                        self.atlas.image(ui, PixelIcon::AiRobot, 14.0);
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "MCP Server :{}",
-                                                self.agent_port
-                                            ))
-                                            .size(11.5)
-                                            .strong(),
-                                        );
-                                    });
-                                    ui.separator();
-                                    ui.label(
-                                        RichText::new("Agent permission mode")
-                                            .size(10.5)
-                                            .color(theme.fg_muted),
-                                    );
-                                    for mode in [
-                                        AgentPermissionMode::FullAccess,
-                                        AgentPermissionMode::ReadOnly,
-                                        AgentPermissionMode::Paused,
-                                    ] {
-                                        let is_cur = perm == mode;
-                                        let mode_col = match mode {
-                                            AgentPermissionMode::FullAccess => theme.status_ok,
-                                            AgentPermissionMode::ReadOnly => theme.status_warn,
-                                            AgentPermissionMode::Paused => theme.status_err,
-                                        };
-                                        let mark = if is_cur { "●" } else { "○" };
-                                        if ui
-                                            .selectable_label(
-                                                is_cur,
-                                                RichText::new(format!("{mark}  {}", mode.label()))
-                                                    .size(11.5)
-                                                    .color(if is_cur {
-                                                        mode_col
-                                                    } else {
-                                                        theme.fg_primary
-                                                    }),
-                                            )
-                                            .clicked()
-                                        {
-                                            actions.push(AppAction::SetPermissionMode(mode));
-                                            ui.close();
-                                        }
-                                    }
-                                    ui.separator();
-                                    if ui.button("Open AI Hub").clicked() {
-                                        actions.push(AppAction::SelectSidebarTab(
-                                            SidebarTab::AiHub,
-                                        ));
-                                        ui.close();
-                                    }
-                                },
-                            );
-                        });
-
-                        ui.separator();
-                        ui.scope(|ui| {
-                            ui.spacing_mut().button_padding = Vec2::new(6.0, 1.0);
-                            let visuals = ui.visuals_mut();
-                            visuals.widgets.inactive.bg_fill = theme.bg_surface;
-                            visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, theme.border);
-                            visuals.widgets.inactive.corner_radius = CornerRadius::same(2);
-                            visuals.widgets.hovered.bg_fill = theme.bg_hover;
-                            visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, theme.accent);
-                            visuals.widgets.hovered.corner_radius = CornerRadius::same(2);
-                            visuals.widgets.active.bg_fill = theme.bg_hover;
-                            visuals.widgets.active.bg_stroke = Stroke::new(1.0, theme.accent);
-                            visuals.widgets.active.corner_radius = CornerRadius::same(2);
-                            let menu_resp = ui.menu_button(
-                                RichText::new(format!("Theme: {}", active_theme_name.label()))
-                                    .size(11.0)
-                                    .color(theme.fg_muted),
-                                |ui| {
-                                    ui.set_min_width(196.0);
-                                    egui::ScrollArea::vertical()
-                                        .id_salt("ams_status_appearance_scroll")
-                                        .max_height(380.0)
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "Select Palette ({})",
-                                                    ThemeName::ALL.len()
-                                                ))
-                                                .size(10.5)
-                                                .color(theme.fg_muted),
-                                            );
-                                            ui.separator();
-                                            for th in ThemeName::ALL {
-                                                let th_data = AppTheme::from_name(th);
-                                                let is_cur = th == active_theme_name;
-                                                let mut job = egui::text::LayoutJob::default();
-                                                job.append(
-                                                    "● ",
-                                                    0.0,
-                                                    egui::TextFormat::simple(
-                                                        egui::FontId::proportional(11.5),
-                                                        th_data.accent,
-                                                    ),
-                                                );
-                                                job.append(
-                                                    th.label(),
-                                                    0.0,
-                                                    egui::TextFormat::simple(
-                                                        egui::FontId::proportional(11.5),
-                                                        if is_cur {
-                                                            theme.accent
-                                                        } else {
-                                                            theme.fg_primary
-                                                        },
-                                                    ),
-                                                );
-                                                if ui.selectable_label(is_cur, job).clicked() {
-                                                    actions.push(AppAction::SwitchTheme(th));
-                                                    ui.close();
-                                                }
-                                            }
-                                            ui.separator();
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "Icon Pack ({})",
-                                                    IconPack::ALL.len()
-                                                ))
-                                                .size(10.5)
-                                                .color(theme.fg_muted),
-                                            );
-                                            for pack in IconPack::ALL {
-                                                let is_pack = active_icon_pack == pack;
-                                                let mark = if is_pack { "■" } else { "□" };
-                                                if ui
-                                                    .selectable_label(
-                                                        is_pack,
-                                                        RichText::new(format!(
-                                                            "{mark}  {}",
-                                                            pack.label()
-                                                        ))
-                                                        .size(11.5)
-                                                        .color(if is_pack {
-                                                            theme.accent
-                                                        } else {
-                                                            theme.fg_primary
-                                                        }),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    actions.push(AppAction::SwitchIconPack(pack));
-                                                    ui.close();
-                                                }
-                                            }
-                                        });
-                                },
-                            );
-                            if menu_resp
-                                .response
-                                .on_hover_text("Click to choose palette · Right-click to cycle")
-                                .secondary_clicked()
-                            {
-                                actions.push(AppAction::CycleTheme);
-                            }
-                        });
-
-                        ui.separator();
-                        if ui.small_button("+").on_hover_text("Zoom In").clicked() {
-                            actions.push(AppAction::AdjustFontSize(1.0));
-                        }
-                        ui.label(
-                            RichText::new(format!("{:.0}pt", settings.font_size))
-                                .size(11.0)
-                                .color(theme.fg_muted),
-                        );
-                        if ui.small_button("-").on_hover_text("Zoom Out").clicked() {
-                            actions.push(AppAction::AdjustFontSize(-1.0));
-                        }
-                    });
-                });
-            });
-
-        // ====================================================================
-        // 3. Far-Left Vertical Pixel Activity Rail (44px)
-        // ====================================================================
-        egui::Panel::left("ams_activity_rail")
-            .exact_size(44.0)
+            .exact_size(TAB_STRIP_H)
             .frame(
                 egui::Frame::new()
                     .fill(theme.bg_rail)
-                    .inner_margin(egui::Margin::symmetric(3, 4))
-                    .stroke(Stroke::new(1.0, theme.border)),
+                    .inner_margin(egui::Margin::symmetric(10, 0)),
             )
             .show(ui, |ui| {
-                render_activity_rail(
-                    ui,
-                    &self.atlas,
-                    self.sidebar_visible,
-                    self.sidebar.active_tab,
-                    &theme,
-                    &mut actions,
+                let bar_rect = ui.max_rect();
+                // Brand mark.
+                self.atlas.paint_colored(
+                    ui.painter(),
+                    PixelIcon::Logo,
+                    Rect::from_center_size(
+                        Pos2::new(bar_rect.left() + 15.0, bar_rect.center().y),
+                        Vec2::splat(22.0),
+                    ),
+                    theme.accent,
                 );
-            });
 
-        // ====================================================================
-        // 4. Collapsible Sidebar Drawer
-        // ====================================================================
-        if self.sidebar_visible {
-            let active_sid = self.active_session_id();
-            egui::Panel::left("ams_sidebar_drawer")
-                .resizable(true)
-                .default_size(settings.sidebar_width)
-                .min_size(210.0)
-                .max_size(460.0)
-                .frame(
-                    egui::Frame::new()
-                        .fill(theme.bg_panel)
-                        .inner_margin(egui::Margin::symmetric(8, 6))
-                        .stroke(Stroke::new(1.0, theme.border)),
-                )
-                .show(ui, |ui| {
-                    render_sidebar_drawer(
-                        ui,
-                        &self.atlas,
-                        &mut self.sidebar,
-                        &self.manager,
-                        &self.shells,
-                        active_sid.as_deref(),
-                        self.agent_port,
-                        &theme,
-                        &mut actions,
-                    );
-                });
-        }
-
-        // ====================================================================
-        // 5. Central Workspace: Document Tab Strip + Terminal / Home
-        // ====================================================================
-        let modal_open = self.session_editor.is_some()
-            || self.snippet_editor.is_some()
-            || self.command_palette.open
-            || self.settings_modal.open
-            || self.sidebar.sftp.preview.is_some();
-
-        let mut toast_anchor: Option<Pos2> = None;
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme.bg_terminal))
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                // Custom-painted, strictly flush 32px Document Tab Strip.
-                let tab_strip_rect = Rect::from_min_size(
-                    ui.available_rect_before_wrap().min,
-                    Vec2::new(ui.available_width(), 32.0),
+                // Right cluster: layout menu + command trigger.
+                let wide = bar_rect.width() > 760.0;
+                let cmd_w = if wide { 232.0 } else { 36.0 };
+                let right_w = 34.0 + 8.0 + cmd_w;
+                let right_rect = Rect::from_min_max(
+                    Pos2::new(bar_rect.right() - right_w, bar_rect.top()),
+                    bar_rect.right_bottom(),
                 );
                 {
-                    let mut strip_ui =
-                        ui.new_child(egui::UiBuilder::new().max_rect(tab_strip_rect));
+                    let mut rui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(right_rect)
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    );
+                    rui.spacing_mut().item_spacing.x = 8.0;
+                    let layout_active = self.multi_exec
+                        || cur_preset.is_some_and(|p| p != LayoutPreset::Single);
+                    let layout_resp = chrome_icon_button(
+                        &mut rui,
+                        &self.atlas,
+                        PixelIcon::SplitQuad,
+                        "Layout",
+                        layout_active,
+                        &theme,
+                    );
+                    egui::Popup::menu(&layout_resp).show(|ui| {
+                        ui.set_min_width(228.0);
+                        menu_section_label(ui, "Layout", &theme);
+                        for (preset, icon, label) in [
+                            (LayoutPreset::Single, PixelIcon::SplitSingle, "Single pane"),
+                            (LayoutPreset::TwoCols, PixelIcon::SplitH, "Two columns"),
+                            (LayoutPreset::TwoRows, PixelIcon::SplitV, "Two rows"),
+                            (LayoutPreset::FourGrid, PixelIcon::SplitQuad, "Four-pane grid"),
+                        ] {
+                            if menu_check_item(
+                                ui,
+                                &self.atlas,
+                                icon,
+                                label,
+                                cur_preset == Some(preset),
+                                &theme,
+                            ) {
+                                actions.push(AppAction::ApplyLayoutPreset(preset));
+                                ui.close();
+                            }
+                        }
+                        ui.separator();
+                        if menu_item(
+                            ui,
+                            &self.atlas,
+                            PixelIcon::SplitH,
+                            "Split horizontally",
+                            Some("Ctrl+Shift+D"),
+                            &theme,
+                        ) {
+                            actions.push(AppAction::SplitActivePane(SplitDir::Horizontal));
+                            ui.close();
+                        }
+                        if menu_item(
+                            ui,
+                            &self.atlas,
+                            PixelIcon::SplitV,
+                            "Split vertically",
+                            Some("Ctrl+Shift+E"),
+                            &theme,
+                        ) {
+                            actions.push(AppAction::SplitActivePane(SplitDir::Vertical));
+                            ui.close();
+                        }
+                        ui.separator();
+                        if menu_check_item(
+                            ui,
+                            &self.atlas,
+                            PixelIcon::MultiExec,
+                            "Broadcast to all panes",
+                            self.multi_exec,
+                            &theme,
+                        ) {
+                            actions.push(AppAction::ToggleMultiExec);
+                            ui.close();
+                        }
+                    });
+                    if wide {
+                        let cmd = command_bar_button(&mut rui, &self.atlas, cmd_w, &theme);
+                        if cmd.clicked() {
+                            actions.push(AppAction::OpenCommandPalette);
+                        }
+                    } else if chrome_icon_button(
+                        &mut rui,
+                        &self.atlas,
+                        PixelIcon::Search,
+                        "Search or run a command (Ctrl+K)",
+                        false,
+                        &theme,
+                    )
+                    .clicked()
+                    {
+                        actions.push(AppAction::OpenCommandPalette);
+                    }
+                }
+
+                // Tabs live in the bar itself.
+                let tab_strip_rect = Rect::from_min_max(
+                    Pos2::new(bar_rect.left() + 38.0, bar_rect.top()),
+                    Pos2::new(bar_rect.right() - right_w - 12.0, bar_rect.bottom()),
+                );
+                {
+                    let mut strip_ui = ui
+                        .new_child(egui::UiBuilder::new().max_rect(tab_strip_rect));
                     let strip_painter = strip_ui.painter().with_clip_rect(tab_strip_rect);
-                    strip_painter.rect_filled(tab_strip_rect, 0.0, theme.bg_ribbon);
-                    strip_painter.line_segment(
-                        [
-                            Pos2::new(tab_strip_rect.left(), tab_strip_rect.bottom() - 0.5),
-                            Pos2::new(tab_strip_rect.right(), tab_strip_rect.bottom() - 0.5),
-                        ],
-                        Stroke::new(1.0, theme.border),
-                    );
+                    let pill_h = 30.0;
+                    let pill_radius = CornerRadius::same(9);
 
-                    let tab_radius = CornerRadius {
-                        nw: 2,
-                        ne: 2,
-                        sw: 0,
-                        se: 0,
-                    };
-
-                    // ---- Home tab (28px tall, flush with the strip bottom) ----
-                    let home_font = FontId::proportional(11.5);
-                    let home_galley = strip_painter.layout_no_wrap(
-                        "Home".to_owned(),
-                        home_font,
-                        theme.fg_muted,
-                    );
-                    let home_w = 8.0 + 14.0 + 5.0 + home_galley.size().x + 9.0;
-                    let home_left = (tab_strip_rect.left() + 4.0).round();
-                    let home_rect = Rect::from_min_max(
-                        Pos2::new(home_left, tab_strip_rect.bottom() - 28.0),
-                        Pos2::new(home_left + home_w, tab_strip_rect.bottom()),
+                    // ---- Home pill ----
+                    let home_w = 36.0;
+                    let home_rect = Rect::from_min_size(
+                        Pos2::new(
+                            (tab_strip_rect.left() + 10.0).round(),
+                            (tab_strip_rect.center().y - pill_h * 0.5).round(),
+                        ),
+                        Vec2::new(home_w, pill_h),
                     );
                     let home_resp = strip_ui
                         .interact(
@@ -2305,97 +1814,52 @@ impl eframe::App for AmsTermApp {
                             egui::Id::unique("ams_home_tab"),
                             egui::Sense::click(),
                         )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Home");
                     let home_hovered = home_resp.hovered();
                     let home_fill = if self.show_home {
-                        theme.bg_surface
+                        theme.bg_panel
                     } else if home_hovered {
                         theme.bg_hover
                     } else {
-                        theme.tab_inactive_bg
+                        Color32::TRANSPARENT
                     };
-                    strip_painter.rect_filled(home_rect, tab_radius, home_fill);
+                    if home_fill != Color32::TRANSPARENT {
+                        strip_painter.rect_filled(home_rect, pill_radius, home_fill);
+                    }
                     if self.show_home {
-                        strip_painter.rect_stroke(
-                            home_rect,
-                            tab_radius,
-                            Stroke::new(1.0, theme.border),
-                            egui::StrokeKind::Inside,
-                        );
-                        let accent_bar = Rect::from_min_max(
-                            Pos2::new(home_rect.left() + 1.0, home_rect.top()),
-                            Pos2::new(home_rect.right() - 1.0, home_rect.top() + 2.0),
-                        );
                         strip_painter.rect_filled(
-                            accent_bar,
-                            CornerRadius {
-                                nw: 1,
-                                ne: 1,
-                                sw: 0,
-                                se: 0,
-                            },
+                            Rect::from_min_max(
+                                Pos2::new(home_rect.left() + 10.0, home_rect.bottom() + 4.0),
+                                Pos2::new(home_rect.right() - 10.0, home_rect.bottom() + 6.0),
+                            ),
+                            CornerRadius::same(2),
                             theme.accent,
                         );
-                    } else {
-                        strip_painter.rect_stroke(
-                            home_rect,
-                            tab_radius,
-                            Stroke::new(1.0, theme.border.gamma_multiply(0.55)),
-                            egui::StrokeKind::Inside,
-                        );
                     }
-                    // Open bottom edge so the tab sits flush on the strip baseline.
-                    let home_bottom = Rect::from_min_max(
-                        Pos2::new(home_rect.left() + 1.0, home_rect.bottom() - 1.0),
-                        Pos2::new(home_rect.right() - 1.0, home_rect.bottom()),
-                    );
-                    strip_painter.rect_filled(home_bottom, 0.0, home_fill);
-
-                    let home_text_col = if self.show_home || home_hovered {
-                        theme.fg_primary
-                    } else {
-                        theme.fg_muted
-                    };
                     let home_icon_rect = Rect::from_min_size(
-                        Pos2::new(
-                            (home_rect.left() + 8.0).round(),
-                            (home_rect.center().y - 7.0).round(),
-                        ),
-                        Vec2::splat(14.0),
+                        Pos2::new(home_rect.left() + 10.0, home_rect.center().y - 7.5),
+                        Vec2::splat(15.0),
                     );
-                    self.atlas.paint(
+                    self.atlas.paint_colored(
                         &strip_painter,
                         PixelIcon::Home,
                         home_icon_rect,
-                        Color32::WHITE,
-                    );
-                    let home_text_galley = strip_painter.layout_no_wrap(
-                        "Home".to_owned(),
-                        FontId::proportional(11.5),
-                        home_text_col,
-                    );
-                    strip_painter.galley(
-                        Pos2::new(
-                            (home_icon_rect.right() + 5.0).round(),
-                            (home_rect.center().y - home_text_galley.size().y * 0.5).round(),
-                        ),
-                        home_text_galley,
-                        home_text_col,
+                        if self.show_home {
+                            theme.fg_primary
+                        } else if home_hovered {
+                            theme.fg_primary
+                        } else {
+                            theme.fg_muted
+                        },
                     );
                     if home_resp.clicked() {
                         actions.push(AppAction::ToggleHomeView(!self.show_home));
                     }
 
-                    // ---- '+ new tab' trigger rect (26x26, anchored top-right) ----
-                    let plus_rect = Rect::from_min_size(
-                        Pos2::new(
-                            (tab_strip_rect.right() - 6.0 - 26.0).round(),
-                            (tab_strip_rect.top() + 3.0).round(),
-                        ),
-                        Vec2::splat(26.0),
-                    );
-                    let scroll_left = home_rect.right() + 4.0;
-                    let scroll_right = (plus_rect.left() - 4.0).max(scroll_left);
+                    let scroll_left = home_rect.right() + 8.0;
+                    let scroll_right = (tab_strip_rect.right() - 40.0).max(scroll_left);
+                    let mut tabs_end_x = scroll_left;
                     let scroll_rect = Rect::from_min_max(
                         Pos2::new(scroll_left, tab_strip_rect.top()),
                         Pos2::new(scroll_right, tab_strip_rect.bottom()),
@@ -2409,14 +1873,9 @@ impl eframe::App for AmsTermApp {
                     let mut tab_to_close: Option<usize> = None;
 
                     if scroll_rect.width() > 8.0 {
-                        let overlay_painter =
-                            strip_ui.painter().with_clip_rect(Rect::from_min_max(
-                                Pos2::new(scroll_rect.left(), tab_strip_rect.top()),
-                                Pos2::new(scroll_rect.right(), tab_strip_rect.bottom() + 0.5),
-                            ));
-                        let mut scroll_ui = strip_ui
-                            .new_child(egui::UiBuilder::new().max_rect(scroll_rect));
-                        egui::ScrollArea::horizontal()
+                        let mut scroll_ui =
+                            strip_ui.new_child(egui::UiBuilder::new().max_rect(scroll_rect));
+                        let scroll_out = egui::ScrollArea::horizontal()
                             .id_salt("ams_doc_tabs_scroll")
                             .scroll_bar_visibility(
                                 egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
@@ -2425,8 +1884,8 @@ impl eframe::App for AmsTermApp {
                             .max_width(scroll_rect.width())
                             .max_height(scroll_rect.height())
                             .show(&mut scroll_ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                ui.horizontal_centered(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
                                     for (idx, tab) in self.tabs.iter().enumerate() {
                                         let is_active =
                                             !self.show_home && idx == self.active_tab_idx;
@@ -2439,51 +1898,45 @@ impl eframe::App for AmsTermApp {
                                         let custom_title =
                                             self.tab_custom_titles.get(&tab.id).cloned();
                                         let is_custom = custom_title.is_some();
-                                        let initial_edit_title =
-                                            custom_title.clone().unwrap_or_else(|| base_title.clone());
+                                        let initial_edit_title = custom_title
+                                            .clone()
+                                            .unwrap_or_else(|| base_title.clone());
                                         let title =
                                             custom_title.unwrap_or_else(|| base_title.clone());
-                                        let display_title = if title.chars().count() > 22 {
-                                            let t: String = title.chars().take(21).collect();
+                                        let display_title = if title.chars().count() > 26 {
+                                            let t: String = title.chars().take(25).collect();
                                             format!("{t}…")
                                         } else {
                                             title
                                         };
-
-                                        let (proto_icon, dot_col, ai_live) = match &sess_opt {
-                                            Some(s) => {
-                                                let c = match s.status() {
-                                                    SessionStatus::Connected => theme.status_ok,
-                                                    SessionStatus::Connecting => theme.status_warn,
-                                                    SessionStatus::Exited(_)
-                                                    | SessionStatus::Error(_) => theme.status_err,
-                                                };
-                                                (
-                                                    icon_for_shell_type(&s.shell_type),
-                                                    c,
-                                                    s.is_ai_active_recently(),
-                                                )
-                                            }
-                                            None => (PixelIcon::ShellCmd, theme.fg_muted, false),
+                                        let proto_icon = match &sess_opt {
+                                            Some(s) => icon_for_shell_type(&s.shell_type),
+                                            None => PixelIcon::ShellCmd,
                                         };
-
+                                        let ai_live = sess_opt
+                                            .as_ref()
+                                            .is_some_and(|s| s.is_ai_active_recently());
                                         let is_renaming = renaming
                                             .as_ref()
                                             .is_some_and(|(id, _)| *id == tab.id);
 
-                                        let title_font = FontId::proportional(11.5);
-                                        let title_w = if is_renaming {
-                                            112.0
-                                        } else {
-                                            let g = ui.painter().layout_no_wrap(
+                                        let title_font = FontId::proportional(12.0);
+                                        let full_title_w = ui
+                                            .painter()
+                                            .layout_no_wrap(
                                                 display_title.clone(),
                                                 title_font.clone(),
                                                 theme.fg_primary,
-                                            );
-                                            g.size().x.clamp(24.0, 132.0)
+                                            )
+                                            .size()
+                                            .x;
+                                        let title_w = if is_renaming {
+                                            132.0
+                                        } else {
+                                            full_title_w.clamp(22.0, 152.0)
                                         };
                                         let badge_text = if leaf_count > 1 {
-                                            Some(format!("{}×", leaf_count))
+                                            Some(format!("{leaf_count}×"))
                                         } else {
                                             None
                                         };
@@ -2496,39 +1949,31 @@ impl eframe::App for AmsTermApp {
                                         });
                                         let badge_w = badge_galley
                                             .as_ref()
-                                            .map(|g| g.size().x + 6.0)
+                                            .map(|g| g.size().x + 8.0)
                                             .unwrap_or(0.0);
-
-                                        let gap = 5.0;
-                                        let pad_l = 7.0;
+                                        let ai_w = if ai_live { 12.0 } else { 0.0 };
+                                        let gap = 7.0;
+                                        let pad_l = 10.0;
                                         let pad_r = 4.0;
-                                        let mut tab_w = pad_l
-                                            + 14.0
-                                            + gap
-                                            + 6.0
-                                            + gap
-                                            + title_w
-                                            + gap
-                                            + 16.0
-                                            + pad_r;
+                                        let mut tab_w =
+                                            pad_l + 15.0 + gap + title_w + 4.0 + 18.0 + pad_r;
                                         if badge_galley.is_some() {
-                                            tab_w += gap + badge_w;
+                                            tab_w += 5.0 + badge_w;
                                         }
                                         if ai_live {
-                                            tab_w += gap + 12.0;
+                                            tab_w += 5.0 + ai_w;
                                         }
 
                                         let (alloc_rect, _) = ui.allocate_exact_size(
-                                            Vec2::new(tab_w, 32.0),
+                                            Vec2::new(tab_w, TAB_STRIP_H),
                                             egui::Sense::hover(),
                                         );
-                                        let tab_h = if is_active { 28.0 } else { 26.0 };
-                                        let tab_rect = Rect::from_min_max(
+                                        let tab_rect = Rect::from_min_size(
                                             Pos2::new(
-                                                alloc_rect.left(),
-                                                tab_strip_rect.bottom() - tab_h,
+                                                alloc_rect.left().round(),
+                                                (alloc_rect.center().y - pill_h * 0.5).round(),
                                             ),
-                                            Pos2::new(alloc_rect.right(), tab_strip_rect.bottom()),
+                                            Vec2::new(tab_w, pill_h),
                                         );
                                         let tab_resp = ui
                                             .interact(
@@ -2543,133 +1988,91 @@ impl eframe::App for AmsTermApp {
                                         );
 
                                         let tab_fill = if is_active {
-                                            theme.tab_active_bg
+                                            theme.bg_panel
                                         } else if hovered {
                                             theme.bg_hover
                                         } else {
-                                            theme.tab_inactive_bg
+                                            Color32::TRANSPARENT
                                         };
-                                        painter.rect_filled(tab_rect, tab_radius, tab_fill);
-                                        if is_active {
-                                            painter.rect_stroke(
-                                                tab_rect,
-                                                tab_radius,
-                                                Stroke::new(1.0, theme.border),
-                                                egui::StrokeKind::Inside,
-                                            );
-                                            let accent_bar = Rect::from_min_max(
-                                                Pos2::new(tab_rect.left() + 1.0, tab_rect.top()),
-                                                Pos2::new(
-                                                    tab_rect.right() - 1.0,
-                                                    tab_rect.top() + 2.0,
-                                                ),
-                                            );
+                                        if tab_fill != Color32::TRANSPARENT {
                                             painter.rect_filled(
-                                                accent_bar,
-                                                CornerRadius {
-                                                    nw: 1,
-                                                    ne: 1,
-                                                    sw: 0,
-                                                    se: 0,
-                                                },
+                                                tab_rect,
+                                                pill_radius,
+                                                tab_fill,
+                                            );
+                                        }
+                                        if is_active {
+                                            painter.rect_filled(
+                                                Rect::from_min_max(
+                                                    Pos2::new(
+                                                        tab_rect.left() + 12.0,
+                                                        tab_rect.bottom() + 4.0,
+                                                    ),
+                                                    Pos2::new(
+                                                        tab_rect.right() - 12.0,
+                                                        tab_rect.bottom() + 6.0,
+                                                    ),
+                                                ),
+                                                CornerRadius::same(2),
                                                 theme.accent,
                                             );
-                                            // Seamlessly connect the active tab down into the terminal.
-                                            let connect_rect = Rect::from_min_max(
-                                                Pos2::new(
-                                                    tab_rect.left() + 1.0,
-                                                    tab_rect.bottom() - 1.0,
-                                                ),
-                                                Pos2::new(
-                                                    tab_rect.right() - 1.0,
-                                                    tab_rect.bottom() + 0.5,
-                                                ),
-                                            );
-                                            overlay_painter.rect_filled(
-                                                connect_rect,
-                                                0.0,
-                                                theme.tab_active_bg,
-                                            );
-                                        } else {
-                                            painter.rect_stroke(
-                                                tab_rect,
-                                                tab_radius,
-                                                Stroke::new(
-                                                    1.0,
-                                                    theme.border.gamma_multiply(0.55),
-                                                ),
-                                                egui::StrokeKind::Inside,
-                                            );
-                                            let bottom_clear = Rect::from_min_max(
-                                                Pos2::new(
-                                                    tab_rect.left() + 1.0,
-                                                    tab_rect.bottom() - 1.0,
-                                                ),
-                                                Pos2::new(
-                                                    tab_rect.right() - 1.0,
-                                                    tab_rect.bottom(),
-                                                ),
-                                            );
-                                            painter.rect_filled(bottom_clear, 0.0, tab_fill);
                                         }
 
                                         let content_cy = tab_rect.center().y;
-                                        let title_col = if is_active {
-                                            if theme.is_dark_term {
-                                                theme.term_fg
-                                            } else {
-                                                theme.fg_primary
-                                            }
-                                        } else if hovered {
+                                        let title_col = if is_active || hovered {
                                             theme.fg_primary
                                         } else {
                                             theme.fg_muted
                                         };
 
-                                        let mut x = tab_rect.left() + pad_l;
                                         let icon_rect = Rect::from_min_size(
-                                            Pos2::new(x.round(), (content_cy - 7.0).round()),
-                                            Vec2::splat(14.0),
+                                            Pos2::new(
+                                                (tab_rect.left() + pad_l).round(),
+                                                (content_cy - 7.5).round(),
+                                            ),
+                                            Vec2::splat(15.0),
                                         );
-                                        self.atlas.paint(
+                                        self.atlas.paint_colored(
                                             &painter,
                                             proto_icon,
                                             icon_rect,
-                                            Color32::WHITE,
+                                            if is_active {
+                                                theme.fg_primary
+                                            } else {
+                                                theme.fg_muted
+                                            },
                                         );
-                                        x += 14.0 + gap;
-
-                                        painter.circle_filled(
-                                            Pos2::new((x + 3.0).round(), content_cy.round()),
-                                            3.0,
-                                            dot_col,
-                                        );
-                                        x += 6.0 + gap;
+                                        let mut x = icon_rect.right() + gap;
 
                                         if is_renaming {
                                             let edit_id = tab_rename_id(tab.id);
+                                            let edit_w = (title_w + 8.0).min(
+                                                tab_rect.right() - x - 26.0,
+                                            );
                                             let edit_rect = Rect::from_min_size(
-                                                Pos2::new(x.round(), (content_cy - 9.0).round()),
-                                                Vec2::new(112.0, 18.0),
+                                                Pos2::new(
+                                                    x.round(),
+                                                    (content_cy - 11.0).round(),
+                                                ),
+                                                Vec2::new(edit_w.max(72.0), 22.0),
                                             );
                                             let mut commit_now: Option<String> = None;
                                             let mut cancel_now = false;
                                             if let Some((_, buf)) = renaming.as_mut() {
                                                 let edit_frame = egui::Frame::new()
-                                                    .fill(theme.bg_surface)
+                                                    .fill(theme.bg_rail)
                                                     .stroke(Stroke::new(1.0, theme.accent))
-                                                    .corner_radius(CornerRadius::same(2))
-                                                    .inner_margin(egui::Margin::symmetric(4, 1));
+                                                    .corner_radius(CornerRadius::same(7))
+                                                    .inner_margin(egui::Margin::symmetric(6, 1));
                                                 let edit_resp = ui.place(
                                                     edit_rect,
                                                     egui::TextEdit::singleline(buf)
                                                         .id(edit_id)
-                                                        .font(FontId::proportional(11.5))
+                                                        .font(FontId::proportional(12.0))
                                                         .text_color(theme.fg_primary)
-                                                        .background_color(theme.bg_surface)
                                                         .frame(edit_frame)
                                                         .margin(egui::Margin::symmetric(4, 1))
-                                                        .desired_width(112.0),
+                                                        .desired_width(edit_w.max(72.0)),
                                                 );
                                                 let enter_pressed = ui.input(|i| {
                                                     i.key_pressed(egui::Key::Enter)
@@ -2688,7 +2091,8 @@ impl eframe::App for AmsTermApp {
                                                     .memory_mut(|m| m.surrender_focus(edit_id));
                                                 renaming = None;
                                             } else if let Some(trimmed) = commit_now {
-                                                pending_commit_rename = Some((tab.id, trimmed));
+                                                pending_commit_rename =
+                                                    Some((tab.id, trimmed));
                                                 renaming = None;
                                             }
                                         } else {
@@ -2702,23 +2106,24 @@ impl eframe::App for AmsTermApp {
                                                 (content_cy - title_galley.size().y * 0.5).round(),
                                             );
                                             let title_clip = Rect::from_min_max(
-                                                Pos2::new(x, tab_rect.top() + 2.0),
+                                                Pos2::new(x, tab_rect.top() + 3.0),
                                                 Pos2::new(x + title_w, tab_rect.bottom()),
                                             );
-                                            let title_painter = painter.with_clip_rect(
-                                                title_clip.intersect(painter.clip_rect()),
-                                            );
-                                            title_painter.galley(
-                                                title_pos,
-                                                title_galley,
-                                                title_col,
-                                            );
+                                            painter
+                                                .with_clip_rect(
+                                                    title_clip.intersect(painter.clip_rect()),
+                                                )
+                                                .galley(title_pos, title_galley, title_col);
                                         }
-                                        x += title_w + gap;
+                                        x += title_w;
 
                                         if let Some(badge_galley) = badge_galley {
+                                            x += 5.0;
                                             let badge_pill = Rect::from_min_max(
-                                                Pos2::new(x.round(), (content_cy - 7.0).round()),
+                                                Pos2::new(
+                                                    x.round(),
+                                                    (content_cy - 7.0).round(),
+                                                ),
                                                 Pos2::new(
                                                     (x + badge_w).round(),
                                                     (content_cy + 7.0).round(),
@@ -2726,43 +2131,44 @@ impl eframe::App for AmsTermApp {
                                             );
                                             painter.rect_filled(
                                                 badge_pill,
-                                                CornerRadius::same(2),
+                                                CornerRadius::same(6),
                                                 with_alpha(theme.fg_muted, 0.16),
                                             );
-                                            let badge_col = if is_active && theme.is_dark_term {
-                                                theme.term_muted
-                                            } else {
-                                                theme.fg_muted
-                                            };
                                             painter.galley(
                                                 Pos2::new(
-                                                    (x + 3.0).round(),
-                                                    (content_cy - badge_galley.size().y * 0.5)
+                                                    (x + 4.0).round(),
+                                                    (content_cy
+                                                        - badge_galley.size().y * 0.5)
                                                         .round(),
                                                 ),
                                                 badge_galley,
-                                                badge_col,
+                                                theme.fg_muted,
                                             );
-                                            x += badge_w + gap;
+                                            x += badge_w;
                                         }
 
                                         if ai_live {
-                                            let spark_rect = Rect::from_min_size(
-                                                Pos2::new(x.round(), (content_cy - 6.0).round()),
-                                                Vec2::splat(12.0),
-                                            );
-                                            self.atlas.paint(
+                                            x += 5.0;
+                                            self.atlas.paint_colored(
                                                 &painter,
                                                 PixelIcon::AiSpark,
-                                                spark_rect,
-                                                Color32::WHITE,
+                                                Rect::from_min_size(
+                                                    Pos2::new(
+                                                        x.round(),
+                                                        (content_cy - 6.0).round(),
+                                                    ),
+                                                    Vec2::splat(12.0),
+                                                ),
+                                                theme.accent,
                                             );
-                                            x += 12.0 + gap;
                                         }
 
                                         let close_rect = Rect::from_min_size(
-                                            Pos2::new(x.round(), (content_cy - 8.0).round()),
-                                            Vec2::splat(16.0),
+                                            Pos2::new(
+                                                (tab_rect.right() - pad_r - 18.0).round(),
+                                                (content_cy - 9.0).round(),
+                                            ),
+                                            Vec2::splat(18.0),
                                         );
                                         let close_resp = ui
                                             .interact(
@@ -2775,25 +2181,27 @@ impl eframe::App for AmsTermApp {
                                         if over_close {
                                             painter.rect_filled(
                                                 close_rect,
-                                                CornerRadius::same(2),
+                                                CornerRadius::same(6),
                                                 theme.bg_hover,
                                             );
                                         }
                                         if close_resp.clicked() {
                                             tab_to_close = Some(idx);
                                         }
-                                        let close_icon_rect = Rect::from_min_size(
-                                            Pos2::new(
-                                                (close_rect.center().x - 5.0).round(),
-                                                (close_rect.center().y - 5.0).round(),
-                                            ),
-                                            Vec2::splat(10.0),
-                                        );
-                                        self.atlas.paint(
+                                        self.atlas.paint_colored(
                                             &painter,
                                             PixelIcon::Close,
-                                            close_icon_rect,
-                                            Color32::WHITE,
+                                            Rect::from_center_size(
+                                                close_rect.center(),
+                                                Vec2::splat(11.0),
+                                            ),
+                                            if over_close {
+                                                theme.fg_primary
+                                            } else if is_active {
+                                                theme.fg_muted
+                                            } else {
+                                                with_alpha(theme.fg_muted, 0.65)
+                                            },
                                         );
 
                                         if !over_close && !is_renaming {
@@ -2802,8 +2210,10 @@ impl eframe::App for AmsTermApp {
                                             }
                                             if tab_resp.double_clicked() {
                                                 tab_to_focus = Some(idx);
-                                                pending_rename =
-                                                    Some((tab.id, initial_edit_title.clone()));
+                                                pending_rename = Some((
+                                                    tab.id,
+                                                    initial_edit_title.clone(),
+                                                ));
                                             }
                                             if tab_resp.middle_clicked() {
                                                 tab_to_close = Some(idx);
@@ -2811,14 +2221,17 @@ impl eframe::App for AmsTermApp {
                                         }
 
                                         tab_resp.context_menu(|ui| {
+                                            ui.set_min_width(190.0);
                                             if ui.button("Duplicate Tab").clicked() {
                                                 actions.push(AppAction::DuplicateTab(idx));
                                                 ui.close();
                                             }
                                             if ui.button("Rename Tab").clicked() {
                                                 tab_to_focus = Some(idx);
-                                                pending_rename =
-                                                    Some((tab.id, initial_edit_title.clone()));
+                                                pending_rename = Some((
+                                                    tab.id,
+                                                    initial_edit_title.clone(),
+                                                ));
                                                 ui.close();
                                             }
                                             if is_custom
@@ -2855,7 +2268,16 @@ impl eframe::App for AmsTermApp {
                                     }
                                 });
                             });
+                        tabs_end_x = scroll_rect.left()
+                            + scroll_out.content_size.x.min(scroll_rect.width());
                     }
+                    let plus_rect = Rect::from_min_size(
+                        Pos2::new(
+                            (tabs_end_x + 6.0).round(),
+                            (tab_strip_rect.center().y - 14.0).round(),
+                        ),
+                        Vec2::splat(28.0),
+                    );
 
                     // Apply rename / reset events.
                     if let Some(id) = pending_reset_title {
@@ -2889,7 +2311,7 @@ impl eframe::App for AmsTermApp {
                         self.close_tab(idx);
                     }
 
-                    // ---- '+' new tab menu trigger (26x26) ----
+                    // ---- '+' new tab menu trigger ----
                     let plus_resp = strip_ui
                         .interact(
                             plus_rect,
@@ -2902,14 +2324,8 @@ impl eframe::App for AmsTermApp {
                     if plus_hovered {
                         strip_painter.rect_filled(
                             plus_rect,
-                            CornerRadius::same(2),
+                            CornerRadius::same(8),
                             theme.bg_hover,
-                        );
-                        strip_painter.rect_stroke(
-                            plus_rect,
-                            CornerRadius::same(2),
-                            Stroke::new(1.0, theme.border),
-                            egui::StrokeKind::Inside,
                         );
                     }
                     let plus_col = if plus_hovered {
@@ -2918,51 +2334,392 @@ impl eframe::App for AmsTermApp {
                         theme.fg_muted
                     };
                     let plus_center = plus_rect.center();
+                    let arm = 4.5;
                     strip_painter.line_segment(
                         [
-                            Pos2::new(plus_center.x - 4.5, plus_center.y),
-                            Pos2::new(plus_center.x + 4.5, plus_center.y),
+                            Pos2::new(plus_center.x - arm, plus_center.y),
+                            Pos2::new(plus_center.x + arm, plus_center.y),
                         ],
-                        Stroke::new(1.4, plus_col),
+                        Stroke::new(1.5, plus_col),
                     );
                     strip_painter.line_segment(
                         [
-                            Pos2::new(plus_center.x, plus_center.y - 4.5),
-                            Pos2::new(plus_center.x, plus_center.y + 4.5),
+                            Pos2::new(plus_center.x, plus_center.y - arm),
+                            Pos2::new(plus_center.x, plus_center.y + arm),
                         ],
-                        Stroke::new(1.4, plus_col),
+                        Stroke::new(1.5, plus_col),
                     );
                     let _ = egui::Popup::menu(&plus_resp).show(|ui| {
-                        ui.set_min_width(190.0);
+                        ui.set_min_width(220.0);
+                        menu_section_label(ui, "New tab", &theme);
                         for sh in &self.shells {
-                            ui.horizontal(|ui| {
-                                self.atlas.image(ui, icon_for_shell_type(&sh.shell_type), 14.0);
-                                if ui.button(&sh.label).clicked() {
-                                    actions.push(AppAction::OpenLocalShell {
-                                        shell: sh.id.clone(),
-                                        title: Some(sh.label.clone()),
-                                    });
-                                    ui.close();
-                                }
-                            });
+                            if menu_item(
+                                ui,
+                                &self.atlas,
+                                icon_for_shell_type(&sh.shell_type),
+                                &sh.label,
+                                None,
+                                &theme,
+                            ) {
+                                actions.push(AppAction::OpenLocalShell {
+                                    shell: sh.id.clone(),
+                                    title: Some(sh.label.clone()),
+                                });
+                                ui.close();
+                            }
                         }
                         ui.separator();
-                        ui.horizontal(|ui| {
-                            self.atlas.image(ui, PixelIcon::SshServer, 14.0);
-                            if ui.button("New SSH Session...").clicked() {
-                                actions.push(AppAction::OpenSessionEditor(None));
+                        if menu_item(
+                            ui,
+                            &self.atlas,
+                            PixelIcon::SshServer,
+                            "SSH Session…",
+                            None,
+                            &theme,
+                        ) {
+                            actions.push(AppAction::OpenSessionEditor(None));
+                            ui.close();
+                        }
+                    });
+                }
+            });
+
+        // ====================================================================
+        // 2. Bottom bar: readouts (left/right) + floating dock (centre)
+        // ====================================================================
+        egui::Panel::bottom("ams_status_bar")
+            .exact_size(58.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme.bg_rail)
+                    .inner_margin(egui::Margin::symmetric(14, 0)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 7.0;
+                    if let Some(sid) = self.active_session_id()
+                        && let Some(sess) = self.manager.get_session(&sid)
+                    {
+                        let (cols, rows) = sess.terminal.dimensions();
+                        let tunnel_count = sess
+                            .tunnels()
+                            .map(|t| t.list_tunnels().len())
+                            .unwrap_or(0);
+                        let (ic_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(15.0), egui::Sense::hover());
+                        self.atlas.paint_colored(
+                            ui.painter(),
+                            icon_for_shell_type(&sess.shell_type),
+                            ic_rect,
+                            theme.fg_muted,
+                        );
+                        ui.label(
+                            RichText::new(sess.shell_type.display_name())
+                                .size(11.5)
+                                .color(theme.fg_primary),
+                        );
+                        status_separator(ui, &theme);
+                        ui.label(
+                            RichText::new(format!("{cols} × {rows}"))
+                                .size(11.0)
+                                .monospace()
+                                .color(theme.fg_muted),
+                        );
+                        if tunnel_count > 0 {
+                            status_separator(ui, &theme);
+                            let (tn_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
+                            self.atlas.paint_colored(
+                                ui.painter(),
+                                PixelIcon::Tunnel,
+                                tn_rect,
+                                theme.status_ok,
+                            );
+                            ui.label(
+                                RichText::new(format!("{tunnel_count} tunnel(s)"))
+                                    .size(11.0)
+                                    .color(theme.status_ok),
+                            );
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new("Home")
+                                .size(11.5)
+                                .color(theme.fg_muted),
+                        );
+                    }
+
+                    let split_leaf_count = if self.show_home {
+                        0
+                    } else {
+                        self.tabs
+                            .get(self.active_tab_idx)
+                            .map(|t| t.root.leaf_count())
+                            .unwrap_or(0)
+                    };
+                    if split_leaf_count > 1 {
+                        status_separator(ui, &theme);
+                        ui.label(
+                            RichText::new(format!("{split_leaf_count} panes"))
+                                .size(11.0)
+                                .color(theme.fg_muted),
+                        );
+                    }
+
+                    if self.multi_exec {
+                        status_separator(ui, &theme);
+                        let (rect, _) =
+                            ui.allocate_exact_size(Vec2::new(8.0, 8.0), egui::Sense::hover());
+                        ui.painter().circle_filled(rect.center(), 3.0, theme.status_warn);
+                        ui.label(
+                            RichText::new("Broadcast on")
+                                .size(11.0)
+                                .color(theme.status_warn),
+                        );
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        // Appearance menu
+                        let appearance_resp = status_button(
+                            ui,
+                            Some(&self.atlas),
+                            Some(PixelIcon::Settings),
+                            active_theme_name.label(),
+                            Some(theme.accent),
+                            false,
+                            &theme,
+                        )
+                        .on_hover_text("Appearance — themes and icon packs");
+                        egui::Popup::menu(&appearance_resp).show(|ui| {
+                            ui.set_min_width(236.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("ams_status_appearance_scroll")
+                                .max_height(420.0)
+                                .show(ui, |ui| {
+                                    menu_section_label(
+                                        ui,
+                                        &format!("Theme · {}", ThemeName::ALL.len()),
+                                        &theme,
+                                    );
+                                    for th in ThemeName::ALL {
+                                        let is_cur = th == active_theme_name;
+                                        if appearance_theme_item(ui, th, is_cur, &theme) {
+                                            actions.push(AppAction::SwitchTheme(th));
+                                            ui.close();
+                                        }
+                                    }
+                                    ui.add_space(4.0);
+                                    ui.separator();
+                                    menu_section_label(
+                                        ui,
+                                        &format!("Icon style · {}", IconPack::ALL.len()),
+                                        &theme,
+                                    );
+                                    for pack in IconPack::ALL {
+                                        let is_pack = active_icon_pack == pack;
+                                        if menu_check_item(
+                                            ui,
+                                            &self.atlas,
+                                            PixelIcon::Logo,
+                                            pack.label(),
+                                            is_pack,
+                                            &theme,
+                                        ) {
+                                            actions.push(AppAction::SwitchIconPack(pack));
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                        });
+                        if appearance_resp.secondary_clicked() {
+                            actions.push(AppAction::CycleTheme);
+                        }
+
+                        v_divider(ui, 14.0, theme.border);
+
+                        // Zoom controls
+                        if status_mini_button(ui, "+", "Zoom in", &theme).clicked() {
+                            actions.push(AppAction::AdjustFontSize(1.0));
+                        }
+                        ui.label(
+                            RichText::new(format!("{:.0} pt", settings.font_size))
+                                .size(11.0)
+                                .monospace()
+                                .color(theme.fg_muted),
+                        );
+                        if status_mini_button(ui, "−", "Zoom out", &theme).clicked() {
+                            actions.push(AppAction::AdjustFontSize(-1.0));
+                        }
+
+                        v_divider(ui, 14.0, theme.border);
+
+                        // MCP permission menu
+                        let perm = self.manager.permission_mode();
+                        let dot_col = match perm {
+                            AgentPermissionMode::FullAccess => theme.status_ok,
+                            AgentPermissionMode::ReadOnly => theme.status_warn,
+                            AgentPermissionMode::Paused => theme.status_err,
+                        };
+                        let mcp_label = if self.agent_port > 0 {
+                            format!("MCP :{}", self.agent_port)
+                        } else {
+                            "MCP off".to_string()
+                        };
+                        let mcp_resp = status_button(
+                            ui,
+                            Some(&self.atlas),
+                            Some(PixelIcon::AiRobot),
+                            &mcp_label,
+                            Some(dot_col),
+                            false,
+                            &theme,
+                        )
+                        .on_hover_text("Agent permissions and AI Hub");
+                        egui::Popup::menu(&mcp_resp).show(|ui| {
+                            ui.set_min_width(236.0);
+                            menu_section_label(ui, "Agent permissions", &theme);
+                            for mode in [
+                                AgentPermissionMode::FullAccess,
+                                AgentPermissionMode::ReadOnly,
+                                AgentPermissionMode::Paused,
+                            ] {
+                                if menu_check_item(
+                                    ui,
+                                    &self.atlas,
+                                    PixelIcon::AiRobot,
+                                    mode.label(),
+                                    perm == mode,
+                                    &theme,
+                                ) {
+                                    actions.push(AppAction::SetPermissionMode(mode));
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                            if menu_item(
+                                ui,
+                                &self.atlas,
+                                PixelIcon::AiRobot,
+                                "Open AI Hub",
+                                None,
+                                &theme,
+                            ) {
+                                actions.push(AppAction::SelectSidebarTab(SidebarTab::AiHub));
                                 ui.close();
                             }
                         });
                     });
-                }
+                });
+            });
 
-                // Advance layout cursor cleanly past the 32px tab strip.
-                ui.allocate_space(Vec2::new(ui.available_width(), 32.0));
+        // ====================================================================
+        // 3. Sessions island (left)
+        // ====================================================================
+        if self.sidebar_visible {
+            let active_sid = self.active_session_id();
+            egui::Panel::left("ams_sidebar_drawer")
+                .resizable(true)
+                .default_size(settings.sidebar_width)
+                .min_size(240.0)
+                .max_size(440.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme.bg_rail)
+                        .inner_margin(egui::Margin {
+                            left: 10,
+                            right: 2,
+                            top: 0,
+                            bottom: 0,
+                        }),
+                )
+                .show(ui, |ui| {
+                    island_frame(&theme).show(ui, |ui| {
+                        ui.set_min_height(ui.available_height());
+                        render_sidebar_drawer(
+                            ui,
+                            &self.atlas,
+                            &mut self.sidebar,
+                            &self.manager,
+                            &self.shells,
+                            active_sid.as_deref(),
+                            self.agent_port,
+                            &theme,
+                            &mut actions,
+                        );
+                    });
+                });
+        }
 
+        // ====================================================================
+        // 4. Files island (right) — SFTP next to the terminal
+        // ====================================================================
+        if self.sftp_visible {
+            let active_sid = self.active_session_id();
+            egui::Panel::right("ams_sftp_island")
+                .resizable(true)
+                .default_size(360.0)
+                .min_size(280.0)
+                .max_size(640.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme.bg_rail)
+                        .inner_margin(egui::Margin {
+                            left: 2,
+                            right: 10,
+                            top: 0,
+                            bottom: 0,
+                        }),
+                )
+                .show(ui, |ui| {
+                    island_frame(&theme).show(ui, |ui| {
+                        ui.set_min_height(ui.available_height());
+                        render_sftp_island(
+                            ui,
+                            &self.atlas,
+                            &mut self.sidebar,
+                            &self.manager,
+                            active_sid.as_deref(),
+                            &theme,
+                            &mut actions,
+                        );
+                    });
+                });
+        }
+
+        // ====================================================================
+        // 5. Central workspace: terminal screens / Home
+        // ====================================================================
+        let modal_open = self.session_editor.is_some()
+            || self.snippet_editor.is_some()
+            || self.command_palette.open
+            || self.settings_modal.open
+            || self.sidebar.sftp.preview.is_some();
+
+        let mut toast_anchor: Option<Pos2> = None;
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(theme.bg_rail)
+                    .inner_margin(egui::Margin {
+                        left: 8,
+                        right: 8,
+                        top: 0,
+                        bottom: 0,
+                    }),
+            )
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
                 let content_rect = ui.available_rect_before_wrap();
                 toast_anchor = Some(content_rect.max - Vec2::new(14.0, 14.0));
                 if self.show_home || self.tabs.is_empty() {
+                    ui.painter().rect_filled(content_rect, CornerRadius::same(14), theme.bg_terminal);
+                    ui.painter().rect_stroke(
+                        content_rect.shrink(0.5),
+                        CornerRadius::same(14),
+                        Stroke::new(1.0, theme.border),
+                        egui::StrokeKind::Inside,
+                    );
                     ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
                         render_home_dashboard(
                             ui,
@@ -2985,7 +2742,7 @@ impl eframe::App for AmsTermApp {
                 self.tabs[tab_idx].root.layout_leaves(
                     ui,
                     content_rect,
-                    theme.border,
+                    theme.bg_rail,
                     theme.accent,
                     &mut leaves,
                     &mut salt,
@@ -3118,6 +2875,22 @@ impl eframe::App for AmsTermApp {
                 );
             });
 
+        // ====================================================================
+        // 6. Floating dock
+        // ====================================================================
+        render_dock(
+            &ctx,
+            &self.atlas,
+            DockState {
+                sidebar_visible: self.sidebar_visible,
+                sidebar_tab: self.sidebar.active_tab,
+                sftp_visible: self.sftp_visible,
+                multi_exec: self.multi_exec,
+            },
+            &theme,
+            &mut actions,
+        );
+
         // Floating toast pill anchored bottom-right of the workspace content.
         if let Some(anchor) = toast_anchor
             && let Some((msg, at)) = &self.toast
@@ -3147,7 +2920,13 @@ impl eframe::App for AmsTermApp {
             &theme,
             &mut actions,
         );
-        render_snippet_editor_modal(&ctx, &mut self.snippet_editor, &theme, &mut actions);
+        render_snippet_editor_modal(
+            &ctx,
+            &self.atlas,
+            &mut self.snippet_editor,
+            &theme,
+            &mut actions,
+        );
         render_command_palette(
             &ctx,
             &self.atlas,
@@ -3328,6 +3107,150 @@ fn ctrl_digit_tab_index(input: &egui::InputState, tab_count: usize) -> Option<us
     }
 }
 
+struct DockState {
+    sidebar_visible: bool,
+    sidebar_tab: SidebarTab,
+    sftp_visible: bool,
+    multi_exec: bool,
+}
+
+fn island_frame(theme: &AppTheme) -> egui::Frame {
+    egui::Frame::new()
+        .fill(theme.bg_panel)
+        .corner_radius(CornerRadius::same(16))
+        .stroke(Stroke::new(1.0, theme.border.gamma_multiply(0.85)))
+        .inner_margin(egui::Margin::same(12))
+}
+
+fn dock_button(
+    ui: &mut egui::Ui,
+    atlas: &PixelIconAtlas,
+    icon: PixelIcon,
+    tooltip: &str,
+    active: bool,
+    theme: &AppTheme,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(42.0), egui::Sense::click());
+    let hovered = response.hovered();
+    let painter = ui.painter();
+    if active {
+        painter.rect_filled(rect, CornerRadius::same(14), with_alpha(theme.fg_primary, 0.10));
+    } else if hovered {
+        painter.rect_filled(rect, CornerRadius::same(14), with_alpha(theme.fg_primary, 0.06));
+    }
+    let col = if active || hovered {
+        theme.fg_primary
+    } else {
+        theme.fg_muted
+    };
+    atlas.paint_colored(
+        painter,
+        icon,
+        Rect::from_center_size(rect.center(), Vec2::splat(20.0)),
+        col,
+    );
+    if active {
+        painter.circle_filled(
+            Pos2::new(rect.center().x, rect.bottom() - 4.0),
+            2.0,
+            theme.accent,
+        );
+    }
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
+}
+
+fn render_dock(
+    ctx: &egui::Context,
+    atlas: &PixelIconAtlas,
+    st: DockState,
+    theme: &AppTheme,
+    actions: &mut Vec<AppAction>,
+) {
+    egui::Area::new(egui::Id::unique("ams_dock"))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -8.0))
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(with_alpha(theme.bg_surface, 0.94))
+                .corner_radius(CornerRadius::same(20))
+                .stroke(Stroke::new(1.0, theme.fg_primary.gamma_multiply(0.12)))
+                .shadow(egui::Shadow {
+                    offset: [0, 10],
+                    blur: 28,
+                    spread: 0,
+                    color: Color32::from_black_alpha(if theme.is_dark_ui { 150 } else { 50 }),
+                })
+                .inner_margin(egui::Margin::same(6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let tabs = [
+                            (SidebarTab::Sessions, PixelIcon::SshServer, "Sessions & hosts · Ctrl+B"),
+                        ];
+                        for (tab, icon, tip) in tabs {
+                            let active = st.sidebar_visible && st.sidebar_tab == tab;
+                            if dock_button(ui, atlas, icon, tip, active, theme).clicked() {
+                                actions.push(if active {
+                                    AppAction::ToggleSidebar
+                                } else {
+                                    AppAction::SelectSidebarTab(tab)
+                                });
+                            }
+                        }
+                        if dock_button(
+                            ui,
+                            atlas,
+                            PixelIcon::Sftp,
+                            "Files (SFTP) next to the terminal",
+                            st.sftp_visible,
+                            theme,
+                        )
+                        .clicked()
+                        {
+                            actions.push(AppAction::ToggleSftpPanel);
+                        }
+                        let tabs = [
+                            (SidebarTab::Snippets, PixelIcon::Snippets, "Snippets & macros"),
+                            (SidebarTab::Tunnels, PixelIcon::Tunnel, "SSH tunnels"),
+                            (SidebarTab::AiHub, PixelIcon::AiRobot, "AI Hub & MCP"),
+                        ];
+                        for (tab, icon, tip) in tabs {
+                            let active = st.sidebar_visible && st.sidebar_tab == tab;
+                            if dock_button(ui, atlas, icon, tip, active, theme).clicked() {
+                                actions.push(if active {
+                                    AppAction::ToggleSidebar
+                                } else {
+                                    AppAction::SelectSidebarTab(tab)
+                                });
+                            }
+                        }
+                        ui.add_space(2.0);
+                        v_divider(ui, 22.0, theme.fg_muted.gamma_multiply(0.5));
+                        ui.add_space(2.0);
+                        if dock_button(
+                            ui,
+                            atlas,
+                            PixelIcon::MultiExec,
+                            "Broadcast typing to all panes",
+                            st.multi_exec,
+                            theme,
+                        )
+                        .clicked()
+                        {
+                            actions.push(AppAction::ToggleMultiExec);
+                        }
+                        if dock_button(ui, atlas, PixelIcon::Settings, "Settings", false, theme)
+                            .clicked()
+                        {
+                            actions.push(AppAction::OpenSettingsModal);
+                        }
+                    });
+                });
+        });
+}
+
 fn tab_rename_id(tab_id: u64) -> egui::Id {
     egui::Id::unique(("ams_tab_rename", tab_id))
 }
@@ -3337,57 +3260,458 @@ fn with_alpha(color: Color32, alpha: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), a)
 }
 
+fn v_divider(ui: &mut egui::Ui, height: f32, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(1.0, height), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, color.gamma_multiply(0.75));
+}
+
+fn chrome_icon_button(
+    ui: &mut egui::Ui,
+    atlas: &PixelIconAtlas,
+    icon: PixelIcon,
+    tooltip: &str,
+    active: bool,
+    theme: &AppTheme,
+) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::splat(32.0), egui::Sense::click());
+    let hovered = response.hovered();
+    let radius = CornerRadius::same(9);
+    let painter = ui.painter();
+    if active {
+        painter.rect_filled(
+            rect,
+            radius,
+            theme.accent.gamma_multiply(if theme.is_dark_ui { 0.22 } else { 0.14 }),
+        );
+        painter.rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0, theme.accent.gamma_multiply(0.45)),
+            egui::StrokeKind::Inside,
+        );
+    } else if hovered {
+        painter.rect_filled(rect, radius, theme.bg_hover);
+    }
+    let icon_col = if active {
+        theme.accent
+    } else if hovered {
+        theme.fg_primary
+    } else {
+        theme.fg_muted
+    };
+    atlas.paint_colored(
+        painter,
+        icon,
+        Rect::from_center_size(rect.center(), Vec2::splat(17.0)),
+        icon_col,
+    );
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
+}
+
+fn command_bar_button(
+    ui: &mut egui::Ui,
+    atlas: &PixelIconAtlas,
+    width: f32,
+    theme: &AppTheme,
+) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(width, 32.0), egui::Sense::click());
+    let hovered = response.hovered();
+    let radius = CornerRadius::same(9);
+    let painter = ui.painter();
+    let fill = if hovered { theme.bg_hover } else { theme.bg_surface };
+    painter.rect_filled(rect, radius, fill);
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(
+            1.0,
+            if hovered {
+                theme.accent.gamma_multiply(0.55)
+            } else {
+                theme.border
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    let icon_col = if hovered { theme.fg_primary } else { theme.fg_muted };
+    atlas.paint_colored(
+        painter,
+        PixelIcon::Search,
+        Rect::from_min_size(
+            Pos2::new(rect.left() + 11.0, rect.center().y - 7.5),
+            Vec2::splat(15.0),
+        ),
+        icon_col,
+    );
+    let key_label = "Ctrl K";
+    let key_galley = painter.layout_no_wrap(
+        key_label.to_string(),
+        FontId::monospace(10.0),
+        Color32::WHITE,
+    );
+    let key_w = key_galley.size().x + 12.0;
+    let key_rect = Rect::from_min_size(
+        Pos2::new(rect.right() - 8.0 - key_w, rect.center().y - 9.5),
+        Vec2::new(key_w, 19.0),
+    );
+    painter.rect_filled(key_rect, CornerRadius::same(6), theme.bg_rail);
+    painter.rect_stroke(
+        key_rect,
+        CornerRadius::same(6),
+        Stroke::new(1.0, theme.border),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley_with_override_text_color(
+        Pos2::new(
+            (key_rect.center().x - key_galley.size().x * 0.5).round(),
+            (key_rect.center().y - key_galley.size().y * 0.5).round(),
+        ),
+        key_galley,
+        theme.fg_muted,
+    );
+    let placeholder = "Search or run a command…";
+    let avail_text = (key_rect.left() - 8.0 - (rect.left() + 34.0)).max(20.0);
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        placeholder.to_string(),
+        FontId::proportional(12.5),
+        theme.fg_muted,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(avail_text);
+    let galley = painter.layout_job(job);
+    painter.galley(
+        Pos2::new(
+            (rect.left() + 34.0).round(),
+            (rect.center().y - galley.size().y * 0.5).round(),
+        ),
+        galley,
+        theme.fg_muted,
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn menu_section_label(ui: &mut egui::Ui, text: &str, theme: &AppTheme) {
+    ui.add_space(2.0);
+    ui.label(RichText::new(text).size(10.5).color(theme.fg_muted));
+    ui.add_space(1.0);
+}
+
+fn menu_item(
+    ui: &mut egui::Ui,
+    atlas: &PixelIconAtlas,
+    icon: PixelIcon,
+    label: &str,
+    shortcut: Option<&str>,
+    theme: &AppTheme,
+) -> bool {
+    menu_item_ext(ui, atlas, icon, label, shortcut, false, theme)
+}
+
+fn menu_check_item(
+    ui: &mut egui::Ui,
+    atlas: &PixelIconAtlas,
+    icon: PixelIcon,
+    label: &str,
+    checked: bool,
+    theme: &AppTheme,
+) -> bool {
+    menu_item_ext(ui, atlas, icon, label, None, checked, theme)
+}
+
+fn menu_item_ext(
+    ui: &mut egui::Ui,
+    atlas: &PixelIconAtlas,
+    icon: PixelIcon,
+    label: &str,
+    shortcut: Option<&str>,
+    checked: bool,
+    theme: &AppTheme,
+) -> bool {
+    let width = ui.available_width().max(190.0);
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(width, 30.0), egui::Sense::click());
+    let hovered = response.hovered();
+    let painter = ui.painter();
+    if hovered {
+        painter.rect_filled(rect, CornerRadius::same(7), theme.bg_hover);
+    }
+    let icon_col = if checked || hovered {
+        if checked { theme.accent } else { theme.fg_primary }
+    } else {
+        theme.fg_muted
+    };
+    atlas.paint_colored(
+        painter,
+        icon,
+        Rect::from_min_size(
+            Pos2::new(rect.left() + 9.0, rect.center().y - 7.5),
+            Vec2::splat(15.0),
+        ),
+        icon_col,
+    );
+    painter.text(
+        Pos2::new(rect.left() + 33.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.5),
+        theme.fg_primary,
+    );
+    if let Some(sc) = shortcut {
+        painter.text(
+            Pos2::new(rect.right() - 10.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            sc,
+            FontId::monospace(10.5),
+            theme.fg_muted,
+        );
+    } else if checked {
+        painter.text(
+            Pos2::new(rect.right() - 10.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            "✓",
+            FontId::proportional(12.0),
+            theme.accent,
+        );
+    }
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+}
+
+fn status_separator(ui: &mut egui::Ui, theme: &AppTheme) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(3.0, 3.0), egui::Sense::hover());
+    ui.painter().circle_filled(
+        rect.center(),
+        1.3,
+        theme.fg_muted.gamma_multiply(0.55),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn status_button(
+    ui: &mut egui::Ui,
+    _atlas: Option<&PixelIconAtlas>,
+    icon: Option<PixelIcon>,
+    label: &str,
+    leading_dot: Option<Color32>,
+    active: bool,
+    theme: &AppTheme,
+) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        FontId::proportional(11.5),
+        Color32::WHITE,
+    );
+    let marker_w = if leading_dot.is_some() {
+        7.0
+    } else if icon.is_some() {
+        14.0
+    } else {
+        0.0
+    };
+    let gap = if marker_w > 0.0 { 5.0 } else { 0.0 };
+    let width = 9.0 + marker_w + gap + galley.size().x + 9.0;
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(width, 24.0), egui::Sense::click());
+    let hovered = response.hovered();
+    let radius = CornerRadius::same(7);
+    let painter = ui.painter();
+    if active {
+        painter.rect_filled(rect, radius, theme.accent.gamma_multiply(0.20));
+    } else if hovered {
+        painter.rect_filled(rect, radius, theme.bg_hover);
+    }
+    let start_x = rect.left() + 9.0;
+    if let Some(dot_col) = leading_dot {
+        let cx = start_x + 3.5;
+        let cy = rect.center().y;
+        painter.circle_filled(Pos2::new(cx, cy), 4.0, dot_col.gamma_multiply(0.26));
+        painter.circle_filled(Pos2::new(cx, cy), 2.2, dot_col);
+    } else if let Some(icon) = icon
+        && let Some(atlas) = _atlas
+    {
+        atlas.paint_colored(
+            painter,
+            icon,
+            Rect::from_min_size(
+                Pos2::new(start_x, rect.center().y - 6.5),
+                Vec2::splat(13.0),
+            ),
+            if active || hovered {
+                theme.fg_primary
+            } else {
+                theme.fg_muted
+            },
+        );
+    }
+    painter.galley_with_override_text_color(
+        Pos2::new(
+            (start_x + marker_w + gap).round(),
+            (rect.center().y - galley.size().y * 0.5).round(),
+        ),
+        galley,
+        if active || hovered {
+            theme.fg_primary
+        } else {
+            theme.fg_muted
+        },
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn status_mini_button(
+    ui: &mut egui::Ui,
+    glyph: &str,
+    tooltip: &str,
+    theme: &AppTheme,
+) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::splat(22.0), egui::Sense::click());
+    let hovered = response.hovered();
+    let painter = ui.painter();
+    if hovered {
+        painter.rect_filled(rect, CornerRadius::same(6), theme.bg_hover);
+    }
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        glyph,
+        FontId::proportional(13.0),
+        if hovered {
+            theme.fg_primary
+        } else {
+            theme.fg_muted
+        },
+    );
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
+}
+
+fn appearance_theme_item(
+    ui: &mut egui::Ui,
+    th: ThemeName,
+    selected: bool,
+    current_theme: &AppTheme,
+) -> bool {
+    let width = ui.available_width().max(196.0);
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(width, 30.0), egui::Sense::click());
+    let hovered = response.hovered();
+    let painter = ui.painter();
+    if hovered {
+        painter.rect_filled(rect, CornerRadius::same(7), current_theme.bg_hover);
+    }
+    let preview = AppTheme::from_name(th);
+    let swatch_cols = [
+        preview.bg_rail,
+        preview.bg_surface,
+        preview.accent,
+        preview.term_fg,
+    ];
+    let mut sx = rect.left() + 9.0;
+    for col in swatch_cols {
+        let sr = Rect::from_center_size(
+            Pos2::new(sx + 6.0, rect.center().y),
+            Vec2::new(11.0, 11.0),
+        );
+        painter.rect_filled(sr, CornerRadius::same(8), col);
+        painter.rect_stroke(
+            sr,
+            CornerRadius::same(8),
+            Stroke::new(1.0, current_theme.border.gamma_multiply(0.9)),
+            egui::StrokeKind::Inside,
+        );
+        sx += 11.0 + 3.0;
+    }
+    painter.text(
+        Pos2::new(rect.left() + 68.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        th.label(),
+        FontId::proportional(12.5),
+        if selected || hovered {
+            current_theme.fg_primary
+        } else {
+            current_theme.fg_primary.gamma_multiply(0.9)
+        },
+    );
+    if selected {
+        painter.text(
+            Pos2::new(rect.right() - 10.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            "✓",
+            FontId::proportional(12.0),
+            current_theme.accent,
+        );
+    }
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+}
+
 fn render_toast_pill(ctx: &egui::Context, anchor: Pos2, msg: &str, alpha: f32, theme: &AppTheme) {
     let painter = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Foreground,
         egui::Id::unique("ams_toast_pill"),
     ));
-    let font = FontId::proportional(11.5);
+    let font = FontId::proportional(12.0);
     let text_color = with_alpha(theme.fg_primary, alpha);
-    let stripe_w = 3.0;
-    let pad_left = 10.0;
-    let pad_right = 12.0;
-    let pad_y = 5.0;
-    let max_text_w = (anchor.x - 28.0 - stripe_w - pad_left - pad_right).max(120.0);
+    let pad_left = 13.0;
+    let pad_right = 16.0;
+    let pad_y = 9.0;
+    let icon_w = 18.0;
+    let icon_gap = 9.0;
+    let max_text_w = (anchor.x - 28.0 - pad_left - icon_w - icon_gap - pad_right).max(140.0);
     let galley = painter.layout(msg.to_owned(), font, text_color, max_text_w);
     let text_size = galley.size();
-    let w = (stripe_w + pad_left + text_size.x + pad_right)
-        .min(max_text_w + stripe_w + pad_left + pad_right);
-    let h = (text_size.y + pad_y * 2.0).max(26.0);
+    let w = (pad_left + icon_w + icon_gap + text_size.x + pad_right)
+        .min(max_text_w + pad_left + icon_w + icon_gap + pad_right);
+    let h = (text_size.y + pad_y * 2.0).max(36.0).max(icon_w + pad_y * 2.0);
     let pill_rect = Rect::from_min_max(Pos2::new(anchor.x - w, anchor.y - h), anchor);
 
     painter.rect_filled(
-        pill_rect.translate(Vec2::new(0.0, 1.0)),
-        CornerRadius::same(4),
-        with_alpha(Color32::BLACK, 0.22 * alpha),
+        pill_rect.translate(Vec2::new(0.0, 6.0)),
+        CornerRadius::same(13),
+        with_alpha(Color32::BLACK, 0.30 * alpha),
     );
     painter.rect_filled(
         pill_rect,
-        CornerRadius::same(4),
+        CornerRadius::same(13),
         with_alpha(theme.bg_surface, alpha),
     );
     painter.rect_stroke(
         pill_rect,
-        CornerRadius::same(4),
+        CornerRadius::same(13),
         Stroke::new(1.0, with_alpha(theme.border, alpha)),
         egui::StrokeKind::Inside,
     );
-    let stripe_rect = Rect::from_min_max(
-        pill_rect.min,
-        Pos2::new(pill_rect.left() + stripe_w, pill_rect.bottom()),
+    let icon_center = Pos2::new(pill_rect.left() + pad_left + icon_w * 0.5, pill_rect.center().y);
+    painter.circle_filled(
+        icon_center,
+        icon_w * 0.5,
+        with_alpha(theme.accent, 0.22 * alpha),
     );
-    painter.rect_filled(
-        stripe_rect,
-        CornerRadius {
-            nw: 4,
-            ne: 0,
-            sw: 4,
-            se: 0,
-        },
-        with_alpha(theme.accent, alpha),
+    let check_col = with_alpha(theme.accent, alpha);
+    let check_stroke = Stroke::new(1.8, check_col);
+    painter.line_segment(
+        [
+            Pos2::new(icon_center.x - 4.0, icon_center.y + 0.2),
+            Pos2::new(icon_center.x - 1.2, icon_center.y + 3.0),
+        ],
+        check_stroke,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(icon_center.x - 1.2, icon_center.y + 3.0),
+            Pos2::new(icon_center.x + 4.4, icon_center.y - 3.0),
+        ],
+        check_stroke,
     );
     let text_pos = Pos2::new(
-        (pill_rect.left() + stripe_w + pad_left).round(),
+        (pill_rect.left() + pad_left + icon_w + icon_gap).round(),
         (pill_rect.center().y - text_size.y * 0.5).round(),
     );
     painter.galley(text_pos, galley, text_color);

@@ -11,12 +11,14 @@ Designed as a blazing-fast, low-memory, zero-bloat alternative to MobaXterm with
 ## Features
 
 - **Pure Native Rust + GPU Rendering (`eframe` / `wgpu`)**: Dirty-row `Galley` text caching, coalesced background rects, zero-idle-CPU event-driven wakeups, and instant Windows startup.
-- **MobaXterm-Style Minimalist Workspace**:
-  - Collapsible sidebar (`Ctrl+B`) with **Sessions**, **SFTP**, and **AI Hub** tabs
+- **Refined, Cupertino-Inspired Interface**:
+  - Default **Cupertino Dark** palette with layered graphite surfaces, hairlines, generous spacing and a crisp SF-blue accent — plus **13 more curated themes** and **7 icon styles** including the new vector **Cupertino SF** set
+  - Single-row command bar with a centered command field, layout menu, live MCP indicator, and quiet utility actions
+  - **Welcome launcher** with quick SSH connect, one-click local shells, pinned sessions, AI agent setup and shortcuts
+  - Collapsible sidebar (`Ctrl+B`) with **Sessions**, **SFTP**, **Snippets**, **Tunnels**, and **AI Hub**; polished tabs, search overlay, settings sheet, and session/snippet editors
   - Tabbed workspace + recursive horizontal/vertical **Split Panes** (`Ctrl+Shift+D`, `Ctrl+Shift+E`)
   - **MultiExec Broadcast** mode to type into all panes simultaneously
   - **Command Palette** (`Ctrl+K`) and **Scrollback Search** (`Ctrl+F`)
-  - 4 curated themes: **Obsidian**, **Tokyo Night**, **Moba Minimal Dark**, **Paper Light**
 - **Native Windows ConPTY (`portable-pty`) + Auto Shell Discovery**:
   - Auto-detects **Windows PowerShell**, **PowerShell 7 (`pwsh`)**, **Command Prompt (`cmd`)**, **Git Bash**, and installed **WSL** distributions.
 - **Pure-Rust Async SSH & Multiplexed SFTP (`russh` + `russh-sftp`)**:

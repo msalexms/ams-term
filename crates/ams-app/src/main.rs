@@ -6,6 +6,7 @@ mod fonts;
 mod home;
 mod modals;
 mod pixel_icons;
+mod signal_icons;
 mod sidebar;
 mod split_pane;
 mod terminal_widget;
@@ -53,13 +54,25 @@ fn parse_theme_arg() -> Option<ThemeName> {
             && let Some(val) = args.next()
         {
             return match val.to_ascii_lowercase().as_str() {
-                "moba_graphite" | "moba-graphite" | "graphite" | "dark" => {
-                    Some(ThemeName::MobaGraphite)
+                "mono_ice" | "mono-ice" | "ice" | "mono" => Some(ThemeName::MonoIce),
+                "signal_orange" | "signal-orange" | "signal" | "signal_graphite" | "orange" => {
+                    Some(ThemeName::SignalOrange)
                 }
+                "acid_lime" | "acid-lime" | "lime" | "acid" => Some(ThemeName::AcidLime),
+                "violet_night" | "violet-night" | "violet" => Some(ThemeName::VioletNight),
+                "mint_phosphor" | "mint-phosphor" | "mint" => Some(ThemeName::MintPhosphor),
+                "amber_instrument" | "amber-instrument" | "amber_signal" => {
+                    Some(ThemeName::AmberInstrument)
+                }
+                "signal_paper" | "signal-paper" | "paper_signal" => Some(ThemeName::SignalPaper),
+                "cupertino_dark" | "cupertino-dark" | "aurora" | "midnight" | "dark" => {
+                    Some(ThemeName::CupertinoDark)
+                }
+                "moba_graphite" | "moba-graphite" | "graphite" => Some(ThemeName::MobaGraphite),
                 "moba_classic" | "moba-classic" | "classic" | "moba" => {
                     Some(ThemeName::MobaClassic)
                 }
-                "carbon_mono" | "carbon-mono" | "carbon" | "mono" => Some(ThemeName::CarbonMono),
+                "carbon_mono" | "carbon-mono" | "carbon" => Some(ThemeName::CarbonMono),
                 "paper_light" | "paper-light" | "light" => Some(ThemeName::PaperLight),
                 "gruvbox_retro" | "gruvbox-retro" | "gruvbox" => Some(ThemeName::GruvboxRetro),
                 "win2k_steel" | "win2k-steel" | "win2k" | "steel" => Some(ThemeName::Win2kSteel),
@@ -96,6 +109,7 @@ fn parse_icons_arg() -> Option<IconPack> {
             && let Some(val) = args.next()
         {
             return match val.to_ascii_lowercase().as_str() {
+                "signal" | "circuit" => Some(IconPack::Signal),
                 "win2k" | "win2k_classic" | "win2k-classic" | "classic" => {
                     Some(IconPack::Win2kClassic)
                 }
@@ -110,7 +124,7 @@ fn parse_icons_arg() -> Option<IconPack> {
                 "anomaly" | "editorial" | "anomaly_editorial" | "anomaly-editorial" => {
                     Some(IconPack::AnomalyEditorial)
                 }
-                "apple" | "cupertino" | "apple_cupertino" | "apple-cupertino" => {
+                "apple" | "cupertino" | "sf" | "apple_cupertino" | "apple-cupertino" => {
                     Some(IconPack::AppleCupertino)
                 }
                 _ => None,
@@ -182,8 +196,8 @@ fn main() -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("ams-term")
-            .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([720.0, 480.0])
+            .with_inner_size([1360.0, 860.0])
+            .with_min_inner_size([900.0, 600.0])
             .with_icon(icon_data),
         ..Default::default()
     };

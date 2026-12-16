@@ -82,104 +82,121 @@ pub fn render_terminal_pane(
         open_url: None,
     };
 
+    // ---- "Screen" island: rounded recessed card -------------------------
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, theme.bg_terminal);
-
-    // Subtle crisp pane border
+    let radius = CornerRadius::same(14);
+    painter.rect_filled(rect, radius, theme.bg_terminal);
+    painter.line_segment(
+        [
+            Pos2::new(rect.left() + 14.0, rect.top() + 0.5),
+            Pos2::new(rect.right() - 14.0, rect.top() + 0.5),
+        ],
+        Stroke::new(
+            1.0,
+            Color32::from_white_alpha(if theme.is_dark_ui { 12 } else { 8 }),
+        ),
+    );
     let border_color = if opts.multi_exec_active {
         theme.status_warn
     } else if opts.is_focused && opts.is_split {
-        theme.accent.gamma_multiply(0.8)
+        theme.accent.gamma_multiply(0.55)
     } else {
         theme.border
     };
     painter.rect_stroke(
         rect.shrink(0.5),
-        0.0,
-        Stroke::new(
-            if (opts.is_focused && opts.is_split) || opts.multi_exec_active {
-                1.5
-            } else {
-                1.0
-            },
-            border_color,
-        ),
+        radius,
+        Stroke::new(if opts.multi_exec_active { 1.5 } else { 1.0 }, border_color),
         egui::StrokeKind::Inside,
     );
 
-    // Mini header strip when multiple split panes exist in this tab
+    // Slim header: status LED · shell · title ........ size (· pane controls)
     let mut term_rect = rect;
-    if opts.is_split && rect.height() > 64.0 {
-        let header_h = 26.0;
+    if rect.height() > 64.0 {
+        let header_h = 34.0;
         let header_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), header_h));
-        painter.rect_filled(
-            header_rect,
-            0.0,
-            if opts.is_focused {
-                theme.bg_ribbon
-            } else {
-                theme.bg_panel
-            },
-        );
-        if opts.is_focused {
-            painter.rect_filled(
-                Rect::from_min_max(
-                    header_rect.min,
-                    Pos2::new(header_rect.max.x, header_rect.min.y + 2.0),
-                ),
-                0.0,
-                theme.accent,
-            );
-        }
         painter.line_segment(
             [
-                Pos2::new(header_rect.left(), header_rect.bottom()),
-                Pos2::new(header_rect.right(), header_rect.bottom()),
+                Pos2::new(header_rect.left() + 1.0, header_rect.bottom()),
+                Pos2::new(header_rect.right() - 1.0, header_rect.bottom()),
             ],
-            Stroke::new(1.0, theme.border),
+            Stroke::new(1.0, theme.border.gamma_multiply(0.7)),
         );
 
-        // Right-side pane controls: three 18x18 hit boxes.
-        let btn_y = header_rect.min.y + (header_h - 18.0) * 0.5;
-        let close_rect = Rect::from_min_size(
-            Pos2::new(header_rect.max.x - 5.0 - 18.0, btn_y),
-            Vec2::splat(18.0),
-        );
-        let split_v_rect = Rect::from_min_size(
-            Pos2::new(close_rect.min.x - 3.0 - 18.0, btn_y),
-            Vec2::splat(18.0),
-        );
-        let split_h_rect = Rect::from_min_size(
-            Pos2::new(split_v_rect.min.x - 3.0 - 18.0, btn_y),
-            Vec2::splat(18.0),
-        );
-        let controls_left = split_h_rect.min.x - 6.0;
+        let btn_y = header_rect.min.y + (header_h - 20.0) * 0.5;
+        let (close_rect, split_v_rect, split_h_rect, controls_left);
+        if opts.is_split {
+            close_rect = Rect::from_min_size(
+                Pos2::new(header_rect.max.x - 8.0 - 20.0, btn_y),
+                Vec2::splat(20.0),
+            );
+            split_v_rect = Rect::from_min_size(
+                Pos2::new(close_rect.min.x - 2.0 - 20.0, btn_y),
+                Vec2::splat(20.0),
+            );
+            split_h_rect = Rect::from_min_size(
+                Pos2::new(split_v_rect.min.x - 2.0 - 20.0, btn_y),
+                Vec2::splat(20.0),
+            );
+            controls_left = split_h_rect.min.x - 6.0;
+        } else {
+            close_rect = Rect::NOTHING;
+            split_v_rect = Rect::NOTHING;
+            split_h_rect = Rect::NOTHING;
+            controls_left = header_rect.max.x - 16.0;
+        }
 
-        let mid_y = header_rect.center().y + 1.0;
-        let mut cursor_x = header_rect.min.x + 8.0;
+        let mid_y = header_rect.center().y;
+        let mut cursor_x = header_rect.min.x + 16.0;
 
-        // Session status dot (6px)
+        // Status LED with soft halo.
         let status_color = match session.status() {
             SessionStatus::Connected => theme.status_ok,
             SessionStatus::Connecting => theme.status_warn,
             SessionStatus::Exited(_) | SessionStatus::Error(_) => theme.status_err,
         };
-        painter.circle_filled(Pos2::new(cursor_x + 3.0, mid_y), 3.0, status_color);
-        cursor_x += 6.0 + 6.0;
+        let led = Pos2::new(cursor_x + 3.0, mid_y);
+        painter.circle_filled(led, 5.0, status_color.gamma_multiply(0.18));
+        painter.circle_filled(led, 2.8, status_color);
+        cursor_x += 6.0 + 9.0;
 
-        // 14px shell / protocol icon
-        atlas.paint(
+        atlas.paint_colored(
             &painter,
             icon_for_shell_type(&session.shell_type),
-            Rect::from_min_size(Pos2::new(cursor_x, mid_y - 7.0), Vec2::splat(14.0)),
-            Color32::WHITE,
+            Rect::from_min_size(Pos2::new(cursor_x, mid_y - 7.5), Vec2::splat(15.0)),
+            if opts.is_focused {
+                theme.fg_muted
+            } else {
+                theme.fg_muted.gamma_multiply(0.7)
+            },
         );
-        cursor_x += 14.0 + 5.0;
+        cursor_x += 15.0 + 7.0;
+
+        // Right-aligned grid size readout (mono).
+        let (cols, rows) = session.terminal.dimensions();
+        let dims_galley = ui.fonts_mut(|f| {
+            f.layout_no_wrap(
+                format!("{cols}×{rows}"),
+                FontId::monospace(10.0),
+                theme.fg_muted.gamma_multiply(0.8),
+            )
+        });
+        let dims_w = dims_galley.size().x;
+        let dims_x = controls_left - dims_w;
+        let show_dims = dims_x > cursor_x + 120.0;
+        if show_dims {
+            painter.galley_with_override_text_color(
+                Pos2::new(dims_x, mid_y - dims_galley.size().y * 0.5),
+                dims_galley,
+                theme.fg_muted.gamma_multiply(0.8),
+            );
+        }
 
         let ai_recent = session.is_ai_active_recently();
         let spark_space = if ai_recent { 4.0 + 12.0 } else { 0.0 };
-        let max_title_w = (controls_left - cursor_x - spark_space).max(0.0);
-        let title_font = FontId::proportional(11.0);
+        let right_limit = if show_dims { dims_x - 10.0 } else { controls_left };
+        let max_title_w = (right_limit - cursor_x - spark_space).max(0.0);
+        let title_font = FontId::proportional(12.0);
         let title_color = if opts.is_focused {
             theme.fg_primary
         } else {
@@ -200,65 +217,52 @@ pub fn render_terminal_pane(
             cursor_x += title_w;
         }
         if ai_recent {
-            let spark_x = cursor_x + 4.0;
-            if spark_x + 12.0 <= controls_left {
-                atlas.paint(
+            let spark_x = cursor_x + 6.0;
+            if spark_x + 12.0 <= right_limit {
+                atlas.paint_colored(
                     &painter,
                     PixelIcon::AiSpark,
                     Rect::from_min_size(Pos2::new(spark_x, mid_y - 6.0), Vec2::splat(12.0)),
-                    Color32::WHITE,
+                    theme.accent,
                 );
             }
         }
 
-        let close_id = ui.make_persistent_id(("ams_term_hdr_close", &session.id));
-        let split_v_id = ui.make_persistent_id(("ams_term_hdr_split_v", &session.id));
-        let split_h_id = ui.make_persistent_id(("ams_term_hdr_split_h", &session.id));
-
-        if pane_header_icon_btn(
-            ui,
-            close_id,
-            close_rect,
-            atlas,
-            PixelIcon::Close,
-            "Close pane",
-            theme,
-        )
-        .clicked()
-        {
-            actions.push(AppAction::ClosePane(opts.pane_id));
-        }
-        if pane_header_icon_btn(
-            ui,
-            split_v_id,
-            split_v_rect,
-            atlas,
-            PixelIcon::SplitV,
-            "Split Vertical",
-            theme,
-        )
-        .clicked()
-        {
-            actions.push(AppAction::SplitActivePane(SplitDir::Vertical));
-        }
-        if pane_header_icon_btn(
-            ui,
-            split_h_id,
-            split_h_rect,
-            atlas,
-            PixelIcon::SplitH,
-            "Split Horizontal",
-            theme,
-        )
-        .clicked()
-        {
-            actions.push(AppAction::SplitActivePane(SplitDir::Horizontal));
+        if opts.is_split {
+            let close_id = ui.make_persistent_id(("ams_term_hdr_close", &session.id));
+            let split_v_id = ui.make_persistent_id(("ams_term_hdr_split_v", &session.id));
+            let split_h_id = ui.make_persistent_id(("ams_term_hdr_split_h", &session.id));
+            if pane_header_icon_btn(
+                ui, close_id, close_rect, atlas, PixelIcon::Close, "Close pane", theme,
+            )
+            .clicked()
+            {
+                actions.push(AppAction::ClosePane(opts.pane_id));
+            }
+            if pane_header_icon_btn(
+                ui, split_v_id, split_v_rect, atlas, PixelIcon::SplitV, "Split Vertical", theme,
+            )
+            .clicked()
+            {
+                actions.push(AppAction::SplitActivePane(SplitDir::Vertical));
+            }
+            if pane_header_icon_btn(
+                ui, split_h_id, split_h_rect, atlas, PixelIcon::SplitH, "Split Horizontal", theme,
+            )
+            .clicked()
+            {
+                actions.push(AppAction::SplitActivePane(SplitDir::Horizontal));
+            }
         }
 
         term_rect = Rect::from_min_max(Pos2::new(rect.min.x, rect.min.y + header_h), rect.max);
     }
 
-    let pad = Vec2::new(8.0, 6.0);
+    let pad = if opts.is_split {
+        Vec2::new(10.0, 8.0)
+    } else {
+        Vec2::new(16.0, 12.0)
+    };
     let (has_history, alt_screen) = {
         let term = session.terminal.term.lock();
         (
@@ -737,7 +741,7 @@ pub fn render_terminal_pane(
                 CursorShape::Hidden => {}
                 CursorShape::Block => {
                     if capture_keys {
-                        painter.rect_filled(cursor_rect, CornerRadius::same(1), theme.cursor_bg);
+                        painter.rect_filled(cursor_rect, CornerRadius::same(8), theme.cursor_bg);
                         let cursor_cell = &grid[cursor.point];
                         let cursor_ch = if cursor_cell
                             .flags
@@ -767,7 +771,7 @@ pub fn render_terminal_pane(
                     } else {
                         painter.rect_stroke(
                             cursor_rect,
-                            CornerRadius::same(1),
+                            CornerRadius::same(8),
                             Stroke::new(1.2, theme.cursor_bg.gamma_multiply(0.75)),
                             egui::StrokeKind::Inside,
                         );
@@ -812,10 +816,10 @@ pub fn render_terminal_pane(
             Pos2::new(term_rect.min.x + 8.0, term_rect.max.y - pill_h - 8.0),
             Vec2::new(pill_w, pill_h),
         );
-        painter.rect_filled(pill_rect, CornerRadius::same(3), theme.bg_surface);
+        painter.rect_filled(pill_rect, CornerRadius::same(10), theme.bg_surface);
         painter.rect_stroke(
             pill_rect,
-            CornerRadius::same(3),
+            CornerRadius::same(10),
             Stroke::new(1.0, theme.border),
             egui::StrokeKind::Inside,
         );
@@ -918,7 +922,7 @@ pub fn render_terminal_pane(
         );
         painter.rect_filled(
             lane_rect,
-            CornerRadius::same(2),
+            CornerRadius::same(7),
             theme
                 .fg_muted
                 .gamma_multiply(if hovered || dragging { 0.20 } else { 0.10 }),
@@ -935,7 +939,7 @@ pub fn render_terminal_pane(
             Pos2::new(center_x - thumb_w * 0.5, thumb_top),
             Vec2::new(thumb_w, thumb_h),
         );
-        painter.rect_filled(paint_thumb, CornerRadius::same(3), thumb_color);
+        painter.rect_filled(paint_thumb, CornerRadius::same(10), thumb_color);
 
         // Search match tick marks
         for (idx, m) in opts.search_matches.iter().enumerate() {
@@ -955,7 +959,7 @@ pub fn render_terminal_pane(
                 ),
                 Vec2::new(2.0, 2.0),
             );
-            painter.rect_filled(tick_rect, CornerRadius::same(1), tick_color);
+            painter.rect_filled(tick_rect, CornerRadius::same(8), tick_color);
         }
     } else {
         view_state.scrollbar_drag = None;
@@ -1196,10 +1200,19 @@ fn pane_header_icon_btn(
     let active = response.hovered() || response.is_pointer_button_down_on();
     let painter = ui.painter_at(rect);
     if active {
-        painter.rect_filled(rect, CornerRadius::same(2), theme.bg_hover);
+        painter.rect_filled(rect, CornerRadius::same(7), theme.bg_hover);
     }
-    let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(12.0));
-    atlas.paint(&painter, icon, icon_rect, Color32::WHITE);
+    let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(13.0));
+    atlas.paint_colored(
+        &painter,
+        icon,
+        icon_rect,
+        if active {
+            theme.fg_primary
+        } else {
+            theme.fg_muted
+        },
+    );
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(tooltip)

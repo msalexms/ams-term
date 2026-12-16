@@ -1,0 +1,365 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ams-term · Más estilos</title>
+<style>
+  :root{
+    --background:#f7f7f7;
+    --foreground:#18181b;
+    --muted:#52525b;
+    --border:#d9d9de;
+    --radius:16px;
+    --font-sans:"Segoe UI Variable Display","Segoe UI",system-ui,sans-serif;
+    --font-mono:"Cascadia Mono",Consolas,"SFMono-Regular",monospace;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0;color:#18181b;font-family:var(--font-sans);background:transparent}
+  body{margin:0;padding:8px 0 20px}
+  main{width:100%;max-width:980px;margin:0 auto;padding:0 12px}
+  .intro{max-width:760px;margin:0 auto 14px;padding:0 6px}
+  .intro h1{margin:0 0 4px;font-size:22px;letter-spacing:-.02em}
+  .intro p{margin:0;color:#5b5b64;font-size:13px;line-height:1.5}
+  .options{display:grid;gap:18px}
+  .option-head{display:flex;align-items:end;justify-content:space-between;gap:12px;margin:0 4px 8px}
+  .option-title{display:flex;align-items:baseline;gap:10px}
+  .option-index{font-family:var(--font-mono);font-size:11px;color:#77777f}
+  .option-name{font-size:17px;font-weight:650;letter-spacing:-.01em}
+  .option-tags{display:flex;gap:6px;flex:none}
+  .tag{font-size:10px;letter-spacing:.02em;color:#5b5b64;border:1px solid #cfcfd8;border-radius:999px;padding:3px 8px;background:#fff}
+  .option-note{margin:7px 4px 0;color:#54545e;font-size:12.5px;line-height:1.45}
+  .mock{position:relative;height:330px;border-radius:18px;overflow:hidden;box-shadow:0 18px 50px rgba(15,23,42,.18)}
+  .mock-grid{position:absolute;inset:0;display:grid;grid-template-columns:160px 1fr;grid-template-rows:44px 1fr 28px}
+  .top{grid-column:1 / span 2;position:relative;display:flex;align-items:center;gap:10px;padding:0 12px;z-index:3}
+  .side{grid-row:2;position:relative;display:flex;flex-direction:column;padding:9px 9px 10px;z-index:2}
+  .main{grid-row:2;position:relative;overflow:hidden;z-index:1}
+  .status{grid-column:1 / span 2;position:relative;display:flex;align-items:center;justify-content:space-between;padding:0 12px;z-index:3;font-size:10px}
+  .brand{display:flex;align-items:center;gap:7px;font-weight:700}
+  .logo{width:22px;height:22px;border-radius:7px;display:grid;place-items:center;font-family:var(--font-mono);font-size:9.5px;font-weight:800}
+  .cmd{flex:1;max-width:360px;height:28px;margin:0 auto;display:flex;align-items:center;gap:7px;padding:0 9px;border-radius:999px;font-size:10.5px;color:#8a8a92}
+  .cmd .k{margin-left:auto;font-family:var(--font-mono);font-size:9px;padding:2px 5px;border-radius:4px}
+  .top-actions{display:flex;align-items:center;gap:7px}
+  .chip{display:inline-flex;align-items:center;gap:6px;height:24px;padding:0 8px;border-radius:7px;font-size:10px}
+  .iconbtn{width:26px;height:26px;border-radius:8px;display:grid;place-items:center;font-size:11px}
+  .dot{width:5px;height:5px;border-radius:999px}
+  .section-label{margin:8px 4px 5px;font-size:8px;letter-spacing:.16em;text-transform:uppercase;color:#77777f}
+  .row{display:flex;align-items:center;gap:7px;height:26px;padding:0 7px;border-radius:8px;font-size:10.5px}
+  .row small{margin-left:auto;font-family:var(--font-mono);font-size:9px;color:#76767e}
+  .term{position:absolute;inset:12px 14px 13px;display:flex;flex-direction:column;gap:5px;padding:12px;border-radius:12px;font-family:var(--font-mono);font-size:10.5px;line-height:1.4}
+  .line{white-space:nowrap}
+  .tabs{position:absolute;top:0;left:14px;right:14px;height:32px;display:flex;align-items:end;gap:5px;padding:0 5px 0}
+  .tab{height:25px;display:flex;align-items:center;gap:6px;padding:0 9px;border-radius:8px 8px 0 0;font-size:10px}
+  .tab.active{font-weight:650}
+  .tab.add{width:25px;justify-content:center}
+  .status-left,.status-right{display:flex;align-items:center;gap:9px}
+  .sep{width:1px;height:10px;opacity:.22;background:currentColor}
+  .term-content{position:absolute;inset:0;padding:14px 16px;overflow:hidden}
+  .term-glow{position:absolute;left:-60px;right:-60px;bottom:-30px;height:160px;background:radial-gradient(closest-side,currentColor,transparent);opacity:.07;pointer-events:none}
+
+  /* E · Noir Luxe */
+  .e{background:radial-gradient(900px 460px at 50% -60px,#171512 0%,#0d0c0b 55%,#080706 100%);color:#f4f1e8}
+  .e::after{content:"";position:absolute;inset:0;background:radial-gradient(360px 220px at 82% 8%,rgba(212,175,55,.14),transparent 70%);pointer-events:none}
+  .e .top{background:rgba(16,14,11,.76);border-bottom:1px solid rgba(212,175,55,.18)}
+  .e .logo{background:linear-gradient(145deg,#d4af37,#f6e27a);color:#181613}
+  .e .brand{font-family:Georgia,serif;letter-spacing:0;font-weight:500}
+  .e .cmd{background:rgba(255,255,255,.06);border:1px solid rgba(212,175,55,.18);color:#a7a39a}
+  .e .cmd .k{background:rgba(0,0,0,.2);border:1px solid rgba(212,175,55,.16)}
+  .e .chip{background:rgba(255,255,255,.05);border:1px solid rgba(212,175,55,.16);color:#dcd8cd}
+  .e .side{background:rgba(11,10,8,.82);border-right:1px solid rgba(212,175,55,.12)}
+  .e .row{color:#d9d5ca}
+  .e .row.active{background:rgba(212,175,55,.12);border:1px solid rgba(212,175,55,.35)}
+  .e .tabs{background:rgba(10,9,7,.78);border-bottom:1px solid rgba(212,175,55,.12)}
+  .e .tab{color:#9d9a90}
+  .e .tab.active{background:#0b0a08;color:#f2f0e5;box-shadow:0 -1px 0 rgba(212,175,55,.28)}
+  .e .term{background:#0a0908;border:1px solid rgba(212,175,55,.16);box-shadow:inset 0 0 34px rgba(212,175,55,.05)}
+  .e .prompt{color:#d4af37}.e .path{color:#e9e6dc}.e .out{color:#a9a69b}.e .ok{color:#7ec6a3}.e .warn{color:#e2b64a}.e .err{color:#e06c75}
+  .e .status{background:rgba(11,10,8,.78);border-top:1px solid rgba(212,175,55,.12);color:#9f9c92}
+  .e .iconbtn{background:rgba(255,255,255,.05);border:1px solid rgba(212,175,55,.14);color:#cfc9bb}
+  .e .chip.mcp{color:#d4af37;border-color:rgba(212,175,55,.30);background:rgba(212,175,55,.08)}
+  .e .dot{background:#d4af37}
+
+  /* F · Neon Arcade */
+  .f{background:radial-gradient(900px 460px at 50% -70px,#221033 0%,#100718 55%,#05030a 100%);color:#f5f7ff}
+  .f::after{content:"";position:absolute;inset:0;background:radial-gradient(340px 220px at 72% 8%,rgba(255,0,128,.20),transparent 70%),radial-gradient(320px 220px at 18% 14%,rgba(0,255,255,.14),transparent 70%);pointer-events:none}
+  .f .top{background:rgba(18,10,24,.78);border-bottom:1px solid rgba(255,0,128,.20)}
+  .f .logo{background:linear-gradient(145deg,#ff2d9a,#00e5ff);color:#fff}
+  .f .brand{font-weight:800;letter-spacing:.02em}
+  .f .cmd{background:rgba(255,255,255,.07);border:1px solid rgba(0,229,255,.22);color:#c5c8f0}
+  .f .cmd .k{background:rgba(0,0,0,.25);border:1px solid rgba(255,45,154,.24)}
+  .f .chip{background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.10);color:#e5e8f5}
+  .f .side{background:rgba(11,7,16,.84);border-right:1px solid rgba(0,229,255,.12)}
+  .f .row{color:#d8defa}
+  .f .row.active{background:linear-gradient(90deg,rgba(255,45,154,.22),rgba(0,229,255,.08));border:1px solid rgba(255,45,154,.34)}
+  .f .tabs{background:rgba(9,6,14,.80);border-bottom:1px solid rgba(0,229,255,.12)}
+  .f .tab{color:#8c93b8}
+  .f .tab.active{background:#090614;color:#fff;box-shadow:inset 0 -2px 0 #ff2d9a}
+  .f .term{background:#070410;border:1px solid rgba(0,229,255,.18);box-shadow:0 0 34px rgba(255,45,154,.10),inset 0 0 40px rgba(0,229,255,.06)}
+  .f .prompt{color:#ff2d9a}.f .path{color:#e6e8ff}.f .out{color:#9ea7cc}.f .ok{color:#00e5ff}.f .warn{color:#ffd166}.f .err{color:#ff5d7d}
+  .f .status{background:rgba(9,6,14,.78);border-top:1px solid rgba(0,229,255,.10);color:#8d94b8}
+  .f .iconbtn{background:rgba(255,255,255,.06);border:1px solid rgba(0,229,255,.14);color:#d9dcf7}
+  .f .chip.mcp{color:#ff2d9a;border-color:rgba(255,45,154,.30);background:rgba(255,45,154,.10)}
+  .f .dot{background:#ff2d9a}
+
+  /* G · Swiss Terminal */
+  .g{background:#f4f4f2;color:#1a1a1a}
+  .g::after{content:"";position:absolute;inset:0;background:linear-gradient(90deg,rgba(0,0,0,.03) 0 1px,transparent 1px 64px),linear-gradient(rgba(0,0,0,.025) 0 1px,transparent 1px 42px);pointer-events:none}
+  .g .top{background:#fff;border-bottom:1px solid #d8d8d2}
+  .g .logo{background:#e02020;color:#fff}
+  .g .brand{font-weight:800;letter-spacing:-.01em}
+  .g .cmd{background:#fff;border:1px solid #d8d8d2;color:#6c6c66}
+  .g .cmd .k{background:#f1f1ef;border:1px solid #d8d8d2}
+  .g .chip{background:#fff;border:1px solid #d8d8d2;color:#25251f}
+  .g .side{background:#fafaf8;border-right:1px solid #d8d8d2}
+  .g .row{color:#24241f}
+  .g .row.active{background:#f0f0ee;border:1px solid #d8d8d2;color:#111}
+  .g .tabs{background:#f4f4f2;border-bottom:1px solid #d8d8d2}
+  .g .tab{color:#73736d}
+  .g .tab.active{background:#fff;color:#111;box-shadow:inset 0 -2px 0 #e02020}
+  .g .term{background:#111;border:1px solid #1a1a1a;border-radius:8px}
+  .g .prompt{color:#e02020}.g .path{color:#f5f5f5}.g .out{color:#b8b8b8}.g .ok{color:#4caf50}.g .warn{color:#f0c04a}.g .err{color:#ff5d5d}
+  .g .status{background:#fff;border-top:1px solid #d8d8d2;color:#6c6c66}
+  .g .iconbtn{background:#fff;border:1px solid #d8d8d2;color:#25251f}
+  .g .chip.mcp{color:#e02020;border-color:#e6bcbc;background:#fff}
+  .g .dot{background:#e02020}
+
+  /* H · Bauhaus Studio */
+  .h{background:#f7e7c3;color:#22222a}
+  .h::after{content:"";position:absolute;inset:0;background:radial-gradient(340px 220px at 78% 6%,rgba(239,79,95,.10),transparent 70%);pointer-events:none}
+  .h .top{background:#fffdf2;border-bottom:1px solid #e4cfa1}
+  .h .logo{background:#2f4f8f;color:#fff}
+  .h .brand{font-family:Georgia,serif;letter-spacing:0}
+  .h .cmd{background:#fffdf2;border:1px solid #e4cfa1;color:#75706a}
+  .h .cmd .k{background:#f1e8d0;border:1px solid #e4cfa1;color:#6b665f}
+  .h .chip{background:#fffdf2;border:1px solid #e4cfa1;color:#3b3833}
+  .h .side{background:#f2ead6;border-right:1px solid #e4cfa1}
+  .h .row{color:#2b2a2f}
+  .h .row.active{background:#e6f2c0;border:1px solid #cbd98a;color:#211f1d}
+  .h .tabs{background:#f7e7c3;border-bottom:1px solid #e4cfa1}
+  .h .tab{color:#7b766a}
+  .h .tab.active{background:#fffdf2;color:#22222a;box-shadow:inset 0 -2px 0 #ef4f5f}
+  .h .term{background:#22222a;border:1px solid #2f4f8f;border-radius:14px;box-shadow:0 12px 30px rgba(32,29,24,.20)}
+  .h .prompt{color:#ef4f5f}.h .path{color:#f2f2f2}.h .out{color:#b8b8b8}.h .ok{color:#8bc34a}.h .warn{color:#f4c542}.h .err{color:#e57373}
+  .h .status{background:#fffdf2;border-top:1px solid #e4cfa1;color:#75706a}
+  .h .iconbtn{background:#fffdf2;border:1px solid #e4cfa1;color:#4b4841}
+  .h .chip.mcp{color:#2f4f8f;border-color:#cdd7e9;background:#f1f4f8}
+  .h .dot{background:#2f4f8f}
+</style>
+</head>
+<body>
+<main>
+  <header class="intro">
+    <h1>ams-term · Segunda ronda de estilos</h1>
+    <p>Cuatro direcciones nuevas, con la misma estructura de app para que compares solo la personalidad visual.</p>
+  </header>
+
+  <div class="options">
+    <section class="option">
+      <header class="option-head">
+        <div class="option-title">
+          <span class="option-index">E</span>
+          <span class="option-name">Noir Luxe</span>
+        </div>
+        <div class="option-tags">
+          <span class="tag">Oro</span><span class="tag">Serif</span><span class="tag">Premium</span>
+        </div>
+      </header>
+      <div class="mock e">
+        <div class="mock-grid">
+          <div class="top">
+            <div class="brand"><div class="logo">A</div><span>AMS</span></div>
+            <div class="cmd">Search or command<span class="k">⌘K</span></div>
+            <div class="top-actions">
+              <div class="chip mcp"><span class="dot"></span>MCP</div>
+              <div class="iconbtn">◎</div>
+            </div>
+          </div>
+          <aside class="side">
+            <div class="section-label">Sessions</div>
+            <div class="row active"><span class="dot"></span>prod-edge-01<small>SSH</small></div>
+            <div class="row"><span class="dot"></span>db-primary<small>SSH</small></div>
+            <div class="row"><span class="dot"></span>PowerShell<small>Local</small></div>
+          </aside>
+          <div class="main">
+            <div class="tabs">
+              <div class="tab active"><span class="dot"></span>prod-edge-01</div>
+              <div class="tab"><span class="dot"></span>db-primary</div>
+              <div class="tab add">+</div>
+            </div>
+            <div class="term">
+              <div class="term-content">
+                <div class="line"><span class="prompt">❯</span> <span class="path">/srv/edge</span></div>
+                <div class="line out">Preparing release…</div>
+                <div class="line ok">✓ Build ready</div>
+                <div class="line warn">⚠ cache refreshed</div>
+                <div class="line"><span class="prompt">❯</span> status --all</div>
+              </div>
+              <div class="term-glow"></div>
+            </div>
+          </div>
+          <div class="status">
+            <div class="status-left"><span>PowerShell</span><span class="sep"></span><span class="value">112×34</span></div>
+            <div class="status-right"><span>MCP</span><span class="dot"></span><span>Full access</span></div>
+          </div>
+        </div>
+      </div>
+      <p class="option-note"><strong>Noir Luxe</strong> es la versión más exclusiva: negro profundo, oro champán, serif en la marca y bordes finísimos. Se siente como hardware de lujo, no como plantilla oscura.</p>
+    </section>
+
+    <section class="option">
+      <header class="option-head">
+        <div class="option-title">
+          <span class="option-index">F</span>
+          <span class="option-name">Neon Arcade</span>
+        </div>
+        <div class="option-tags">
+          <span class="tag">Cyber</span><span class="tag">Neón</span><span class="tag">Arcade</span>
+        </div>
+      </header>
+      <div class="mock f">
+        <div class="mock-grid">
+          <div class="top">
+            <div class="brand"><div class="logo">&gt;_</div><span>AMS</span></div>
+            <div class="cmd">Search or command<span class="k">⌘K</span></div>
+            <div class="top-actions">
+              <div class="chip mcp"><span class="dot"></span>MCP</div>
+              <div class="iconbtn">◎</div>
+            </div>
+          </div>
+          <aside class="side">
+            <div class="section-label">Systems</div>
+            <div class="row active"><span class="dot"></span>prod-edge-01<small>SSH</small></div>
+            <div class="row"><span class="dot"></span>db-primary<small>SSH</small></div>
+            <div class="row"><span class="dot"></span>PowerShell<small>LOCAL</small></div>
+          </aside>
+          <div class="main">
+            <div class="tabs">
+              <div class="tab active"><span class="dot"></span>prod-edge-01</div>
+              <div class="tab"><span class="dot"></span>db-primary</div>
+              <div class="tab add">+</div>
+            </div>
+            <div class="term">
+              <div class="term-content">
+                <div class="line"><span class="prompt">❯</span> <span class="path">/srv/edge</span></div>
+                <div class="line out">Deploying…</div>
+                <div class="line ok">✓ Ready</div>
+                <div class="line warn">⚠ cache</div>
+                <div class="line"><span class="prompt">❯</span> deploy --all</div>
+              </div>
+              <div class="term-glow"></div>
+            </div>
+          </div>
+          <div class="status">
+            <div class="status-left"><span>powershell</span><span class="sep"></span><span class="value">112×34</span></div>
+            <div class="status-right"><span>MCP</span><span class="dot"></span><span>FULL</span></div>
+          </div>
+        </div>
+      </div>
+      <p class="option-note"><strong>Neon Arcade</strong> es la más espectacular: magenta y cian, luz de consola retro-futurista y tipografía sólida. Ideal si quieres que ams-term se sienta como un instrumento de juego, no como una app genérica.</p>
+    </section>
+
+    <section class="option">
+      <header class="option-head">
+        <div class="option-title">
+          <span class="option-index">G</span>
+          <span class="option-name">Swiss Terminal</span>
+        </div>
+        <div class="option-tags">
+          <span class="tag">Helvetica</span><span class="tag">Grid</span><span class="tag">Minimal</span>
+        </div>
+      </header>
+      <div class="mock g">
+        <div class="mock-grid">
+          <div class="top">
+            <div class="brand"><div class="logo">A</div><span>AMS</span></div>
+            <div class="cmd">Search or command<span class="k">⌘K</span></div>
+            <div class="top-actions">
+              <div class="chip mcp"><span class="dot"></span>MCP</div>
+              <div class="iconbtn">≡</div>
+            </div>
+          </div>
+          <aside class="side">
+            <div class="section-label">Sessions</div>
+            <div class="row active"><span class="dot"></span>prod-edge-01<small>SSH</small></div>
+            <div class="row"><span class="dot"></span>db-primary<small>SSH</small></div>
+            <div class="row"><span class="dot"></span>PowerShell<small>LOCAL</small></div>
+          </aside>
+          <div class="main">
+            <div class="tabs">
+              <div class="tab active"><span class="dot"></span>prod-edge-01</div>
+              <div class="tab"><span class="dot"></span>db-primary</div>
+              <div class="tab add">+</div>
+            </div>
+            <div class="term">
+              <div class="term-content">
+                <div class="line"><span class="prompt">❯</span> <span class="path">~/apps/edge</span></div>
+                <div class="line out">Run tests…</div>
+                <div class="line ok">✔ 56 passed</div>
+                <div class="line warn">⚠ 2 warnings</div>
+                <div class="line"><span class="prompt">❯</span> build</div>
+              </div>
+            </div>
+          </div>
+          <div class="status">
+            <div class="status-left"><span>PowerShell</span><span class="sep"></span><span class="value">112×34</span></div>
+            <div class="status-right"><span>MCP</span><span class="dot"></span><span>Full access</span></div>
+          </div>
+        </div>
+      </div>
+      <p class="option-note"><strong>Swiss Terminal</strong> es luz total, retícula y un solo acento rojo. Es la opción más “diseño gráfico”: limpia, ordenada y sin ornamentos.</p>
+    </section>
+
+    <section class="option">
+      <header class="option-head">
+        <div class="option-title">
+          <span class="option-index">H</span>
+          <span class="option-name">Bauhaus Studio</span>
+        </div>
+        <div class="option-tags">
+          <span class="tag">Cálido</span><span class="tag">Geometric</span><span class="tag">Retro</span>
+        </div>
+      </header>
+      <div class="mock h">
+        <div class="mock-grid">
+          <div class="top">
+            <div class="brand"><div class="logo">A</div><span>AMS</span></div>
+            <div class="cmd">Search or command<span class="k">⌘K</span></div>
+            <div class="top-actions">
+              <div class="chip mcp"><span class="dot"></span>MCP</div>
+              <div class="iconbtn">≡</div>
+            </div>
+          </div>
+          <aside class="side">
+            <div class="section-label">Sessions</div>
+            <div class="row active"><span class="dot"></span>prod-edge-01<small>SSH</small></div>
+            <div class="row"><span class="dot"></span>db-primary<small>SSH</small></div>
+            <div class="row"><span class="dot"></span>PowerShell<small>Local</small></div>
+          </aside>
+          <div class="main">
+            <div class="tabs">
+              <div class="tab active"><span class="dot"></span>prod-edge-01</div>
+              <div class="tab"><span class="dot"></span>PowerShell</div>
+              <div class="tab add">+</div>
+            </div>
+            <div class="term">
+              <div class="term-content">
+                <div class="line"><span class="prompt">❯</span> <span class="path">~/apps/edge</span></div>
+                <div class="line out">Compile…</div>
+                <div class="line ok">✔ Done</div>
+                <div class="line warn">⚠ cache</div>
+                <div class="line"><span class="prompt">❯</span> status</div>
+              </div>
+            </div>
+          </div>
+          <div class="status">
+            <div class="status-left"><span>PowerShell</span><span class="sep"></span><span class="value">112×34</span></div>
+            <div class="status-right"><span>MCP</span><span class="dot"></span><span>Full access</span></div>
+          </div>
+        </div>
+      </div>
+      <p class="option-note"><strong>Bauhaus Studio</strong> es la más humana y cálida: papel crema, azul Bauhaus, rojo y geometría. Se aleja por completo de la estética “AI oscura”.</p>
+    </section>
+  </div>
+</main>
+</body>
+</html>

@@ -1,0 +1,438 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>ams-term · Ronda 4 · Chrome nuevo</title>
+<style>
+:root{
+  --sans:"Segoe UI Variable Text","Segoe UI Variable","Segoe UI",system-ui,sans-serif;
+  --label:"Bahnschrift","Segoe UI",sans-serif;
+  --mono:"Cascadia Mono","Cascadia Code",Consolas,monospace;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{background:transparent;font-family:var(--sans)}
+body{padding:4px 0 24px}
+.intro{padding:0 4px 14px}
+.intro h1{font-size:19px;letter-spacing:-.02em;font-weight:650}
+.intro p{font-size:12.5px;line-height:1.5;opacity:.65;margin-top:4px;max-width:620px}
+.sec{margin:0 0 30px}
+.cap{display:flex;align-items:baseline;gap:10px;margin:0 4px 9px}
+.cap b{font-family:var(--mono);font-size:11px;opacity:.5;font-weight:500}
+.cap h2{font-size:15px;font-weight:650;letter-spacing:-.01em}
+.cap span.t{margin-left:auto;font-size:10.5px;opacity:.55}
+.note{font-size:12px;line-height:1.5;opacity:.68;margin:9px 4px 0;max-width:640px}
+.stage{zoom:.78}
+.ic{width:1em;height:1em;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;flex:none}
+.ic.f{fill:currentColor;stroke:none}
+
+/* ---- shared window ---- */
+.win{position:relative;width:900px;height:540px;border-radius:14px;overflow:hidden;box-shadow:0 22px 60px rgba(0,0,0,.45),0 0 0 1px rgba(255,255,255,.06);font-size:12px}
+.term{color:#d4d5d9;font-family:var(--mono);font-size:11.5px;line-height:1.62;white-space:pre;overflow:hidden}
+.term .p{color:#ff6b2c}.term .d{color:#7a7b82}.term .g{color:#58c787}.term .y{color:#f2b84b}.term .b{color:#6aa4f5}.term .r{color:#f0615a}.term .w{color:#e9eaee}
+.cur{display:inline-block;width:7px;height:13px;background:#ff6b2c;vertical-align:-2px;animation:bl 1.1s steps(1) infinite}
+@keyframes bl{50%{opacity:0}}
+.led{width:6px;height:6px;border-radius:50%;background:#58c787;box-shadow:0 0 0 3px rgba(88,199,135,.16);flex:none}
+.led.o{background:#ff6b2c;box-shadow:0 0 0 3px rgba(255,107,44,.18)}
+.led.m{background:#5a5b62;box-shadow:none}
+.lab{font-family:var(--label);font-size:9.5px;letter-spacing:.13em;text-transform:uppercase}
+.kbd{font-family:var(--mono);font-size:9.5px;padding:2px 5px;border-radius:5px}
+
+/* =========================================================
+   A · ISLANDS
+   ========================================================= */
+.A{background:#0a0a0b;color:#ececee;display:grid;grid-template-columns:54px 238px 1fr;grid-template-rows:1fr 26px;padding:8px 8px 0;gap:8px}
+.A .rail{grid-row:1/3;display:flex;flex-direction:column;align-items:center;gap:6px;padding:4px 0 8px}
+.A .rail .logo{width:30px;height:30px;margin:2px 0 14px}
+.A .rail .btn{position:relative;width:38px;height:38px;display:grid;place-items:center;font-size:19px;color:#6f7077;border-radius:11px}
+.A .rail .btn.on{color:#ececee;background:#141517}
+.A .rail .btn.on::before{content:"";position:absolute;left:-9px;top:11px;bottom:11px;width:3px;border-radius:3px;background:#ff6b2c}
+.A .rail .sp{flex:1}
+.A .side{background:#141517;border-radius:14px;box-shadow:inset 0 0 0 1px rgba(255,255,255,.045);padding:14px 10px;display:flex;flex-direction:column;gap:2px;grid-row:1}
+.A .side h3{font-size:14px;font-weight:650;letter-spacing:-.01em;display:flex;align-items:baseline;gap:7px;padding:0 6px 10px}
+.A .side h3 small{font-size:11px;color:#6f7077;font-weight:400}
+.A .find{display:flex;align-items:center;gap:8px;height:30px;padding:0 8px;margin:0 0 10px;border-bottom:1px solid #26272b;color:#6f7077;font-size:12px}
+.A .grp{margin:10px 6px 5px;color:#66676e}
+.A .row{display:flex;align-items:center;gap:9px;height:30px;padding:0 8px;border-radius:8px;color:#b9bac0}
+.A .row .m{margin-left:auto;font-family:var(--mono);font-size:9.5px;color:#66676e}
+.A .row.on{background:#1d1e21;color:#fff;box-shadow:inset 0 0 0 1px rgba(255,255,255,.05)}
+.A .row .ic{font-size:14px;color:#7c7d84}
+.A .main{display:flex;flex-direction:column;min-width:0;grid-row:1}
+.A .tabs{height:38px;display:flex;align-items:center;gap:2px;padding:0 2px 6px}
+.A .tab{display:flex;align-items:center;gap:7px;height:30px;padding:0 11px;border-radius:9px;color:#7c7d84;position:relative}
+.A .tab.on{color:#fff;background:#141517}
+.A .tab.on::after{content:"";position:absolute;left:11px;right:11px;bottom:-6px;height:2px;border-radius:2px;background:#ff6b2c}
+.A .tab .ic{font-size:14px}
+.A .tabs .r{margin-left:auto;display:flex;align-items:center;gap:4px}
+.A .tabs .ib{width:30px;height:30px;display:grid;place-items:center;font-size:16px;color:#7c7d84;border-radius:9px}
+.A .cmd{display:flex;align-items:center;gap:8px;height:30px;padding:0 8px 0 11px;border-radius:9px;background:#141517;color:#7c7d84;margin-right:4px}
+.A .cmd .kbd{background:#0a0a0b;color:#8b8c93}
+.A .scr{flex:1;background:#070708;border-radius:14px;box-shadow:inset 0 0 0 1px #1c1d20,inset 0 1px 0 rgba(255,255,255,.05);display:flex;flex-direction:column;min-height:0}
+.A .scr .hd{height:32px;display:flex;align-items:center;gap:9px;padding:0 14px;color:#6f7077;border-bottom:1px solid #131416;font-family:var(--mono);font-size:10px}
+.A .scr .hd b{color:#b9bac0;font-weight:500}
+.A .scr .term{padding:12px 16px}
+.A .stat{grid-column:2/4;display:flex;align-items:center;gap:14px;font-size:10.5px;color:#6f7077;padding:0 4px}
+.A .stat .sep{width:1px;height:10px;background:#26272b}
+.A .stat .mr{margin-left:auto;display:flex;gap:14px;align-items:center}
+
+/* =========================================================
+   B · PAPER  (sin rail: la navegación vive en la cabecera del panel)
+   ========================================================= */
+.B{background:#edece8;color:#17181a;display:grid;grid-template-columns:244px 1fr;grid-template-rows:46px 1fr 26px}
+.B .top{grid-column:1/3;display:flex;align-items:center;gap:14px;padding:0 16px;border-bottom:1px solid #d9d8d3}
+.B .wm{display:flex;align-items:center;gap:9px;font-family:var(--label);font-size:15px;letter-spacing:.02em}
+.B .wm .logo{font-size:22px}
+.B .wm b{font-weight:700}.B .wm i{font-style:normal;opacity:.5}
+.B .cmd{margin:0 auto;width:340px;display:flex;align-items:center;gap:9px;height:28px;border-bottom:1px solid #c9c8c2;color:#85867c;font-size:12px}
+.B .cmd .kbd{margin-left:auto;background:#e1e0db;color:#6a6b61}
+.B .top .r{display:flex;align-items:center;gap:14px;font-size:16px;color:#55564e}
+.B .mcp{display:flex;align-items:center;gap:7px;font-size:11px;color:#55564e}
+.B .side{background:#f4f3f0;border-right:1px solid #d9d8d3;padding:0;display:flex;flex-direction:column}
+.B .seg{display:flex;gap:11px;padding:14px 16px 0;font-size:8.8px;letter-spacing:.08em;border-bottom:1px solid #e3e2dd}
+.B .seg span{padding-bottom:10px;color:#92938a;position:relative}
+.B .seg span.on{color:#17181a}
+.B .seg span.on::after{content:"";position:absolute;left:0;right:0;bottom:-1px;height:2px;background:#e8551a}
+.B .list{padding:12px 10px}
+.B .grp{color:#92938a;margin:8px 8px 6px}
+.B .row{display:flex;align-items:center;gap:10px;height:32px;padding:0 8px;border-radius:7px;color:#3a3b37}
+.B .row .n{font-family:var(--mono);font-size:9.5px;color:#a2a398;width:14px}
+.B .row .m{margin-left:auto;font-family:var(--mono);font-size:9.5px;color:#a2a398}
+.B .row.on{background:#fff;box-shadow:0 1px 0 #dcdbd6,0 0 0 1px #e1e0db;color:#000;font-weight:600}
+.B .main{display:flex;flex-direction:column;min-width:0}
+.B .tabs{height:40px;display:flex;align-items:flex-end;padding:0 14px;gap:22px;border-bottom:1px solid #d9d8d3}
+.B .tab{display:flex;align-items:center;gap:8px;padding:0 0 11px;color:#90918a;position:relative}
+.B .tab .n{font-family:var(--mono);font-size:9.5px;color:#b0b1a7}
+.B .tab.on{color:#000;font-weight:600}.B .tab.on .n{color:#e8551a}
+.B .tab.on::after{content:"";position:absolute;left:0;right:0;bottom:-1px;height:2px;background:#e8551a}
+.B .tabs .r{margin-left:auto;padding-bottom:9px;display:flex;gap:12px;color:#6a6b61;font-size:15px}
+.B .scr{flex:1;margin:14px;background:#0d0e10;border-radius:12px;box-shadow:0 10px 28px rgba(20,20,10,.22),inset 0 0 0 1px #1d1e22;display:flex;flex-direction:column;min-height:0}
+.B .scr .term{padding:14px 18px}
+.B .stat{grid-column:1/3;display:flex;align-items:center;gap:14px;padding:0 16px;border-top:1px solid #d9d8d3;font-size:10.5px;color:#6a6b61;font-family:var(--mono)}
+.B .stat .mr{margin-left:auto;display:flex;gap:14px}
+
+/* =========================================================
+   C · INSTRUMENT
+   ========================================================= */
+.C{background:#101112;background-image:radial-gradient(rgba(255,255,255,.055) 1px,transparent 1.2px);background-size:14px 14px;color:#e8e8ea;display:grid;grid-template-columns:62px 1fr;grid-template-rows:1fr 44px}
+.C .rail{grid-row:1/3;border-right:1px solid #1f2022;background:#0d0e0f;display:flex;flex-direction:column;align-items:center;padding:12px 0;gap:4px}
+.C .rail .logo{font-size:28px;margin-bottom:14px}
+.C .k{width:46px;padding:7px 0 6px;display:flex;flex-direction:column;align-items:center;gap:4px;color:#6c6d73;border-radius:8px;position:relative}
+.C .k .ic{font-size:18px}
+.C .k .lab{font-size:8px;letter-spacing:.14em}
+.C .k.on{color:#f0f0f2}
+.C .k.on::before{content:"";position:absolute;top:-1px;left:50%;width:14px;margin-left:-7px;height:2px;border-radius:2px;background:#ff6b2c;box-shadow:0 0 8px #ff6b2c}
+.C .k.on{background:linear-gradient(#17181a,#111213);box-shadow:inset 0 0 0 1px #232427}
+.C .rail .sp{flex:1}
+.C .main{display:flex;flex-direction:column;min-width:0;padding:0 22px}
+.C .tabs{height:50px;display:flex;align-items:center;gap:8px}
+.C .tab{display:flex;align-items:center;gap:8px;height:28px;padding:0 12px 0 4px;border-radius:7px;color:#76777e;box-shadow:inset 0 0 0 1px #232427;background:#121314}
+.C .tab .n{width:20px;height:20px;border-radius:5px;background:#1b1c1e;display:grid;place-items:center;font-family:var(--mono);font-size:9.5px;color:#8b8c93}
+.C .tab.on{color:#fff;box-shadow:inset 0 0 0 1px #4a2a1a;background:#17110d}
+.C .tab.on .n{background:#ff6b2c;color:#140a04;font-weight:700}
+.C .tabs .r{margin-left:auto;display:flex;align-items:center;gap:10px;color:#76777e}
+.C .cmd{display:flex;align-items:center;gap:8px;height:28px;padding:0 6px 0 10px;border-radius:7px;background:#121314;box-shadow:inset 0 0 0 1px #232427;font-size:11.5px}
+.C .cmd .kbd{background:#1b1c1e;color:#8b8c93}
+.C .bez{position:relative;flex:1;margin:12px 0 6px;min-height:0}
+.C .bez .mk{position:absolute;width:12px;height:12px;border:0 solid #ff6b2c}
+.C .bez .tl{left:-12px;top:-12px;border-left-width:1.5px;border-top-width:1.5px}
+.C .bez .tr{right:-12px;top:-12px;border-right-width:1.5px;border-top-width:1.5px}
+.C .bez .bl{left:-12px;bottom:-12px;border-left-width:1.5px;border-bottom-width:1.5px}
+.C .bez .br{right:-12px;bottom:-12px;border-right-width:1.5px;border-bottom-width:1.5px}
+.C .bez .tag{position:absolute;top:-19px;left:6px;color:#6c6d73;font-size:8.5px}
+.C .bez .tag2{position:absolute;top:-19px;right:6px;color:#6c6d73;font-size:8.5px}
+.C .scr{height:100%;background:#060607;border-radius:10px;box-shadow:inset 0 0 0 1px #1f2022,inset 0 0 40px rgba(255,107,44,.04);padding:14px 18px;overflow:hidden}
+.C .stat{grid-column:2/3;margin:0 22px;display:flex;align-items:stretch;border-top:1px solid #1f2022}
+.C .stat div{display:flex;flex-direction:column;justify-content:center;gap:2px;padding:0 18px;border-right:1px solid #1f2022}
+.C .stat div:first-child{padding-left:0}
+.C .stat .lab{font-size:8px;color:#5f6067}
+.C .stat b{font-family:var(--mono);font-size:11px;font-weight:500;color:#cfd0d4}
+
+/* =========================================================
+   D · DOCK  (la terminal es la protagonista; navegación en una cápsula flotante)
+   ========================================================= */
+.D{background:#0b0b0c;color:#ececee;padding:10px;display:flex}
+.D .scr{flex:1;position:relative;background:#070708;border-radius:16px;box-shadow:inset 0 0 0 1px #1c1d20,inset 0 1px 0 rgba(255,255,255,.05);display:flex;flex-direction:column;min-height:0}
+.D .hd{height:42px;display:flex;align-items:center;padding:0 12px 0 14px;gap:4px;border-bottom:1px solid #131416}
+.D .logo{font-size:20px;margin-right:10px}
+.D .tab{display:flex;align-items:center;gap:7px;height:28px;padding:0 11px;border-radius:8px;color:#6f7077;position:relative}
+.D .tab.on{color:#fff;background:#151618}
+.D .tab.on .led{width:5px;height:5px;box-shadow:none}
+.D .tab .ic{font-size:13px}
+.D .hd .r{margin-left:auto;display:flex;align-items:center;gap:10px;color:#6f7077}
+.D .cmd{display:flex;align-items:center;gap:8px;height:28px;padding:0 6px 0 11px;border-radius:8px;background:#101113;color:#6f7077;box-shadow:inset 0 0 0 1px #1c1d20}
+.D .cmd .kbd{background:#070708;color:#8b8c93}
+.D .term{padding:14px 20px;flex:1}
+.D .dock{position:absolute;left:50%;bottom:34px;transform:translateX(-50%);display:flex;align-items:center;gap:4px;padding:6px;border-radius:20px;background:rgba(26,27,30,.82);backdrop-filter:blur(14px);box-shadow:0 14px 34px rgba(0,0,0,.55),inset 0 0 0 1px rgba(255,255,255,.08),inset 0 1px 0 rgba(255,255,255,.08)}
+.D .dock .b{position:relative;width:42px;height:42px;display:grid;place-items:center;font-size:20px;color:#9a9ba2;border-radius:14px}
+.D .dock .b.on{color:#fff;background:rgba(255,255,255,.08)}
+.D .dock .b.on::after{content:"";position:absolute;bottom:3px;width:4px;height:4px;border-radius:50%;background:#ff6b2c}
+.D .dock .sepv{width:1px;height:22px;background:rgba(255,255,255,.1);margin:0 4px}
+.D .dock .tip{position:absolute;bottom:56px;left:50%;transform:translateX(-50%);white-space:nowrap;background:#ececee;color:#111;padding:4px 9px;border-radius:7px;font-size:10.5px;font-weight:600}
+.D .foot{height:26px;display:flex;align-items:center;gap:14px;padding:0 16px;font-size:10.5px;color:#5f6067;font-family:var(--mono);border-top:1px solid #131416}
+.D .foot .mr{margin-left:auto;display:flex;gap:14px}
+
+/* ---- icon sheet ---- */
+.sheet{background:#0f0f10;color:#e6e6e8;border-radius:16px;padding:18px;box-shadow:0 0 0 1px rgba(255,255,255,.06)}
+.sheet .grid{display:grid;grid-template-columns:repeat(8,1fr);gap:8px}
+.sheet .c{height:70px;border-radius:12px;background:#141517;box-shadow:inset 0 0 0 1px #1f2022;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:7px}
+.sheet .c .ic{font-size:24px}
+.sheet .c .lab{font-size:8px;color:#7c7d84}
+.sheet .c.hot{color:#ff6b2c}
+.sheet .row2{display:flex;align-items:center;gap:22px;margin-top:16px;padding-top:14px;border-top:1px solid #1f2022;font-size:11.5px;color:#9a9ba2}
+.sheet .row2 .big{display:flex;gap:12px;align-items:center;color:#e6e6e8}
+</style>
+</head>
+<body>
+
+<svg width="0" height="0" style="position:absolute">
+  <defs>
+    <symbol id="logo" viewBox="0 0 24 24"><rect x="1.5" y="1.5" width="21" height="21" rx="6" fill="#ff6b2c" stroke="none"/><path d="M7.2 8.2l4.6 3.8-4.6 3.8M13.4 16.4h4.2" stroke="#121214" stroke-width="2.1" fill="none"/></symbol>
+    <symbol id="shell" viewBox="0 0 24 24"><path d="M5.5 7l6 5-6 5M13.5 17.5H19"/></symbol>
+    <symbol id="ssh" viewBox="0 0 24 24"><rect x="4.5" y="4.5" width="15" height="6" rx="2.5"/><rect x="4.5" y="13.5" width="15" height="6" rx="2.5"/><circle cx="8" cy="7.5" r="1.2" fill="currentColor" stroke="none"/><circle cx="8" cy="16.5" r="1.2" fill="currentColor" stroke="none"/><path d="M12.5 7.5H16M12.5 16.5H16"/></symbol>
+    <symbol id="sftp" viewBox="0 0 24 24"><path d="M8 19.5V5M5 8l3-3.2L11 8M16 4.5V19M13 16l3 3.2 3-3.2"/></symbol>
+    <symbol id="snip" viewBox="0 0 24 24"><path d="M9 4.5H7V10l-2.5 2L7 14v5.5h2M15 4.5h2V10l2.5 2-2.5 2v5.5h-2"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="ai" viewBox="0 0 24 24"><rect x="5.5" y="8" width="13" height="11" rx="3"/><path d="M12 8V4.8"/><circle cx="12" cy="3.9" r="1.3" fill="currentColor" stroke="none"/><circle cx="9.5" cy="13" r="1.4" fill="currentColor" stroke="none"/><circle cx="14.5" cy="13" r="1.4" fill="currentColor" stroke="none"/><path d="M9.5 16.2h5"/></symbol>
+    <symbol id="search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="5.8"/><path d="M14.8 14.8L20 20"/></symbol>
+    <symbol id="set" viewBox="0 0 24 24"><path d="M4.5 6.5h1.4M11.1 6.5h8.4M4.5 12h8.4M18.1 12h1.4M4.5 17.5h3.4M13.1 17.5h6.4"/><circle cx="8.5" cy="6.5" r="1.9"/><circle cx="15.5" cy="12" r="1.9"/><circle cx="10.5" cy="17.5" r="1.9"/></symbol>
+    <symbol id="home" viewBox="0 0 24 24"><path d="M4 11l8-7 8 7M6.5 9.5V20h11V9.5"/><circle cx="12" cy="15" r="1.4" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="split" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="2.5"/><path d="M12 5v14"/></symbol>
+    <symbol id="quad" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="2.5"/><path d="M12 5v14M4 12h16"/></symbol>
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+    <symbol id="folder" viewBox="0 0 24 24"><path d="M4 18.5V5.5h5.5l2 2.5H20v10.5z"/></symbol>
+    <symbol id="file" viewBox="0 0 24 24"><path d="M14 3.5H6.5v17h11V7zM14 3.5V7h3.5M9.5 12h5M9.5 15.5h5"/></symbol>
+    <symbol id="key" viewBox="0 0 24 24"><circle cx="8" cy="15.5" r="3.4"/><path d="M10.6 13L19.5 4.5M16 8l2.5 2.5M13.4 10.6l2 2"/></symbol>
+    <symbol id="bolt" viewBox="0 0 24 24"><path d="M13.5 3L5.5 13.5H11L10 21l8.5-11H13z"/></symbol>
+    <symbol id="multi" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.9" fill="currentColor" stroke="none"/><path d="M5 12h6M11 5.5v13M11 5.5h7M11 12h7M11 18.5h7"/><circle cx="19.5" cy="5.5" r="1.4" fill="currentColor" stroke="none"/><circle cx="19.5" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="19.5" cy="18.5" r="1.4" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="tunnel" viewBox="0 0 24 24"><circle cx="4.5" cy="12" r="1.9" fill="currentColor" stroke="none"/><circle cx="19.5" cy="12" r="1.9" fill="currentColor" stroke="none"/><path d="M6.5 12h2M15.5 12h2M10 7H8.5v10H10M14 7h1.5v10H14"/></symbol>
+    <symbol id="cmdk" viewBox="0 0 24 24"><rect x="4.5" y="4.5" width="15" height="15" rx="4"/><path d="M9.5 15.5l5-7"/></symbol>
+    <symbol id="bash" viewBox="0 0 24 24"><path d="M5.5 7l6 5-6 5"/><circle cx="17" cy="16.5" r="2" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="wsl" viewBox="0 0 24 24"><path d="M4.5 6.5L10 12l-5.5 5.5M11.5 6.5L17 12l-5.5 5.5"/><circle cx="20" cy="17.5" r="1.5" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="cmd" viewBox="0 0 24 24"><rect x="3.5" y="5.5" width="17" height="13" rx="2.5"/><path d="M7.5 9.5l3 2.5-3 2.5M12.5 14.8H16"/></symbol>
+    <symbol id="side" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="2.5"/><path d="M9.5 5v14"/></symbol>
+  </defs>
+</svg>
+
+<div class="intro">
+  <h1>ams-term · Ronda 4 · Chrome nuevo</h1>
+  <p>Me quedo con el <b>rectángulo-pantalla</b> de la terminal (lo único que funcionaba) y rehago todo lo demás: sin tarjetas apiladas, sin pills azules, sin botones con borde. Iconos propios ya aplicados. Aún no he tocado la app.</p>
+</div>
+
+<!-- ICONOS -->
+<section class="sec">
+  <div class="cap"><b>—</b><h2>Iconos “Signal”</h2><span class="t">hechos a medida · rejilla 24 · trazo único · un nodo como firma</span></div>
+  <div class="sheet">
+    <div class="grid">
+      <div class="c"><svg class="ic"><use href="#shell"/></svg><span class="lab">PowerShell</span></div>
+      <div class="c"><svg class="ic"><use href="#cmd"/></svg><span class="lab">CMD</span></div>
+      <div class="c"><svg class="ic"><use href="#wsl"/></svg><span class="lab">WSL</span></div>
+      <div class="c"><svg class="ic"><use href="#bash"/></svg><span class="lab">Bash</span></div>
+      <div class="c"><svg class="ic"><use href="#ssh"/></svg><span class="lab">SSH</span></div>
+      <div class="c"><svg class="ic"><use href="#sftp"/></svg><span class="lab">SFTP</span></div>
+      <div class="c"><svg class="ic"><use href="#tunnel"/></svg><span class="lab">Túnel</span></div>
+      <div class="c"><svg class="ic"><use href="#multi"/></svg><span class="lab">Broadcast</span></div>
+      <div class="c"><svg class="ic"><use href="#snip"/></svg><span class="lab">Snippets</span></div>
+      <div class="c hot"><svg class="ic"><use href="#ai"/></svg><span class="lab">Agentes</span></div>
+      <div class="c"><svg class="ic"><use href="#search"/></svg><span class="lab">Buscar</span></div>
+      <div class="c"><svg class="ic"><use href="#set"/></svg><span class="lab">Ajustes</span></div>
+      <div class="c"><svg class="ic"><use href="#home"/></svg><span class="lab">Inicio</span></div>
+      <div class="c"><svg class="ic"><use href="#quad"/></svg><span class="lab">Layout</span></div>
+      <div class="c"><svg class="ic"><use href="#key"/></svg><span class="lab">Claves</span></div>
+      <div class="c"><svg class="ic"><use href="#bolt"/></svg><span class="lab">Conexión rápida</span></div>
+    </div>
+    <div class="row2">
+      <div class="big"><svg class="ic" style="font-size:34px"><use href="#logo"/></svg><span style="font-size:15px;font-family:var(--label);letter-spacing:.02em"><b>ams</b><span style="opacity:.5">·term</span></span></div>
+      <span>Cada shell tiene su variante: <b style="color:#e6e6e8">&gt;_</b> PowerShell · <b style="color:#e6e6e8">▢</b> CMD · <b style="color:#e6e6e8">»</b> WSL · <b style="color:#e6e6e8">&gt;●</b> Bash. El naranja se reserva para “activo / en vivo”.</span>
+    </div>
+  </div>
+</section>
+
+<!-- A -->
+<section class="sec">
+  <div class="cap"><b>A</b><h2>Islands</h2><span class="t">oscuro · islas sobre base negra · rail sin cajas</span></div>
+  <div class="stage"><div class="win A">
+    <div class="rail">
+      <svg class="ic logo"><use href="#logo"/></svg>
+      <div class="btn on"><svg class="ic"><use href="#ssh"/></svg></div>
+      <div class="btn"><svg class="ic"><use href="#sftp"/></svg></div>
+      <div class="btn"><svg class="ic"><use href="#snip"/></svg></div>
+      <div class="btn"><svg class="ic"><use href="#ai"/></svg></div>
+      <div class="sp"></div>
+      <div class="btn"><svg class="ic"><use href="#set"/></svg></div>
+    </div>
+    <div class="side">
+      <h3>Sesiones <small>8</small></h3>
+      <div class="find"><svg class="ic"><use href="#search"/></svg>Buscar o user@host…</div>
+      <div class="grp lab">Activas · 2</div>
+      <div class="row on"><span class="led"></span>prod-edge-01<span class="m">ssh</span></div>
+      <div class="row"><span class="led"></span>PowerShell<span class="m">local</span></div>
+      <div class="grp lab">Guardadas</div>
+      <div class="row"><svg class="ic"><use href="#ssh"/></svg>db-primary<span class="m">:22</span></div>
+      <div class="row"><svg class="ic"><use href="#ssh"/></svg>staging-api<span class="m">:2222</span></div>
+      <div class="row"><svg class="ic"><use href="#ssh"/></svg>nas-home<span class="m">:22</span></div>
+      <div class="grp lab">Locales</div>
+      <div class="row"><svg class="ic"><use href="#shell"/></svg>Windows PowerShell</div>
+      <div class="row"><svg class="ic"><use href="#wsl"/></svg>Ubuntu-24.04</div>
+      <div class="row"><svg class="ic"><use href="#bash"/></svg>Git Bash</div>
+    </div>
+    <div class="main">
+      <div class="tabs">
+        <div class="tab"><svg class="ic"><use href="#home"/></svg></div>
+        <div class="tab on"><svg class="ic"><use href="#ssh"/></svg>prod-edge-01</div>
+        <div class="tab"><svg class="ic"><use href="#shell"/></svg>PowerShell</div>
+        <div class="tab"><svg class="ic"><use href="#plus"/></svg></div>
+        <div class="r">
+          <div class="ib"><svg class="ic"><use href="#quad"/></svg></div>
+          <div class="cmd"><svg class="ic"><use href="#search"/></svg>Buscar o ejecutar <span class="kbd">Ctrl K</span></div>
+        </div>
+      </div>
+      <div class="scr">
+        <div class="hd"><span class="led o"></span><b>prod-edge-01</b> · ssh · 112×34 <span style="margin-left:auto">12 ms</span></div>
+        <div class="term"><span class="p">~/apps/edge</span> <span class="d">on</span> <span class="b"> main</span> <span class="p">❯</span> <span class="w">git pull</span>
+<span class="d">Already up to date.</span>
+<span class="p">~/apps/edge</span> <span class="d">on</span> <span class="b"> main</span> <span class="p">❯</span> <span class="w">cargo test</span>
+<span class="d">   Compiling</span> edge v0.4.2
+<span class="g">    Finished</span> test in 3.1s
+<span class="d">running 56 tests</span>
+test result: <span class="g">ok. 56 passed</span>; 0 failed
+<span class="p">~/apps/edge</span> <span class="p">❯</span> <span class="cur"></span></div>
+      </div>
+    </div>
+    <div class="stat">
+      <span class="led"></span>Conectado<span class="sep"></span>112 × 34<span class="sep"></span>UTF-8
+      <div class="mr"><span>MCP :7878 · Acceso total</span><span class="sep"></span><span>14 pt</span><span class="sep"></span><span>Signal Graphite</span></div>
+    </div>
+  </div></div>
+  <p class="note"><b>Islands.</b> Todo vive en rectángulos redondeados sobre una base casi negra, como la terminal. Los separadores son el aire, no las líneas. Pestañas de texto con un subrayado naranja; la navegación activa se marca con una muesca, no con un bloque.</p>
+</section>
+
+<!-- B -->
+<section class="sec">
+  <div class="cap"><b>B</b><h2>Paper</h2><span class="t">claro · sin rail · tipografía y filetes</span></div>
+  <div class="stage"><div class="win B">
+    <div class="top">
+      <div class="wm"><svg class="ic logo"><use href="#logo"/></svg><span><b>ams</b><i>·term</i></span></div>
+      <div class="cmd"><svg class="ic"><use href="#search"/></svg>Buscar o ejecutar un comando<span class="kbd">Ctrl K</span></div>
+      <div class="r"><span class="mcp"><span class="led"></span>MCP 7878</span><svg class="ic"><use href="#set"/></svg></div>
+    </div>
+    <div class="side">
+      <div class="seg lab"><span class="on">Sesiones</span><span>Archivos</span><span>Snippets</span><span>Agentes</span></div>
+      <div class="list">
+        <div class="grp lab">Activas</div>
+        <div class="row on"><span class="n">01</span>prod-edge-01<span class="m">ssh</span></div>
+        <div class="row"><span class="n">02</span>PowerShell<span class="m">local</span></div>
+        <div class="grp lab" style="margin-top:16px">Guardadas</div>
+        <div class="row"><span class="n">·</span>db-primary<span class="m">:22</span></div>
+        <div class="row"><span class="n">·</span>staging-api<span class="m">:2222</span></div>
+        <div class="row"><span class="n">·</span>nas-home<span class="m">:22</span></div>
+        <div class="grp lab" style="margin-top:16px">Locales</div>
+        <div class="row"><span class="n">›_</span>Windows PowerShell</div>
+        <div class="row"><span class="n">»</span>Ubuntu-24.04</div>
+      </div>
+    </div>
+    <div class="main">
+      <div class="tabs">
+        <div class="tab"><span class="n">00</span>Inicio</div>
+        <div class="tab on"><span class="n">01</span>prod-edge-01</div>
+        <div class="tab"><span class="n">02</span>PowerShell</div>
+        <div class="r"><svg class="ic"><use href="#quad"/></svg><svg class="ic"><use href="#plus"/></svg></div>
+      </div>
+      <div class="scr">
+        <div class="term"><span class="p">~/apps/edge</span> <span class="d">on</span> <span class="b"> main</span> <span class="p">❯</span> <span class="w">git pull</span>
+<span class="d">Already up to date.</span>
+<span class="p">~/apps/edge</span> <span class="d">on</span> <span class="b"> main</span> <span class="p">❯</span> <span class="w">cargo test</span>
+<span class="d">   Compiling</span> edge v0.4.2
+<span class="g">    Finished</span> test in 3.1s
+<span class="d">running 56 tests</span>
+test result: <span class="g">ok. 56 passed</span>; 0 failed
+<span class="p">~/apps/edge</span> <span class="p">❯</span> <span class="cur"></span></div>
+      </div>
+    </div>
+    <div class="stat">prod-edge-01 · 112×34<div class="mr"><span>14 pt</span><span>Signal Paper</span></div></div>
+  </div></div>
+  <p class="note"><b>Paper.</b> Elimina el rail por completo: las secciones son una fila de texto en la cabecera del panel. Pestañas numeradas (Ctrl+1…9 visible), líneas finas en vez de cajas y la pantalla oscura como único objeto con volumen. La más “producto de diseño”.</p>
+</section>
+
+<!-- C -->
+<section class="sec">
+  <div class="cap"><b>C</b><h2>Instrument</h2><span class="t">oscuro · hardware · marcas de registro</span></div>
+  <div class="stage"><div class="win C">
+    <div class="rail">
+      <svg class="ic logo"><use href="#logo"/></svg>
+      <div class="k on"><svg class="ic"><use href="#ssh"/></svg><span class="lab">Sess</span></div>
+      <div class="k"><svg class="ic"><use href="#sftp"/></svg><span class="lab">Files</span></div>
+      <div class="k"><svg class="ic"><use href="#snip"/></svg><span class="lab">Snip</span></div>
+      <div class="k"><svg class="ic"><use href="#ai"/></svg><span class="lab">Agent</span></div>
+      <div class="sp"></div>
+      <div class="k"><svg class="ic"><use href="#set"/></svg><span class="lab">Set</span></div>
+    </div>
+    <div class="main">
+      <div class="tabs">
+        <div class="tab"><span class="n">0</span>Inicio</div>
+        <div class="tab on"><span class="n">1</span>prod-edge-01</div>
+        <div class="tab"><span class="n">2</span>PowerShell</div>
+        <div class="tab" style="padding:0 8px"><svg class="ic" style="font-size:14px"><use href="#plus"/></svg></div>
+        <div class="r"><svg class="ic" style="font-size:17px"><use href="#quad"/></svg><div class="cmd"><svg class="ic"><use href="#search"/></svg>Comando <span class="kbd">Ctrl K</span></div></div>
+      </div>
+      <div class="bez">
+        <i class="mk tl"></i><i class="mk tr"></i><i class="mk bl"></i><i class="mk br"></i>
+        <span class="tag lab">Screen 01 · prod-edge-01</span><span class="tag2 lab">112 × 34 · UTF-8 · 12 ms</span>
+        <div class="scr term"><span class="p">~/apps/edge</span> <span class="d">on</span> <span class="b"> main</span> <span class="p">❯</span> <span class="w">git pull</span>
+<span class="d">Already up to date.</span>
+<span class="p">~/apps/edge</span> <span class="d">on</span> <span class="b"> main</span> <span class="p">❯</span> <span class="w">cargo test</span>
+<span class="d">   Compiling</span> edge v0.4.2
+<span class="g">    Finished</span> test in 3.1s
+<span class="d">running 56 tests</span>
+test result: <span class="g">ok. 56 passed</span>; 0 failed
+<span class="p">~/apps/edge</span> <span class="p">❯</span> <span class="cur"></span></div>
+      </div>
+    </div>
+    <div class="stat">
+      <div><span class="lab">Link</span><b style="color:#58c787">● SSH</b></div>
+      <div><span class="lab">Latency</span><b>12 ms</b></div>
+      <div><span class="lab">Sessions</span><b>2</b></div>
+      <div><span class="lab">MCP</span><b>:7878 · FULL</b></div>
+      <div style="margin-left:auto;border-right:0"><span class="lab">Theme</span><b>Signal Graphite</b></div>
+    </div>
+  </div></div>
+  <p class="note"><b>Instrument.</b> Estética de equipo de audio/instrumento: teclas con etiqueta, LED naranja de “activo”, marcas de registro alrededor de la pantalla y una franja de lecturas (etiqueta arriba, valor abajo). Es la más reconocible a primera vista y la más distinta de cualquier terminal.</p>
+</section>
+
+<!-- D -->
+<section class="sec">
+  <div class="cap"><b>D</b><h2>Dock</h2><span class="t">oscuro · terminal a pantalla completa · cápsula flotante</span></div>
+  <div class="stage"><div class="win D">
+    <div class="scr">
+      <div class="hd">
+        <svg class="ic logo"><use href="#logo"/></svg>
+        <div class="tab"><svg class="ic"><use href="#home"/></svg></div>
+        <div class="tab on"><span class="led o"></span>prod-edge-01</div>
+        <div class="tab"><svg class="ic"><use href="#shell"/></svg>PowerShell</div>
+        <div class="tab"><svg class="ic"><use href="#plus"/></svg></div>
+        <div class="r"><svg class="ic" style="font-size:16px"><use href="#quad"/></svg><div class="cmd"><svg class="ic"><use href="#search"/></svg>Buscar o ejecutar <span class="kbd">Ctrl K</span></div></div>
+      </div>
+      <div class="term"><span class="p">~/apps/edge</span> <span class="d">on</span> <span class="b"> main</span> <span class="p">❯</span> <span class="w">git pull</span>
+<span class="d">Already up to date.</span>
+<span class="p">~/apps/edge</span> <span class="d">on</span> <span class="b"> main</span> <span class="p">❯</span> <span class="w">cargo test</span>
+<span class="d">   Compiling</span> edge v0.4.2
+<span class="g">    Finished</span> test in 3.1s
+<span class="d">running 56 tests</span>
+test result: <span class="g">ok. 56 passed</span>; 0 failed
+<span class="p">~/apps/edge</span> <span class="p">❯</span> <span class="cur"></span></div>
+      <div class="dock">
+        <div class="tip">Sesiones · Ctrl 1</div>
+        <div class="b on"><svg class="ic"><use href="#ssh"/></svg></div>
+        <div class="b"><svg class="ic"><use href="#sftp"/></svg></div>
+        <div class="b"><svg class="ic"><use href="#snip"/></svg></div>
+        <div class="b"><svg class="ic"><use href="#ai"/></svg></div>
+        <div class="sepv"></div>
+        <div class="b"><svg class="ic"><use href="#multi"/></svg></div>
+        <div class="b"><svg class="ic"><use href="#set"/></svg></div>
+      </div>
+      <div class="foot"><span class="led"></span>ssh · 112×34 · 12 ms<div class="mr"><span>MCP :7878</span><span>14 pt</span><span>Signal Graphite</span></div></div>
+    </div>
+  </div></div>
+  <p class="note"><b>Dock.</b> La terminal ocupa todo; no hay sidebar fija. Sesiones, archivos, snippets y agentes se abren como panel desde una cápsula flotante (o con Ctrl K). Es la opción más radical y la que más espacio da al trabajo.</p>
+</section>
+
+</body>
+</html>
