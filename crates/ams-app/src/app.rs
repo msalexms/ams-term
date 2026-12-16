@@ -1449,7 +1449,12 @@ impl AmsTermApp {
                     let ctx2 = ctx.clone();
                     self.runtime.spawn(async move {
                         let outcome: Result<(Vec<u8>, Option<(u64, u64)>), String> = async {
-                            let st = sftp.stat(&remote_path).await.map_err(|e| e.to_string())?;
+                            // stat and read go out together: one round trip instead of two.
+                            let (st, bytes) = tokio::join!(
+                                sftp.stat(&remote_path),
+                                sftp.read_file(&remote_path, MAX_EDIT_BYTES + 1)
+                            );
+                            let st = st.map_err(|e| e.to_string())?;
                             let stamp = entry_stamp(&st);
                             if st.size as usize > MAX_EDIT_BYTES {
                                 return Err(format!(
@@ -1457,10 +1462,7 @@ impl AmsTermApp {
                                     st.size as f64 / 1048576.0
                                 ));
                             }
-                            let bytes = sftp
-                                .read_file(&remote_path, MAX_EDIT_BYTES + 1)
-                                .await
-                                .map_err(|e| e.to_string())?;
+                            let bytes = bytes.map_err(|e| e.to_string())?;
                             if bytes.len() > MAX_EDIT_BYTES {
                                 return Err(format!("{file_name} is too large to edit"));
                             }
