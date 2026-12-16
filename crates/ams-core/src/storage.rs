@@ -582,6 +582,11 @@ impl AppSettings {
         let Some(path) = settings_file_path() else {
             anyhow::bail!("Could not resolve configuration directory");
         };
+        self.save_to_path(&path)
+    }
+
+    /// Atomic write (temp file + rename) so a crash never leaves a half-written file.
+    pub fn save_to_path(&self, path: &Path) -> anyhow::Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -590,6 +595,49 @@ impl AppSettings {
         std::fs::write(&tmp, text)?;
         std::fs::rename(tmp, path)?;
         Ok(())
+    }
+}
+
+/// Saves settings on a background thread so the UI never waits for the disk. Bursts of
+/// changes (mouse-wheel zoom, sliders) collapse into a single write of the latest state.
+pub struct SettingsWriter {
+    path: Option<PathBuf>,
+    delay: std::time::Duration,
+    tx: parking_lot::Mutex<Option<std::sync::mpsc::Sender<AppSettings>>>,
+}
+
+impl SettingsWriter {
+    /// `path = None` uses the default settings file.
+    pub fn new(path: Option<PathBuf>, delay: std::time::Duration) -> Self {
+        Self { path, delay, tx: parking_lot::Mutex::new(None) }
+    }
+
+    pub fn submit(&self, snapshot: AppSettings) {
+        let mut guard = self.tx.lock();
+        let tx = guard.get_or_insert_with(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<AppSettings>();
+            let path = self.path.clone();
+            let delay = self.delay;
+            let _ = std::thread::Builder::new()
+                .name("ams-settings-writer".into())
+                .spawn(move || {
+                    while let Ok(mut latest) = rx.recv() {
+                        std::thread::sleep(delay);
+                        while let Ok(newer) = rx.try_recv() {
+                            latest = newer;
+                        }
+                        let _ = match &path {
+                            Some(p) => latest.save_to_path(p),
+                            None => latest.save_default(),
+                        };
+                    }
+                });
+            tx
+        });
+        if tx.send(snapshot).is_err() {
+            // Writer thread is gone; the next submit starts a new one.
+            *guard = None;
+        }
     }
 }
 
@@ -773,6 +821,27 @@ impl CredentialVault {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_writer_coalesces_bursts_into_latest_state() {
+        let dir = std::env::temp_dir().join(format!("ams-writer-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("settings.toml");
+        let w = SettingsWriter::new(Some(path.clone()), std::time::Duration::from_millis(40));
+        for size in 10..30u32 {
+            let mut s = AppSettings::default();
+            s.font_size = size as f32;
+            w.submit(s);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !path.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let text = std::fs::read_to_string(&path).expect("settings written");
+        assert!(text.contains("font_size = 29"), "latest state wins: {text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn parses_ssh_config_and_skips_wildcards() {

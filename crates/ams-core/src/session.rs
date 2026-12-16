@@ -715,6 +715,7 @@ pub struct SessionManager {
     saved_store: RwLock<SessionStore>,
     snippet_store: RwLock<SnippetStore>,
     settings: RwLock<AppSettings>,
+    settings_writer: crate::storage::SettingsWriter,
     spawner: RwLock<Option<Arc<dyn SessionSpawner>>>,
     permission_mode: RwLock<AgentPermissionMode>,
     agent_events: RwLock<VecDeque<AgentEvent>>,
@@ -733,6 +734,10 @@ impl SessionManager {
             saved_store: RwLock::new(saved_store),
             snippet_store: RwLock::new(SnippetStore::default_seeded()),
             settings: RwLock::new(settings),
+            settings_writer: crate::storage::SettingsWriter::new(
+                None,
+                Duration::from_millis(150),
+            ),
             spawner: RwLock::new(None),
             permission_mode: RwLock::new(AgentPermissionMode::FullAccess),
             agent_events: RwLock::new(VecDeque::with_capacity(200)),
@@ -873,10 +878,18 @@ impl SessionManager {
     }
 
     pub fn update_settings<F: FnOnce(&mut AppSettings)>(&self, f: F) {
-        let mut s = self.settings.write();
-        f(&mut s);
-        let _ = s.save_default();
+        let snapshot = {
+            let mut s = self.settings.write();
+            f(&mut s);
+            s.clone()
+        };
+        self.settings_writer.submit(snapshot);
         self.wakeup_ui();
+    }
+
+    /// Writes the current settings immediately. Call on shutdown so nothing queued is lost.
+    pub fn flush_settings(&self) {
+        let _ = self.settings.read().save_default();
     }
 
     pub fn permission_mode(&self) -> AgentPermissionMode {

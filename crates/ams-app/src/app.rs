@@ -3631,6 +3631,7 @@ impl eframe::App for AmsTermApp {
     }
 
     fn on_exit(&mut self) {
+        self.manager.flush_settings();
         if let Some(cb) = self.on_exit_cb.take() {
             cb();
         }
