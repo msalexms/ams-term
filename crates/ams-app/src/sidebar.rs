@@ -1090,7 +1090,7 @@ fn render_saved_session_row(
     } else if edit_clicked {
         actions.push(AppAction::OpenSessionEditor(Some(item.clone())));
     } else if trash_clicked {
-        actions.push(AppAction::DeleteSavedSession(item.id.clone()));
+        actions.push(AppAction::RequestDeleteSavedSession(item.id.clone()));
     } else if response.clicked() || response.double_clicked() {
         actions.push(AppAction::LaunchSavedSession(item.id.clone()));
     }
@@ -1136,7 +1136,7 @@ fn render_saved_session_row(
         }
         ui.separator();
         if ui.button("Delete").clicked() {
-            actions.push(AppAction::DeleteSavedSession(item.id.clone()));
+            actions.push(AppAction::RequestDeleteSavedSession(item.id.clone()));
             ui.close();
         }
     });

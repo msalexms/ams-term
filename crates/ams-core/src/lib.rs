@@ -19,8 +19,8 @@ pub use session::{
 pub use sftp::{SftpClient, SftpEntry};
 pub use snippets::{SavedSnippet, SnippetStore};
 pub use storage::{
-    AppSettings, AuthMethod, CredentialVault, IconPack, SavedProtocol, SavedSession, SessionStore,
-    ThemeName, import_ssh_config,
+    AppSettings, AuthMethod, CredentialVault, EditorRule, IconPack, SavedProtocol, SavedSession, SessionStore,
+    ThemeName, default_editor_rules, import_ssh_config,
 };
 pub use terminal::{ScreenSnapshot, SearchMatch, TerminalState};
 pub use tunnel::{TunnelController, TunnelInfo};

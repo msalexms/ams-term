@@ -428,6 +428,17 @@ impl AppTheme {
         ]
     }
 
+    /// Stable colour that identifies one SSH session, so its terminal tab and the files
+    /// opened from it can be matched at a glance.
+    pub fn session_color(&self, session_id: &str) -> Color32 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        session_id.hash(&mut h);
+        let bright = self.is_dark_term;
+        let pick = [1usize, 2, 3, 4, 5, 6][(h.finish() % 6) as usize];
+        self.ansi[if bright { pick + 8 } else { pick }]
+    }
+
     /// Readable ink for text/icons painted on top of an accent-filled surface.
     pub fn on_accent(&self) -> Color32 {
         let a = self.accent;

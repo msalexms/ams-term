@@ -1,0 +1,1435 @@
+//! Built-in code editor: tabs, syntax highlighting, find/replace, per-extension settings.
+
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+use ams_core::{AppSettings, EditorRule};
+use egui::text::{CCursor, CCursorRange, LayoutJob};
+use egui::text_edit::TextEditState;
+use egui::{
+    Align, Color32, CornerRadius, CursorIcon, FontId, Id, Key, Modifiers, Pos2, Rect, RichText,
+    Sense, Stroke, StrokeKind, Ui, Vec2,
+};
+
+use crate::actions::AppAction;
+use crate::pixel_icons::{PixelIcon, PixelIconAtlas};
+use crate::syntax::{self, LANGS, Lang, Palette};
+use crate::theme::AppTheme;
+
+pub const MAX_EDIT_BYTES: usize = 4 * 1024 * 1024;
+const HIGHLIGHT_LIMIT: usize = 1_500_000;
+const HEADER_H: f32 = 40.0;
+const STATUS_H: f32 = 28.0;
+const FIND_H: f32 = 40.0;
+
+struct HlCache {
+    key: u64,
+    job: Arc<LayoutJob>,
+}
+
+pub struct EditorDoc {
+    pub id: u64,
+    pub session_id: String,
+    /// Where the file lives, as the user knows it (session name, or "This PC").
+    pub origin: String,
+    /// `user@host:port` for remote files, empty for local ones.
+    pub origin_detail: String,
+    pub path: String,
+    pub name: String,
+    pub content: String,
+    saved_hash: u64,
+    pub dirty: bool,
+    pub saving: bool,
+    pub read_only: bool,
+    pub crlf: bool,
+    pub size_bytes: usize,
+    hl: Option<HlCache>,
+    syn: Option<syntax::SyntectCache>,
+    pending_sel: Option<(usize, usize)>,
+    scroll_to_sel: bool,
+    want_focus: bool,
+}
+
+#[derive(Default)]
+pub struct FindState {
+    pub open: bool,
+    pub replace_open: bool,
+    pub query: String,
+    pub replace: String,
+    pub case_sensitive: bool,
+    pub focus: bool,
+    pub goto_open: bool,
+    pub goto: String,
+    pub message: Option<String>,
+}
+
+#[derive(Default)]
+pub struct EditorState {
+    pub docs: Vec<EditorDoc>,
+    pub active: usize,
+    pub visible: bool,
+    pub find: FindState,
+    pub confirm_close: Option<u64>,
+    /// Set by the app each frame: editor is shown next to the terminal / a terminal exists.
+    pub split: bool,
+    pub can_split: bool,
+    next_id: u64,
+}
+
+fn hash_str(s: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
+impl EditorState {
+    pub fn is_active(&self) -> bool {
+        self.visible && !self.docs.is_empty()
+    }
+
+    pub fn doc_mut(&mut self, id: u64) -> Option<&mut EditorDoc> {
+        self.docs.iter_mut().find(|d| d.id == id)
+    }
+
+    /// Opens (or focuses) a remote file. Returns a user-facing note for read-only / odd files.
+    pub fn open_remote(
+        &mut self,
+        session_id: String,
+        origin: (String, String),
+        path: String,
+        name: String,
+        bytes: Vec<u8>,
+    ) -> Option<String> {
+        if let Some(idx) = self
+            .docs
+            .iter()
+            .position(|d| d.session_id == session_id && d.path == path)
+        {
+            self.active = idx;
+            self.visible = true;
+            return None;
+        }
+        let size_bytes = bytes.len();
+        let (mut text, read_only, note) = match String::from_utf8(bytes) {
+            Ok(s) => (s, false, None),
+            Err(e) => (
+                String::from_utf8_lossy(e.as_bytes()).into_owned(),
+                true,
+                Some(format!("{name} is not valid UTF-8 — opened read-only")),
+            ),
+        };
+        let crlf = text.contains("\r\n");
+        if crlf {
+            text = text.replace("\r\n", "\n");
+        }
+        self.next_id += 1;
+        let doc = EditorDoc {
+            id: self.next_id,
+            session_id,
+            origin: origin.0,
+            origin_detail: origin.1,
+            path,
+            name,
+            saved_hash: hash_str(&text),
+            content: text,
+            dirty: false,
+            saving: false,
+            read_only,
+            crlf,
+            size_bytes,
+            hl: None,
+            syn: None,
+            pending_sel: None,
+            scroll_to_sel: false,
+            want_focus: true,
+        };
+        self.docs.push(doc);
+        self.active = self.docs.len() - 1;
+        self.visible = true;
+        note
+    }
+
+    pub fn close_doc(&mut self, id: u64) {
+        if let Some(idx) = self.docs.iter().position(|d| d.id == id) {
+            self.docs.remove(idx);
+            if self.active >= self.docs.len() {
+                self.active = self.docs.len().saturating_sub(1);
+            } else if idx < self.active {
+                self.active -= 1;
+            }
+        }
+        if self.docs.is_empty() {
+            self.visible = false;
+        }
+        self.confirm_close = None;
+    }
+
+    pub fn mark_saved(&mut self, id: u64, saved_content_hash: u64) {
+        if let Some(d) = self.doc_mut(id) {
+            d.saving = false;
+            d.saved_hash = saved_content_hash;
+            d.dirty = hash_str(&d.content) != d.saved_hash;
+        }
+    }
+}
+
+/// Applies the extension's save-time rules and returns `(bytes_to_write, content_hash)`.
+pub fn prepare_save(doc: &mut EditorDoc, rule: &EditorRule) -> (Vec<u8>, u64) {
+    if rule.trim_trailing_ws {
+        let trimmed: Vec<&str> = doc.content.split('\n').map(|l| l.trim_end_matches([' ', '\t'])).collect();
+        let joined = trimmed.join("\n");
+        if joined != doc.content {
+            doc.content = joined;
+        }
+    }
+    if rule.final_newline && !doc.content.is_empty() && !doc.content.ends_with('\n') {
+        doc.content.push('\n');
+    }
+    let hash = hash_str(&doc.content);
+    let out = if doc.crlf {
+        doc.content.replace('\n', "\r\n")
+    } else {
+        doc.content.clone()
+    };
+    (out.into_bytes(), hash)
+}
+
+pub fn rule_key(file_name: &str) -> String {
+    let lower = file_name.to_lowercase();
+    match lower.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => ext.to_string(),
+        _ => lower.trim_start_matches('.').to_string(),
+    }
+}
+
+// ───────────────────────── text helpers (byte offsets) ─────────────────────────
+
+fn byte_of(s: &str, ci: usize) -> usize {
+    s.char_indices().nth(ci).map(|(b, _)| b).unwrap_or(s.len())
+}
+fn char_of(s: &str, bi: usize) -> usize {
+    s[..bi.min(s.len())].chars().count()
+}
+fn line_start(s: &str, bi: usize) -> usize {
+    s[..bi].rfind('\n').map(|p| p + 1).unwrap_or(0)
+}
+fn line_end(s: &str, bi: usize) -> usize {
+    s[bi..].find('\n').map(|p| bi + p).unwrap_or(s.len())
+}
+
+/// Byte range covering every line touched by the selection `[a, b]`.
+fn block_of(s: &str, a: usize, b: usize) -> (usize, usize) {
+    let end_ref = if b > a && s[..b].ends_with('\n') { b - 1 } else { b };
+    (line_start(s, a), line_end(s, end_ref))
+}
+
+#[derive(Clone, Copy)]
+enum Op {
+    Indent,
+    Outdent,
+    Newline,
+    ToggleComment,
+    Duplicate,
+    DeleteLine,
+    MoveUp,
+    MoveDown,
+}
+
+fn apply_op(
+    content: &mut String,
+    op: Op,
+    sel: (usize, usize),
+    rule: &EditorRule,
+    comment: Option<&str>,
+) -> Option<(usize, usize)> {
+    let (a, b) = (sel.0.min(sel.1), sel.0.max(sel.1));
+    let tw = rule.tab_width.clamp(1, 16) as usize;
+    let unit = if rule.use_spaces { " ".repeat(tw) } else { "\t".to_string() };
+    match op {
+        Op::Indent => {
+            if a == b {
+                let col = char_of(content, a) - char_of(content, line_start(content, a));
+                let ins = if rule.use_spaces { " ".repeat(tw - col % tw) } else { "\t".to_string() };
+                content.insert_str(a, &ins);
+                Some((a + ins.len(), a + ins.len()))
+            } else {
+                let (bs, be) = block_of(content, a, b);
+                let new: String = content[bs..be]
+                    .split('\n')
+                    .map(|l| if l.is_empty() { String::new() } else { format!("{unit}{l}") })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let len = new.len();
+                content.replace_range(bs..be, &new);
+                Some((bs, bs + len))
+            }
+        }
+        Op::Outdent => {
+            let (bs, be) = block_of(content, a, b);
+            let new: String = content[bs..be]
+                .split('\n')
+                .map(|l| {
+                    if let Some(r) = l.strip_prefix('\t') {
+                        r.to_string()
+                    } else {
+                        let n = l.chars().take(tw).take_while(|c| *c == ' ').count();
+                        l[n..].to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let len = new.len();
+            content.replace_range(bs..be, &new);
+            if a == b {
+                let p = (bs + len).min(content.len());
+                let ls = line_start(content, p.min(a));
+                let _ = ls;
+                Some((p.min(line_end(content, bs)), p.min(line_end(content, bs))))
+            } else {
+                Some((bs, bs + len))
+            }
+        }
+        Op::Newline => {
+            let ls = line_start(content, a);
+            let indent: String = if rule.auto_indent {
+                content[ls..a].chars().take_while(|c| *c == ' ' || *c == '\t').collect()
+            } else {
+                String::new()
+            };
+            let before = content[..a].chars().next_back();
+            let after = content[b..].chars().next();
+            let opens = rule.auto_indent && matches!(before, Some('{') | Some('[') | Some('(') | Some(':'));
+            let mut ins = String::from("\n");
+            ins.push_str(&indent);
+            let mut caret = 0;
+            if opens {
+                ins.push_str(&unit);
+                caret = ins.len();
+                if matches!((before, after), (Some('{'), Some('}')) | (Some('['), Some(']')) | (Some('('), Some(')'))) {
+                    ins.push('\n');
+                    ins.push_str(&indent);
+                }
+            } else {
+                caret = caret.max(ins.len());
+            }
+            content.replace_range(a..b, &ins);
+            Some((a + caret, a + caret))
+        }
+        Op::ToggleComment => {
+            let prefix = comment?;
+            let (bs, be) = block_of(content, a, b);
+            let lines: Vec<&str> = content[bs..be].split('\n').collect();
+            let all = lines
+                .iter()
+                .filter(|l| !l.trim().is_empty())
+                .all(|l| l.trim_start().starts_with(prefix));
+            let min_indent = lines
+                .iter()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| l.len() - l.trim_start().len())
+                .min()
+                .unwrap_or(0);
+            let new: String = lines
+                .iter()
+                .map(|l| {
+                    if l.trim().is_empty() {
+                        l.to_string()
+                    } else if all {
+                        let ind = l.len() - l.trim_start().len();
+                        let rest = &l[ind..][prefix.len()..];
+                        let rest = rest.strip_prefix(' ').unwrap_or(rest);
+                        format!("{}{}", &l[..ind], rest)
+                    } else {
+                        format!("{}{} {}", &l[..min_indent], prefix, &l[min_indent..])
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let len = new.len();
+            content.replace_range(bs..be, &new);
+            Some((bs, bs + len))
+        }
+        Op::Duplicate => {
+            let (bs, be) = block_of(content, a, b);
+            let block = content[bs..be].to_string();
+            content.insert_str(be, &format!("\n{block}"));
+            Some((a + block.len() + 1, b + block.len() + 1))
+        }
+        Op::DeleteLine => {
+            let (bs, be) = block_of(content, a, b);
+            if be < content.len() {
+                content.replace_range(bs..be + 1, "");
+                Some((bs, bs))
+            } else if bs > 0 {
+                content.replace_range(bs - 1..be, "");
+                Some((bs - 1, bs - 1))
+            } else {
+                content.clear();
+                Some((0, 0))
+            }
+        }
+        Op::MoveUp => {
+            let (bs, be) = block_of(content, a, b);
+            if bs == 0 {
+                return None;
+            }
+            let ps = line_start(content, bs - 1);
+            let prev = content[ps..bs - 1].to_string();
+            let block = content[bs..be].to_string();
+            content.replace_range(ps..be, &format!("{block}\n{prev}"));
+            let shift = prev.len() + 1;
+            Some((a - shift, b - shift))
+        }
+        Op::MoveDown => {
+            let (bs, be) = block_of(content, a, b);
+            if be >= content.len() {
+                return None;
+            }
+            let ne = line_end(content, be + 1);
+            let next = content[be + 1..ne].to_string();
+            let block = content[bs..be].to_string();
+            content.replace_range(bs..ne, &format!("{next}\n{block}"));
+            let shift = next.len() + 1;
+            Some((a + shift, b + shift))
+        }
+    }
+}
+
+fn find_in(content: &str, query: &str, from: usize, case: bool, forward: bool) -> Option<(usize, usize)> {
+    if query.is_empty() {
+        return None;
+    }
+    let (hay, needle) = if case {
+        (std::borrow::Cow::Borrowed(content), std::borrow::Cow::Borrowed(query))
+    } else {
+        (
+            std::borrow::Cow::Owned(content.to_ascii_lowercase()),
+            std::borrow::Cow::Owned(query.to_ascii_lowercase()),
+        )
+    };
+    let from = from.min(hay.len());
+    let hit = if forward {
+        let from = (from..=hay.len()).find(|i| hay.is_char_boundary(*i)).unwrap_or(hay.len());
+        hay[from..]
+            .find(needle.as_ref())
+            .map(|p| p + from)
+            .or_else(|| hay.find(needle.as_ref()))
+    } else {
+        let to = (0..=from).rev().find(|i| hay.is_char_boundary(*i)).unwrap_or(0);
+        hay[..to].rfind(needle.as_ref()).or_else(|| hay.rfind(needle.as_ref()))
+    };
+    hit.map(|p| (p, p + query.len()))
+}
+
+fn count_matches(content: &str, query: &str, case: bool) -> usize {
+    if query.is_empty() {
+        return 0;
+    }
+    if case {
+        content.matches(query).count()
+    } else {
+        content.to_ascii_lowercase().matches(&query.to_ascii_lowercase()).count()
+    }
+}
+
+fn replace_all(content: &str, query: &str, with: &str, case: bool) -> (String, usize) {
+    if query.is_empty() {
+        return (content.to_string(), 0);
+    }
+    let hay = if case { content.to_string() } else { content.to_ascii_lowercase() };
+    let needle = if case { query.to_string() } else { query.to_ascii_lowercase() };
+    let mut out = String::with_capacity(content.len());
+    let mut last = 0;
+    let mut n = 0;
+    let mut from = 0;
+    while let Some(p) = hay[from..].find(&needle) {
+        let s = from + p;
+        out.push_str(&content[last..s]);
+        out.push_str(with);
+        last = s + needle.len();
+        from = last;
+        n += 1;
+    }
+    out.push_str(&content[last..]);
+    (out, n)
+}
+
+// ───────────────────────────────── UI ─────────────────────────────────
+
+/// Colour of a file's origin: the owning SSH session's colour, muted for local files.
+fn origin_color(theme: &AppTheme, d: &EditorDoc) -> Color32 {
+    if d.session_id.is_empty() {
+        theme.fg_muted
+    } else {
+        theme.session_color(&d.session_id)
+    }
+}
+
+fn origin_short(d: &EditorDoc) -> String {
+    let name = if d.session_id.is_empty() { "local" } else { d.origin.as_str() };
+    if name.chars().count() > 14 {
+        format!("{}…", name.chars().take(13).collect::<String>())
+    } else {
+        name.to_string()
+    }
+}
+
+fn alpha(c: Color32, a: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (255.0 * a.clamp(0.0, 1.0)) as u8)
+}
+
+fn text_button(ui: &mut Ui, label: &str, primary: bool, enabled: bool, theme: &AppTheme) -> bool {
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        FontId::proportional(12.0),
+        theme.fg_primary,
+    );
+    let size = Vec2::new(galley.size().x + 22.0, 26.0);
+    let (rect, resp) = ui.allocate_exact_size(
+        size,
+        if enabled { Sense::click() } else { Sense::hover() },
+    );
+    let hovered = resp.hovered() && enabled;
+    let (fill, ink) = if primary && enabled {
+        (
+            if hovered { theme.accent.gamma_multiply(0.9) } else { theme.accent },
+            theme.on_accent(),
+        )
+    } else {
+        (
+            if hovered { alpha(theme.fg_primary, 0.10) } else { alpha(theme.fg_primary, 0.05) },
+            if enabled { theme.fg_primary } else { theme.fg_muted.gamma_multiply(0.6) },
+        )
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+    ui.painter().galley_with_override_text_color(
+        Pos2::new(rect.center().x - galley.size().x * 0.5, rect.center().y - galley.size().y * 0.5),
+        galley,
+        ink,
+    );
+    resp.on_hover_cursor(if enabled { CursorIcon::PointingHand } else { CursorIcon::Default })
+        .clicked()
+        && enabled
+}
+
+fn chip(ui: &mut Ui, label: &str, theme: &AppTheme) -> egui::Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::proportional(11.0), theme.fg_muted);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(galley.size().x + 16.0, 20.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, CornerRadius::same(6), alpha(theme.fg_primary, 0.08));
+    }
+    let col = if resp.hovered() { theme.fg_primary } else { theme.fg_muted };
+    ui.painter().galley_with_override_text_color(
+        Pos2::new(rect.left() + 8.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        col,
+    );
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn key_id(doc_id: u64) -> Id {
+    Id::unique(("ams_editor_text", doc_id))
+}
+
+/// Renders the editor card filling `ui`'s available rect.
+pub fn render_editor(
+    ui: &mut Ui,
+    ed: &mut EditorState,
+    theme: &AppTheme,
+    settings: &AppSettings,
+    atlas: &PixelIconAtlas,
+    allow_keys: bool,
+    actions: &mut Vec<AppAction>,
+) {
+    if ed.docs.is_empty() {
+        return;
+    }
+    ed.active = ed.active.min(ed.docs.len() - 1);
+    let rect = ui.available_rect_before_wrap();
+    ui.allocate_rect(rect, Sense::hover());
+    let painter = ui.painter().clone();
+    painter.rect_filled(rect, CornerRadius::same(14), theme.bg_terminal);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(14),
+        Stroke::new(1.0, theme.border),
+        StrokeKind::Inside,
+    );
+
+    let ctx = ui.ctx().clone();
+    // Ctrl + wheel / pinch zooms the editor text (a gentle step per wheel notch).
+    if ctx.rect_contains_pointer(ui.layer_id(), rect) {
+        let steps = crate::terminal_widget::zoom_steps(&ctx);
+        if steps != 0 {
+            actions.push(AppAction::AdjustEditorFontSize(steps as f32));
+        }
+    }
+    let active_id = ed.docs[ed.active].id;
+    let te_id = key_id(active_id);
+    let file_name = ed.docs[ed.active].name.clone();
+    let rule = settings.editor_rule_for(&file_name);
+    let lang = syntax::detect(&file_name, &rule.syntax, &ed.docs[ed.active].content);
+
+    // ── Shortcuts (consumed before the text widget sees them) ──
+    let mut do_save = false;
+    let mut hide = false;
+    if allow_keys {
+    ctx.input_mut(|i| {
+        if i.consume_key(Modifiers::COMMAND, Key::S) {
+            do_save = true;
+        }
+        if i.consume_key(Modifiers::COMMAND, Key::F) {
+            ed.find.open = true;
+            ed.find.focus = true;
+        }
+        if i.consume_key(Modifiers::COMMAND, Key::H) {
+            ed.find.open = true;
+            ed.find.replace_open = true;
+            ed.find.focus = true;
+        }
+        if i.consume_key(Modifiers::COMMAND, Key::G) {
+            ed.find.goto_open = true;
+            ed.find.focus = true;
+        }
+        if i.consume_key(Modifiers::COMMAND, Key::W) {
+            let d = &ed.docs[ed.active];
+            if d.dirty {
+                ed.confirm_close = Some(d.id);
+            } else {
+                actions.push(AppAction::EditorClose(d.id));
+            }
+        }
+        if i.consume_key(Modifiers::CTRL, Key::Tab) || i.consume_key(Modifiers::COMMAND, Key::PageDown) {
+            ed.active = (ed.active + 1) % ed.docs.len();
+        }
+        if i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab) || i.consume_key(Modifiers::COMMAND, Key::PageUp) {
+            ed.active = (ed.active + ed.docs.len() - 1) % ed.docs.len();
+        }
+        if i.consume_key(Modifiers::NONE, Key::Escape) {
+            if ed.find.open || ed.find.goto_open {
+                ed.find.open = false;
+                ed.find.goto_open = false;
+                ed.find.replace_open = false;
+                ed.want_text_focus();
+            } else {
+                hide = true;
+            }
+        }
+    });
+    }
+    if do_save {
+        actions.push(AppAction::EditorSave(active_id));
+    }
+    if hide {
+        actions.push(AppAction::EditorHide);
+    }
+
+    // ── Layout rects ──
+    let inner = rect.shrink(1.0);
+    let header = Rect::from_min_size(inner.min, Vec2::new(inner.width(), HEADER_H));
+    let mut y = header.bottom();
+    let bar_h = if ed.confirm_close.is_some() || ed.find.open || ed.find.goto_open { FIND_H } else { 0.0 };
+    let bar = Rect::from_min_size(Pos2::new(inner.left(), y), Vec2::new(inner.width(), bar_h));
+    y += bar_h;
+    let status = Rect::from_min_max(Pos2::new(inner.left(), inner.bottom() - STATUS_H), inner.max);
+    let body = Rect::from_min_max(Pos2::new(inner.left(), y), Pos2::new(inner.right(), status.top()));
+
+    painter.line_segment(
+        [Pos2::new(inner.left(), header.bottom() - 0.5), Pos2::new(inner.right(), header.bottom() - 0.5)],
+        Stroke::new(1.0, theme.border),
+    );
+    painter.line_segment(
+        [Pos2::new(inner.left(), status.top() + 0.5), Pos2::new(inner.right(), status.top() + 0.5)],
+        Stroke::new(1.0, theme.border),
+    );
+
+    // ── Header: document tabs + actions ──
+    ui.scope_builder(egui::UiBuilder::new().max_rect(header.shrink2(Vec2::new(10.0, 0.0))), |ui| {
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let actions_w = if ed.can_split { 372.0 } else { 250.0 };
+            let tabs_w = (ui.available_width() - actions_w).max(120.0);
+            egui::ScrollArea::horizontal()
+                .id_salt("ams_editor_tabs")
+                .max_width(tabs_w)
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let mut switch_to = None;
+                        let mut rects: Vec<Rect> = Vec::new();
+                        let mut drag_from: Option<usize> = None;
+                        let mut dropped: Option<usize> = None;
+                        for (idx, d) in ed.docs.iter().enumerate() {
+                            let is_active = idx == ed.active;
+                            let galley = ui.painter().layout_no_wrap(
+                                d.name.clone(),
+                                FontId::proportional(12.5),
+                                if is_active { theme.fg_primary } else { theme.fg_muted },
+                            );
+                            let ocol = origin_color(theme, d);
+                            let pill = ui.painter().layout_no_wrap(
+                                origin_short(d),
+                                FontId::proportional(10.5),
+                                ocol,
+                            );
+                            let w = galley.size().x + pill.size().x + 70.0;
+                            let (r, resp) =
+                                ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click_and_drag());
+                            rects.push(r);
+                            if resp.drag_started() {
+                                switch_to = Some(idx);
+                            }
+                            if resp.dragged() {
+                                drag_from = Some(idx);
+                            }
+                            if resp.drag_stopped() {
+                                dropped = Some(idx);
+                            }
+                            let p = ui.painter();
+                            if is_active {
+                                p.rect_filled(r, CornerRadius::same(8), alpha(theme.fg_primary, 0.09));
+                            } else if resp.hovered() {
+                                p.rect_filled(r, CornerRadius::same(8), alpha(theme.fg_primary, 0.05));
+                            }
+                            atlas.paint_colored(
+                                p,
+                                PixelIcon::FileCode,
+                                Rect::from_center_size(Pos2::new(r.left() + 16.0, r.center().y), Vec2::splat(14.0)),
+                                if is_active { theme.fg_primary } else { theme.fg_muted },
+                            );
+                            let galley_w = galley.size().x;
+                            p.galley_with_override_text_color(
+                                Pos2::new(r.left() + 30.0, r.center().y - galley.size().y * 0.5),
+                                galley,
+                                if is_active { theme.fg_primary } else { theme.fg_muted },
+                            );
+                            let name_right = r.left() + 30.0 + galley_w;
+                            p.galley_with_override_text_color(
+                                Pos2::new(name_right + 8.0, r.center().y - pill.size().y * 0.5 + 0.5),
+                                pill,
+                                ocol,
+                            );
+                            p.rect_filled(
+                                Rect::from_min_max(
+                                    Pos2::new(r.left() + 9.0, r.bottom() - 2.5),
+                                    Pos2::new(r.right() - 9.0, r.bottom() - 0.5),
+                                ),
+                                CornerRadius::same(1),
+                                alpha(ocol, if is_active { 0.95 } else { 0.4 }),
+                            );
+                            let close_rect = Rect::from_center_size(
+                                Pos2::new(r.right() - 14.0, r.center().y),
+                                Vec2::splat(18.0),
+                            );
+                            let close_hover = ui.rect_contains_pointer(close_rect);
+                            if d.dirty && !close_hover {
+                                p.circle_filled(close_rect.center(), 3.5, theme.status_warn);
+                            } else if is_active || resp.hovered() || close_hover {
+                                if close_hover {
+                                    p.rect_filled(close_rect, CornerRadius::same(5), alpha(theme.fg_primary, 0.12));
+                                }
+                                atlas.paint_colored(p, PixelIcon::Close, close_rect.shrink(4.0), theme.fg_muted);
+                            }
+                            if resp.clicked() {
+                                if close_hover {
+                                    if d.dirty {
+                                        ed.confirm_close = Some(d.id);
+                                    } else {
+                                        actions.push(AppAction::EditorClose(d.id));
+                                    }
+                                } else {
+                                    switch_to = Some(idx);
+                                }
+                            } else if resp.middle_clicked() {
+                                if d.dirty {
+                                    ed.confirm_close = Some(d.id);
+                                } else {
+                                    actions.push(AppAction::EditorClose(d.id));
+                                }
+                            }
+                            let where_ = if d.session_id.is_empty() {
+                                "On this PC".to_string()
+                            } else {
+                                format!("On {} ({})", d.origin, d.origin_detail)
+                            };
+                            resp.on_hover_text(format!(
+                                "{where_}\n{}\nCtrl+S save · Ctrl+W close",
+                                d.path
+                            ));
+                        }
+                        if let Some(i) = switch_to {
+                            ed.active = i;
+                            ed.docs[i].want_focus = true;
+                        }
+                        // Drag a tab to reorder: show where it will land, move it on release.
+                        if let (Some(_), Some(pos)) = (drag_from.or(dropped), ui.input(|i| i.pointer.interact_pos()))
+                            && let (Some(first), Some(last)) = (rects.first(), rects.last())
+                        {
+                            let target = rects.iter().position(|r| pos.x < r.center().x).unwrap_or(rects.len());
+                            if drag_from.is_some() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                                let x = if target < rects.len() { rects[target].left() - 2.0 } else { last.right() + 2.0 };
+                                ui.painter().rect_filled(
+                                    Rect::from_min_max(Pos2::new(x - 1.0, first.top() + 2.0), Pos2::new(x + 1.0, first.bottom() - 2.0)),
+                                    CornerRadius::same(1),
+                                    theme.accent,
+                                );
+                            } else if let Some(from) = dropped {
+                                let to = if target > from { target - 1 } else { target };
+                                if to != from && from < ed.docs.len() {
+                                    let active_id = ed.docs[ed.active].id;
+                                    let doc = ed.docs.remove(from);
+                                    ed.docs.insert(to.min(ed.docs.len()), doc);
+                                    ed.active = ed.docs.iter().position(|d| d.id == active_id).unwrap_or(0);
+                                }
+                            }
+                        }
+                    });
+                });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if text_button(ui, "Terminal  Esc", false, true, theme) {
+                    actions.push(AppAction::EditorHide);
+                }
+                let d = &ed.docs[ed.active];
+                let label = if d.saving { "Saving…" } else { "Save  Ctrl+S" };
+                if text_button(ui, label, true, d.dirty && !d.saving && !d.read_only, theme) {
+                    actions.push(AppAction::EditorSave(d.id));
+                }
+                if text_button(ui, "Find", false, true, theme) {
+                    ed.find.open = true;
+                    ed.find.focus = true;
+                }
+                if ed.can_split
+                    && text_button(
+                        ui,
+                        if ed.split { "Full width  F7" } else { "Side by side  F7" },
+                        false,
+                        true,
+                        theme,
+                    )
+                {
+                    actions.push(AppAction::EditorToggleSplit);
+                }
+            });
+        });
+    });
+
+    // ── Confirm-close / find / goto bar ──
+    if bar_h > 0.0 {
+        painter.rect_filled(bar, CornerRadius::ZERO, alpha(theme.fg_primary, 0.035));
+        painter.line_segment(
+            [Pos2::new(bar.left(), bar.bottom() - 0.5), Pos2::new(bar.right(), bar.bottom() - 0.5)],
+            Stroke::new(1.0, theme.border),
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(bar.shrink2(Vec2::new(14.0, 0.0))), |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if let Some(cid) = ed.confirm_close {
+                    let name = ed.docs.iter().find(|d| d.id == cid).map(|d| d.name.clone()).unwrap_or_default();
+                    ui.label(RichText::new(format!("Save changes to {name}?")).size(12.5).color(theme.fg_primary));
+                    if text_button(ui, "Save & close", true, true, theme) {
+                        actions.push(AppAction::EditorSave(cid));
+                        actions.push(AppAction::EditorCloseAfterSave(cid));
+                        ed.confirm_close = None;
+                    }
+                    if text_button(ui, "Discard", false, true, theme) {
+                        actions.push(AppAction::EditorClose(cid));
+                    }
+                    if text_button(ui, "Cancel", false, true, theme) {
+                        ed.confirm_close = None;
+                    }
+                } else if ed.find.goto_open {
+                    ui.label(RichText::new("Go to line").size(12.0).color(theme.fg_muted));
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut ed.find.goto)
+                            .desired_width(90.0)
+                            .font(FontId::monospace(12.5)),
+                    );
+                    if ed.find.focus {
+                        r.request_focus();
+                        ed.find.focus = false;
+                    }
+                    if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        if let Ok(n) = ed.find.goto.trim().parse::<usize>() {
+                            let d = &mut ed.docs[ed.active];
+                            let mut off = 0;
+                            for (i, l) in d.content.split_inclusive('\n').enumerate() {
+                                if i + 1 >= n {
+                                    break;
+                                }
+                                off += l.len();
+                            }
+                            d.pending_sel = Some((off.min(d.content.len()), off.min(d.content.len())));
+                            d.scroll_to_sel = true;
+                            d.want_focus = true;
+                        }
+                        ed.find.goto_open = false;
+                    }
+                } else if ed.find.open {
+                    let enter_pressed;
+                    let mut next = false;
+                    let mut prev = false;
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut ed.find.query)
+                            .hint_text("Find")
+                            .desired_width(220.0)
+                            .font(FontId::monospace(12.5)),
+                    );
+                    if ed.find.focus {
+                        r.request_focus();
+                        ed.find.focus = false;
+                    }
+                    enter_pressed = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if enter_pressed {
+                        if ui.input(|i| i.modifiers.shift) {
+                            prev = true;
+                        } else {
+                            next = true;
+                        }
+                        r.request_focus();
+                    }
+                    let total = count_matches(&ed.docs[ed.active].content, &ed.find.query, ed.find.case_sensitive);
+                    let label = if ed.find.query.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{total} match{}", if total == 1 { "" } else { "es" })
+                    };
+                    ui.label(RichText::new(label).size(11.5).color(theme.fg_muted));
+                    if chip(ui, if ed.find.case_sensitive { "Aa ✓" } else { "Aa" }, theme).clicked() {
+                        ed.find.case_sensitive = !ed.find.case_sensitive;
+                    }
+                    if chip(ui, "↑", theme).clicked() {
+                        prev = true;
+                    }
+                    if chip(ui, "↓", theme).clicked() {
+                        next = true;
+                    }
+                    if chip(ui, if ed.find.replace_open { "Replace ▾" } else { "Replace ▸" }, theme).clicked() {
+                        ed.find.replace_open = !ed.find.replace_open;
+                    }
+                    let q = ed.find.query.clone();
+                    let cs = ed.find.case_sensitive;
+                    if next || prev {
+                        let d = &mut ed.docs[ed.active];
+                        let from = d.pending_sel.map(|s| s.1).unwrap_or_else(|| {
+                            TextEditState::load(&ctx, key_id(d.id))
+                                .and_then(|s| s.cursor.char_range())
+                                .map(|r| {
+                                    let [lo, hi] = r.sorted_cursors();
+                                    byte_of(&d.content, if next { hi.index.0 } else { lo.index.0 })
+                                })
+                                .unwrap_or(0)
+                        });
+                        let from = if prev { from.saturating_sub(1) } else { from };
+                        if let Some((s, e)) = find_in(&d.content, &q, from, cs, next) {
+                            d.pending_sel = Some((s, e));
+                            d.scroll_to_sel = true;
+                            ed.find.message = None;
+                        } else {
+                            ed.find.message = Some("No matches".to_string());
+                        }
+                    }
+                    if ed.find.replace_open {
+                        ui.add_space(8.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut ed.find.replace)
+                                .hint_text("Replace with")
+                                .desired_width(180.0)
+                                .font(FontId::monospace(12.5)),
+                        );
+                        let read_only = ed.docs[ed.active].read_only;
+                        if text_button(ui, "Replace all", false, !read_only && !q.is_empty(), theme) {
+                            let rep = ed.find.replace.clone();
+                            let d = &mut ed.docs[ed.active];
+                            let (new, n) = replace_all(&d.content, &q, &rep, cs);
+                            if n > 0 {
+                                d.content = new;
+                                d.dirty = hash_str(&d.content) != d.saved_hash;
+                                d.hl = None;
+                            }
+                            ed.find.message = Some(format!("Replaced {n}"));
+                        }
+                    }
+                    if let Some(m) = &ed.find.message {
+                        ui.label(RichText::new(m).size(11.5).color(theme.fg_muted));
+                    }
+                }
+            });
+        });
+    }
+
+    // ── Body ──
+    let font_size = settings.editor_font_size.clamp(9.0, 28.0);
+    let font = FontId::monospace(font_size);
+    let (row_h, cell_w) = ctx.fonts_mut(|f| (f.row_height(&font), f.glyph_width(&font, '0')));
+    let pal = Palette::from_theme(theme);
+    let theme_key = theme.kind as u8 as u64;
+    let line_count = ed.docs[ed.active].content.bytes().filter(|b| *b == b'\n').count() + 1;
+    let digits = line_count.to_string().len().max(3);
+    let gutter_w = if settings.editor_line_numbers { digits as f32 * cell_w + 26.0 } else { 10.0 };
+
+    let (focused_edit, dirty_now);
+    {
+        let doc = &mut ed.docs[ed.active];
+
+        // Key operations (Tab, Enter, comment, duplicate, …) while the text widget has focus.
+        if ctx.memory(|m| m.has_focus(te_id)) && !doc.read_only {
+            let mut op: Option<Op> = None;
+            ctx.input_mut(|i| {
+                if i.consume_key(Modifiers::SHIFT, Key::Tab) {
+                    op = Some(Op::Outdent);
+                } else if i.consume_key(Modifiers::NONE, Key::Tab) {
+                    op = Some(Op::Indent);
+                } else if rule.auto_indent && i.consume_key(Modifiers::NONE, Key::Enter) {
+                    op = Some(Op::Newline);
+                } else if i.consume_key(Modifiers::COMMAND, Key::Slash) {
+                    op = Some(Op::ToggleComment);
+                } else if i.consume_key(Modifiers::COMMAND, Key::D) {
+                    op = Some(Op::Duplicate);
+                } else if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::K) {
+                    op = Some(Op::DeleteLine);
+                } else if i.consume_key(Modifiers::ALT, Key::ArrowUp) {
+                    op = Some(Op::MoveUp);
+                } else if i.consume_key(Modifiers::ALT, Key::ArrowDown) {
+                    op = Some(Op::MoveDown);
+                }
+            });
+            if let Some(op) = op {
+                let mut st = TextEditState::load(&ctx, te_id).unwrap_or_default();
+                let (a, b) = st
+                    .cursor
+                    .char_range()
+                    .map(|r| {
+                        let [lo, hi] = r.sorted_cursors();
+                        (byte_of(&doc.content, lo.index.0), byte_of(&doc.content, hi.index.0))
+                    })
+                    .unwrap_or((0, 0));
+                if let Some((na, nb)) = apply_op(&mut doc.content, op, (a, b), &rule, lang.line_comment.first().copied()) {
+                    let (ca, cb) = (char_of(&doc.content, na.min(doc.content.len())), char_of(&doc.content, nb.min(doc.content.len())));
+                    st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(ca), CCursor::new(cb))));
+                    st.store(&ctx, te_id);
+                    doc.dirty = hash_str(&doc.content) != doc.saved_hash;
+                    doc.scroll_to_sel = true;
+                    doc.hl = None;
+                }
+            }
+        }
+        if let Some((a, b)) = doc.pending_sel.take() {
+            let a = a.min(doc.content.len());
+            let b = b.min(doc.content.len());
+            let (ca, cb) = (char_of(&doc.content, a), char_of(&doc.content, b));
+            let mut st = TextEditState::load(&ctx, te_id).unwrap_or_default();
+            st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(ca), CCursor::new(cb))));
+            st.store(&ctx, te_id);
+            doc.want_focus = !(ed.find.open || ed.find.goto_open) || doc.want_focus;
+            doc.scroll_to_sel = true;
+        }
+
+        let wrap = rule.word_wrap && doc.content.len() < HIGHLIGHT_LIMIT;
+        let big = doc.content.len() > HIGHLIGHT_LIMIT;
+        let read_only = doc.read_only;
+        let body_ui_rect = body;
+        let mut cursor_info = (1usize, 1usize, 0usize);
+        let mut changed = false;
+        let doc_name = doc.name.clone();
+
+        ui.scope_builder(egui::UiBuilder::new().max_rect(body_ui_rect.shrink2(Vec2::new(0.0, 0.0))), |ui| {
+            let scroll = egui::ScrollArea::vertical()
+                .id_salt(("ams_editor_scroll", doc.id))
+                .auto_shrink([false, false]);
+            scroll.show(ui, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                let origin = ui.cursor().min;
+                let avail_w = ui.available_width();
+                let min_rows = ((body_ui_rect.height() / row_h) as usize).max(4);
+                let text_w = (avail_w - gutter_w - 8.0).max(80.0);
+                ui.horizontal_top(|ui| {
+                    ui.add_space(gutter_w);
+                    let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, wrap_width: f32| -> Arc<egui::Galley> {
+                        let s = text.as_str();
+                        let ww = if wrap { wrap_width } else { f32::INFINITY };
+                        let mut h = DefaultHasher::new();
+                        s.hash(&mut h);
+                        ww.to_bits().hash(&mut h);
+                        font_size.to_bits().hash(&mut h);
+                        lang.id.hash(&mut h);
+                        theme_key.hash(&mut h);
+                        let key = h.finish();
+                        let job = match &doc.hl {
+                            Some(c) if c.key == key => c.job.clone(),
+                            _ => {
+                                let job = if big {
+                                    syntax::plain_job(s, &pal, font.clone(), ww)
+                                } else {
+                                    syntax::highlight_doc(&mut doc.syn, s, &doc_name, lang, rule.syntax != "auto", &pal, font.clone(), ww)
+                                };
+                                let job = Arc::new(job);
+                                doc.hl = Some(HlCache { key, job: job.clone() });
+                                job
+                            }
+                        };
+                        ui.fonts_mut(|f| f.layout_job((*job).clone()))
+                    };
+                    let mut edit = |ui: &mut Ui| {
+                        egui::TextEdit::multiline(&mut doc.content)
+                            .id(te_id)
+                            .font(font.clone())
+                            .frame(egui::Frame::NONE)
+                            .margin(egui::Margin::symmetric(4, 6))
+                            .desired_width(if wrap { text_w } else { 0.0 })
+                            .desired_rows(min_rows)
+                            .lock_focus(true)
+                            .interactive(!read_only)
+                            .layouter(&mut layouter)
+                            .show(ui)
+                    };
+                    let out = if wrap {
+                        edit(ui)
+                    } else {
+                        egui::ScrollArea::horizontal()
+                            .id_salt(("ams_editor_hscroll", doc_name.as_str()))
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.set_min_width(text_w);
+                                edit(ui)
+                            })
+                            .inner
+                    };
+                    changed = out.response.changed();
+                    let galley_pos = out.galley_pos;
+                    let galley = out.galley.clone();
+
+                    // Current line highlight + status numbers.
+                    if let Some(range) = out.cursor_range {
+                        let prim = range.primary;
+                        let r = galley.pos_from_cursor(prim).translate(galley_pos.to_vec2());
+                        let clip = ui.clip_rect();
+                        let line_rect = Rect::from_min_max(
+                            Pos2::new(clip.left().max(origin.x + gutter_w), r.top()),
+                            Pos2::new(clip.right(), r.bottom()),
+                        );
+                        ui.painter().rect_filled(line_rect, CornerRadius::ZERO, alpha(theme.fg_primary, 0.035));
+                        let prefix: String = doc_chars_before(&doc.content, prim.index.0);
+                        let ln = prefix.matches('\n').count() + 1;
+                        let col = prefix.rsplit('\n').next().map(|l| l.chars().count()).unwrap_or(0) + 1;
+                        let sel = if range.is_empty() {
+                            0
+                        } else {
+                            let [lo, hi] = range.sorted_cursors();
+                            hi.index.0 - lo.index.0
+                        };
+                        cursor_info = (ln, col, sel);
+                    }
+
+                    // Line-number gutter, sticky horizontally, aligned to galley rows.
+                    let clip = ui.clip_rect();
+                    let gp = ui.painter().with_clip_rect(Rect::from_min_max(
+                        Pos2::new(origin.x, clip.top()),
+                        Pos2::new(origin.x + gutter_w, clip.bottom()),
+                    ));
+                    gp.rect_filled(
+                        Rect::from_min_max(Pos2::new(origin.x, clip.top()), Pos2::new(origin.x + gutter_w, clip.bottom())),
+                        CornerRadius::ZERO,
+                        theme.bg_terminal,
+                    );
+                    if settings.editor_line_numbers {
+                        let cur_ln = cursor_info.0;
+                        let mut ln = 0usize;
+                        let mut new_line = true;
+                        for row in galley.rows.iter() {
+                            if new_line {
+                                ln += 1;
+                            }
+                            new_line = row.ends_with_newline;
+                            let y = galley_pos.y + row.pos.y;
+                            if y + row_h < clip.top() || y > clip.bottom() {
+                                continue;
+                            }
+                            if row.ends_with_newline || ln > 0 {
+                                // draw the number on the first visual row of each logical line only
+                            }
+                            // first visual row of this logical line?
+                            let first = {
+                                let idx = galley.rows.iter().position(|r| std::ptr::eq(r, row)).unwrap_or(0);
+                                idx == 0 || galley.rows[idx - 1].ends_with_newline
+                            };
+                            if !first {
+                                continue;
+                            }
+                            gp.text(
+                                Pos2::new(origin.x + gutter_w - 12.0, y + 6.0 + 0.0),
+                                egui::Align2::RIGHT_TOP,
+                                ln.to_string(),
+                                FontId::monospace(font_size - 1.5),
+                                if ln == cur_ln { theme.fg_primary } else { alpha(theme.term_muted, 0.75) },
+                            );
+                        }
+                        gp.line_segment(
+                            [Pos2::new(origin.x + gutter_w - 0.5, clip.top()), Pos2::new(origin.x + gutter_w - 0.5, clip.bottom())],
+                            Stroke::new(1.0, alpha(theme.border, 0.7)),
+                        );
+                    }
+
+                    if doc.scroll_to_sel {
+                        doc.scroll_to_sel = false;
+                        if let Some(range) = out.cursor_range {
+                            let r = galley.pos_from_cursor(range.primary).translate(galley_pos.to_vec2());
+                            ui.scroll_to_rect(r.expand2(Vec2::new(40.0, row_h * 2.0)), Some(Align::Center));
+                        }
+                    }
+                });
+            });
+        });
+
+        if changed {
+            doc.dirty = hash_str(&doc.content) != doc.saved_hash;
+        }
+        if doc.want_focus && !(ed.find.focus || ed.find.goto_open && ed.find.focus) {
+            ctx.memory_mut(|m| m.request_focus(te_id));
+            doc.want_focus = false;
+        }
+        focused_edit = cursor_info;
+        dirty_now = doc.dirty;
+    }
+    let _ = dirty_now;
+
+    // ── Status bar ──
+    ui.scope_builder(egui::UiBuilder::new().max_rect(status.shrink2(Vec2::new(12.0, 0.0))), |ui| {
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let (ln, col, sel) = focused_edit;
+            let mut t = format!("Ln {ln}, Col {col}");
+            if sel > 0 {
+                t.push_str(&format!("  ·  {sel} selected"));
+            }
+            ui.label(RichText::new(t).font(FontId::monospace(11.0)).color(theme.fg_muted));
+            let d = &ed.docs[ed.active];
+            if d.read_only {
+                ui.label(RichText::new("READ-ONLY").size(10.5).color(theme.status_warn));
+            }
+            if d.dirty {
+                ui.label(RichText::new("● modified").size(11.0).color(theme.status_warn));
+            }
+            {
+                let col = origin_color(theme, d);
+                let remote = !d.session_id.is_empty();
+                let text = if remote {
+                    format!("●  {}  ·  {}", d.origin, d.origin_detail)
+                } else {
+                    "●  This PC".to_string()
+                };
+                let resp = ui
+                    .add(
+                        egui::Label::new(RichText::new(text).size(11.0).color(col))
+                            .truncate()
+                            .sense(if remote { Sense::click() } else { Sense::hover() }),
+                    )
+                    .on_hover_text(if remote {
+                        format!("{}\nClick to go to this session's terminal", d.path)
+                    } else {
+                        d.path.clone()
+                    });
+                if remote && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    actions.push(AppAction::EditorGotoSession(d.session_id.clone()));
+                }
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                let key = rule_key(&file_name);
+                let mut new_rule: Option<EditorRule> = None;
+                let base = {
+                    let mut r = rule.clone();
+                    r.ext = key.clone();
+                    r
+                };
+
+                ui.label(
+                    RichText::new(format!("{}  ·  {}", fmt_size(d.size_bytes.max(d.content.len())), if d.crlf { "CRLF" } else { "LF" }))
+                        .size(11.0)
+                        .color(theme.fg_muted),
+                );
+                ui.label(RichText::new("UTF-8").size(11.0).color(theme.fg_muted));
+
+                let lang_resp = chip(ui, lang.name, theme);
+                egui::Popup::menu(&lang_resp).show(|ui| {
+                    ui.set_min_width(190.0);
+                    ui.label(RichText::new(format!("Syntax for .{key} files")).size(11.0).color(theme.fg_muted));
+                    if ui.selectable_label(rule.syntax == "auto", "Auto-detect").clicked() {
+                        let mut r = base.clone();
+                        r.syntax = "auto".into();
+                        new_rule = Some(r);
+                        ui.close();
+                    }
+                    for l in LANGS.iter() {
+                        if ui.selectable_label(rule.syntax == l.id, l.name).clicked() {
+                            let mut r = base.clone();
+                            r.syntax = l.id.to_string();
+                            new_rule = Some(r);
+                            ui.close();
+                        }
+                    }
+                });
+
+                let wrap_resp = chip(ui, if rule.word_wrap { "Wrap: on" } else { "Wrap: off" }, theme)
+                    .on_hover_text(format!("Applies to all .{key} files"));
+                if wrap_resp.clicked() {
+                    let mut r = base.clone();
+                    r.word_wrap = !r.word_wrap;
+                    new_rule = Some(r);
+                }
+
+                let ind = if rule.use_spaces { format!("Spaces: {}", rule.tab_width) } else { format!("Tabs: {}", rule.tab_width) };
+                let ind_resp = chip(ui, &ind, theme);
+                egui::Popup::menu(&ind_resp).show(|ui| {
+                    ui.set_min_width(170.0);
+                    ui.label(RichText::new(format!("Indentation for .{key} files")).size(11.0).color(theme.fg_muted));
+                    for (spaces, w) in [(true, 2u8), (true, 4), (true, 8), (false, 4), (false, 8)] {
+                        let label = if spaces { format!("Spaces: {w}") } else { format!("Tabs (width {w})") };
+                        if ui.selectable_label(rule.use_spaces == spaces && rule.tab_width == w, label).clicked() {
+                            let mut r = base.clone();
+                            r.use_spaces = spaces;
+                            r.tab_width = w;
+                            new_rule = Some(r);
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    let mut trim = rule.trim_trailing_ws;
+                    if ui.checkbox(&mut trim, "Trim trailing whitespace on save").changed() {
+                        let mut r = base.clone();
+                        r.trim_trailing_ws = trim;
+                        new_rule = Some(r);
+                    }
+                    let mut nl = rule.final_newline;
+                    if ui.checkbox(&mut nl, "Ensure final newline on save").changed() {
+                        let mut r = base.clone();
+                        r.final_newline = nl;
+                        new_rule = Some(r);
+                    }
+                    let mut ai = rule.auto_indent;
+                    if ui.checkbox(&mut ai, "Auto-indent").changed() {
+                        let mut r = base.clone();
+                        r.auto_indent = ai;
+                        new_rule = Some(r);
+                    }
+                });
+                if let Some(r) = new_rule {
+                    actions.push(AppAction::EditorSetRule(r));
+                }
+            });
+        });
+    });
+}
+
+impl EditorState {
+    fn want_text_focus(&mut self) {
+        if let Some(d) = self.docs.get_mut(self.active) {
+            d.want_focus = true;
+        }
+    }
+}
+
+fn doc_chars_before(content: &str, char_idx: usize) -> String {
+    // Only the current line prefix and newline count are needed; cheap for typical files.
+    content.chars().take(char_idx).collect()
+}
+
+fn fmt_size(n: usize) -> String {
+    if n < 1024 {
+        format!("{n} B")
+    } else if n < 1024 * 1024 {
+        format!("{:.1} KB", n as f64 / 1024.0)
+    } else {
+        format!("{:.2} MB", n as f64 / 1048576.0)
+    }
+}
+
+#[allow(dead_code)]
+fn _unused(_: &Lang) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule() -> EditorRule {
+        EditorRule::default()
+    }
+
+    #[test]
+    fn indent_and_outdent_block() {
+        let mut s = "a\nb\nc".to_string();
+        let sel = apply_op(&mut s, Op::Indent, (0, 3), &rule(), None).unwrap();
+        assert_eq!(s, "    a\n    b\nc");
+        assert_eq!(sel.0, 0);
+        let mut s2 = "    a\n    b\nc".to_string();
+        apply_op(&mut s2, Op::Outdent, (0, 12), &rule(), None).unwrap();
+        assert_eq!(s2, "a\nb\nc");
+    }
+
+    #[test]
+    fn newline_keeps_indent_and_opens_blocks() {
+        let mut s = "  foo {}".to_string();
+        let at = s.len() - 1;
+        let sel = apply_op(&mut s, Op::Newline, (at, at), &rule(), None).unwrap();
+        assert_eq!(s, "  foo {\n      \n  }");
+        assert_eq!(&s[..sel.0], "  foo {\n      ");
+    }
+
+    #[test]
+    fn toggles_comments() {
+        let mut s = "a\n  b\n".to_string();
+        apply_op(&mut s, Op::ToggleComment, (0, 5), &rule(), Some("//")).unwrap();
+        assert_eq!(s, "// a\n//   b\n");
+        apply_op(&mut s, Op::ToggleComment, (0, 11), &rule(), Some("//")).unwrap();
+        assert_eq!(s, "a\n  b\n");
+    }
+
+    #[test]
+    fn line_moves_and_delete() {
+        let mut s = "1\n2\n3".to_string();
+        apply_op(&mut s, Op::MoveDown, (0, 0), &rule(), None).unwrap();
+        assert_eq!(s, "2\n1\n3");
+        apply_op(&mut s, Op::DeleteLine, (2, 2), &rule(), None).unwrap();
+        assert_eq!(s, "2\n3");
+        apply_op(&mut s, Op::Duplicate, (0, 0), &rule(), None).unwrap();
+        assert_eq!(s, "2\n2\n3");
+    }
+
+    #[test]
+    fn find_and_replace() {
+        assert_eq!(find_in("Foo foo", "foo", 1, false, true), Some((4, 7)));
+        assert_eq!(find_in("Foo foo", "foo", 0, true, true), Some((4, 7)));
+        let (out, n) = replace_all("aXbx", "x", "-", false);
+        assert_eq!((out.as_str(), n), ("a-b-", 2));
+    }
+
+    #[test]
+    fn rule_keys_and_lookup() {
+        assert_eq!(rule_key("Main.RS"), "rs");
+        assert_eq!(rule_key("Makefile"), "makefile");
+        assert_eq!(rule_key(".bashrc"), "bashrc");
+        let s = AppSettings::default();
+        assert!(!s.editor_rule_for("Makefile").use_spaces);
+        assert_eq!(s.editor_rule_for("a.yml").tab_width, 2);
+        assert_eq!(s.editor_rule_for("zzz.unknown").tab_width, 4);
+    }
+
+    #[test]
+    fn crlf_roundtrip_and_save_rules() {
+        let mut ed = EditorState::default();
+        ed.open_remote("s".into(), ("srv".into(), "u@h:22".into()), "/a.txt".into(), "a.txt".into(), b"a \r\nb\r\n".to_vec());
+        let d = &mut ed.docs[0];
+        assert!(d.crlf);
+        assert_eq!(d.content, "a \nb\n");
+        let mut r = EditorRule::default();
+        r.trim_trailing_ws = true;
+        let (bytes, _) = prepare_save(d, &r);
+        assert_eq!(bytes, b"a\r\nb\r\n");
+    }
+}

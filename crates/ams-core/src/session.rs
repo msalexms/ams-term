@@ -1038,6 +1038,10 @@ impl SessionManager {
                 req.password = crate::storage::CredentialVault::get_secret(&saved.id);
             }
             startup_command = saved.startup_command.clone();
+            // For key auth the stored secret is the key's passphrase.
+            if req.passphrase.is_none() && req.key_path.is_some() {
+                req.passphrase = req.password.clone();
+            }
         }
 
         let host = req
@@ -1095,7 +1099,15 @@ impl SessionManager {
                 Ok(handle)
             }
             Err(e) => {
+                // A connection that never came up must not linger as a dead tab.
                 handle.set_status(SessionStatus::Error(e.to_string()));
+                self.sessions.write().retain(|s| s.id != id);
+                {
+                    let mut active = self.active_session_id.write();
+                    if active.as_deref() == Some(id.as_str()) {
+                        *active = self.sessions.read().first().map(|s| s.id.clone());
+                    }
+                }
                 self.wakeup_ui();
                 Err(e)
             }

@@ -8,8 +8,19 @@ pub fn label_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("ams_label".into()))
 }
 
+/// OpenMono (Anomaly, SIL OFL 1.1) — bundled so the terminal looks identical everywhere.
+static OPEN_MONO_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/OpenMono-Regular.ttf");
+
 pub fn install_fonts(ctx: &egui::Context, preferred_mono: &str) {
     let mut fonts = FontDefinitions::default();
+
+    // OpenMono is always installed (as primary unless another face is preferred) so it can
+    // also serve as glyph fallback.
+    fonts.font_data.insert(
+        "ams_openmono".to_owned(),
+        Arc::new(FontData::from_static(OPEN_MONO_REGULAR)),
+    );
+    let use_openmono = !matches!(preferred_mono, "Cascadia Mono" | "Cascadia Code" | "Consolas");
 
     let mono_candidates: Vec<&str> = match preferred_mono {
         "Consolas" => vec![
@@ -20,6 +31,11 @@ pub fn install_fonts(ctx: &egui::Context, preferred_mono: &str) {
         "Cascadia Code" => vec![
             r"C:\Windows\Fonts\CascadiaCode.ttf",
             r"C:\Windows\Fonts\CascadiaMono.ttf",
+            r"C:\Windows\Fonts\consola.ttf",
+        ],
+        "Cascadia Mono" => vec![
+            r"C:\Windows\Fonts\CascadiaMono.ttf",
+            r"C:\Windows\Fonts\CascadiaCode.ttf",
             r"C:\Windows\Fonts\consola.ttf",
         ],
         _ => vec![
@@ -43,6 +59,17 @@ pub fn install_fonts(ctx: &egui::Context, preferred_mono: &str) {
                 .or_default()
                 .insert(0, "ams_mono".to_owned());
             break;
+        }
+    }
+
+    {
+        let mono = fonts.families.entry(FontFamily::Monospace).or_default();
+        mono.retain(|f| f != "ams_openmono");
+        if use_openmono {
+            mono.insert(0, "ams_openmono".to_owned());
+        } else {
+            let pos = mono.iter().position(|f| f == "ams_mono").map(|i| i + 1).unwrap_or(0);
+            mono.insert(pos, "ams_openmono".to_owned());
         }
     }
 

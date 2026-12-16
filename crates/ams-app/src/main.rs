@@ -2,13 +2,16 @@
 
 mod actions;
 mod app;
+mod editor;
 mod fonts;
 mod home;
+mod keymap;
 mod modals;
 mod pixel_icons;
 mod signal_icons;
 mod sidebar;
 mod split_pane;
+mod syntax;
 mod terminal_widget;
 mod theme;
 

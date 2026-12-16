@@ -11,7 +11,7 @@ use egui::{
 };
 
 use crate::actions::{
-    AppAction, SessionEditorState, SftpPreviewState, SnippetEditorState, WizardProtocol,
+    AppAction, SessionEditorState, SnippetEditorState, WizardProtocol,
 };
 use crate::home::icon_for_shell_type;
 use crate::pixel_icons::{PixelIcon, PixelIconAtlas, icon_button};
@@ -31,6 +31,10 @@ pub struct CommandPaletteState {
 pub struct SettingsModalState {
     pub open: bool,
     pub port_buf: String,
+    pub tab: SettingsTab,
+    /// Command id waiting for its new shortcut to be pressed.
+    pub capturing: Option<String>,
+    pub shortcut_msg: Option<String>,
 }
 
 #[derive(Default)]
@@ -291,7 +295,7 @@ fn editor_button(ui: &mut Ui, label: &str, primary: bool, theme: &AppTheme) -> b
                 (rect.center().y - galley.size().y * 0.5).round(),
             ),
             galley,
-            Color32::WHITE,
+            theme.on_accent(),
         );
     } else {
         let fill = if hovered { theme.bg_hover } else { theme.bg_panel };
@@ -352,6 +356,35 @@ fn editor_error_banner(ui: &mut Ui, message: &str, theme: &AppTheme) {
         });
 }
 
+/// Private keys found in `~/.ssh` (name, full path), so users can pick one with a click.
+fn discover_ssh_keys() -> Vec<(String, String)> {
+    let Some(home) = ams_core::storage::home_dir() else {
+        return Vec::new();
+    };
+    let Ok(rd) = std::fs::read_dir(home.join(".ssh")) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, String)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            if !path.is_file() {
+                return None;
+            }
+            let name = path.file_name()?.to_string_lossy().into_owned();
+            let lower = name.to_lowercase();
+            let has_pub = std::path::Path::new(&format!("{}.pub", path.display())).exists();
+            let looks_like_key = (lower.starts_with("id_") && !lower.ends_with(".pub"))
+                || lower.ends_with(".pem")
+                || lower.ends_with(".key")
+                || has_pub;
+            looks_like_key.then(|| (name, path.to_string_lossy().into_owned()))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
 pub fn render_session_editor_modal(
     ctx: &Context,
     atlas: &PixelIconAtlas,
@@ -365,6 +398,11 @@ pub fn render_session_editor_modal(
     };
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         actions.push(AppAction::CloseSessionEditor);
+        return;
+    }
+    if ctx.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.any()) && ctx.text_edit_focused()
+    {
+        actions.push(AppAction::SaveSessionEditor { and_connect: true });
         return;
     }
 
@@ -591,7 +629,15 @@ pub fn render_session_editor_modal(
                                     ui.add_space(6.0);
                                 }
 
-                                form_label(ui, "PRIVATE KEY", theme);
+                                form_label(
+                                    ui,
+                                    if ed.auth_method == AuthMethod::KeyFile {
+                                        "PRIVATE KEY (required)"
+                                    } else {
+                                        "PRIVATE KEY (optional)"
+                                    },
+                                    theme,
+                                );
                                 let row_w = ui.available_width();
                                 ui.horizontal(|ui| {
                                     let browse_w = 88.0;
@@ -609,6 +655,43 @@ pub fn render_session_editor_modal(
                                         ed.key_path = path.to_string_lossy().into_owned();
                                     }
                                 });
+                                let found = discover_ssh_keys();
+                                if !found.is_empty() {
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new("Found in ~/.ssh:")
+                                                .size(11.0)
+                                                .color(theme.fg_muted),
+                                        );
+                                        for (name, full) in found {
+                                            if choice_chip(
+                                                ui,
+                                                &name,
+                                                ed.key_path.trim() == full,
+                                                theme,
+                                            )
+                                            .clicked()
+                                            {
+                                                ed.key_path = full;
+                                                if ed.auth_method == AuthMethod::Auto {
+                                                    ed.auth_method = AuthMethod::KeyFile;
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
+                                if ed.auth_method == AuthMethod::KeyFile {
+                                    ui.add_space(6.0);
+                                    form_field(
+                                        ui,
+                                        "KEY PASSPHRASE (optional)",
+                                        &mut ed.password,
+                                        "Only if the key is encrypted",
+                                        true,
+                                        theme,
+                                    );
+                                }
                                 ui.add_space(6.0);
                             }
                             WizardProtocol::LocalShell => {
@@ -1360,6 +1443,15 @@ fn build_palette_items(manager: &SessionManager, shells: &[DetectedShell]) -> Ve
         keywords: "search find scrollback terminal".to_string(),
     });
     items.push(PaletteItem {
+        icon: PixelIcon::FileCode,
+        label: "Open File in Editor…".to_string(),
+        category: "Editor".to_string(),
+        shortcut: Some("Ctrl+O"),
+        action: AppAction::EditorOpenLocalDialog,
+        rank: 6,
+        keywords: "open file editor edit local text code".to_string(),
+    });
+    items.push(PaletteItem {
         icon: PixelIcon::Settings,
         label: "Open Settings".to_string(),
         category: "Preferences".to_string(),
@@ -1494,6 +1586,58 @@ fn filter_palette_items(items: Vec<PaletteItem>, query: &str) -> Vec<PaletteItem
     scored.into_iter().map(|(item, _)| item).collect()
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    #[default]
+    Appearance,
+    Terminal,
+    Editor,
+    Shortcuts,
+    Agents,
+}
+
+impl SettingsTab {
+    const ALL: [SettingsTab; 5] = [
+        SettingsTab::Appearance,
+        SettingsTab::Terminal,
+        SettingsTab::Editor,
+        SettingsTab::Shortcuts,
+        SettingsTab::Agents,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            SettingsTab::Appearance => "Appearance",
+            SettingsTab::Terminal => "Terminal",
+            SettingsTab::Editor => "Editor",
+            SettingsTab::Shortcuts => "Shortcuts",
+            SettingsTab::Agents => "AI agents",
+        }
+    }
+
+    fn blurb(self) -> &'static str {
+        match self {
+            SettingsTab::Appearance => "Theme and icon style",
+            SettingsTab::Terminal => "Text, scrollback and mouse behaviour",
+            SettingsTab::Editor => "The built-in file editor",
+            SettingsTab::Shortcuts => "Click a shortcut, then press the new keys",
+            SettingsTab::Agents => "The local MCP server for AI tools",
+        }
+    }
+
+    fn icon(self) -> PixelIcon {
+        match self {
+            SettingsTab::Appearance => PixelIcon::AiSpark,
+            SettingsTab::Terminal => PixelIcon::ShellBash,
+            SettingsTab::Editor => PixelIcon::FileCode,
+            SettingsTab::Shortcuts => PixelIcon::CommandPalette,
+            SettingsTab::Agents => PixelIcon::AiRobot,
+        }
+    }
+}
+
+const SCROLLBACK_STEPS: [usize; 6] = [1_000, 5_000, 10_000, 25_000, 50_000, 100_000];
+
 pub fn render_settings_modal(
     ctx: &Context,
     modal: &mut SettingsModalState,
@@ -1504,7 +1648,38 @@ pub fn render_settings_modal(
     if !modal.open {
         return;
     }
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if let Some(id) = modal.capturing.clone() {
+        match crate::keymap::capture(ctx) {
+            Some(crate::keymap::Captured::Cancel) => {
+                modal.capturing = None;
+                modal.shortcut_msg = None;
+            }
+            Some(crate::keymap::Captured::Combo(combo)) => {
+                let text = combo.display();
+                let current = manager.settings().keybindings;
+                let moved_from = crate::keymap::conflict(&current, &combo, &id);
+                manager.update_settings(|s| {
+                    if let Some(other) = &moved_from {
+                        s.keybindings.insert(other.clone(), String::new());
+                    }
+                    if crate::keymap::default_text(&id) == text {
+                        s.keybindings.remove(&id);
+                    } else {
+                        s.keybindings.insert(id.clone(), text.clone());
+                    }
+                });
+                modal.shortcut_msg = Some(match moved_from {
+                    Some(other) => format!(
+                        "{text} moved here from \"{}\"",
+                        shortcut_label(manager, &other)
+                    ),
+                    None => format!("Set to {text}"),
+                });
+                modal.capturing = None;
+            }
+            None => {}
+        }
+    } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         modal.open = false;
         modal.port_buf.clear();
         return;
@@ -1527,15 +1702,20 @@ pub fn render_settings_modal(
         })
         .inner_margin(egui::Margin::ZERO);
 
+    const WIN_W: f32 = 780.0;
+    const NAV_W: f32 = 196.0;
+    const BODY_H: f32 = 430.0;
+
     egui::Window::new("Settings")
         .title_bar(false)
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-        .fixed_size(Vec2::new(540.0, 730.0))
+        .fixed_size(Vec2::new(WIN_W, 0.0))
         .frame(frame)
         .show(ctx, |ui| {
             let mut close_now = false;
+            ui.set_width(WIN_W);
 
             // Header
             egui::Frame::new()
@@ -1566,14 +1746,8 @@ pub fn render_settings_modal(
                             );
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if icon_button(
-                                ui,
-                                atlas,
-                                PixelIcon::Close,
-                                13.0,
-                                "Close settings",
-                            )
-                            .clicked()
+                            if icon_button(ui, atlas, PixelIcon::Close, 13.0, "Close settings")
+                                .clicked()
                             {
                                 close_now = true;
                             }
@@ -1582,188 +1756,83 @@ pub fn render_settings_modal(
                 });
             ui.separator();
 
-            // Scrollable content
-            egui::Frame::new()
-                .inner_margin(egui::Margin::symmetric(22, 12))
-                .show(ui, |ui| {
-                    style_modal_scrollbars(ui, &current_theme);
-                    egui::ScrollArea::vertical()
-                        .id_salt("ams_settings_content")
-                        .max_height(566.0)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 6.0;
-                            let card_w = ((ui.available_width() - 10.0) * 0.5).floor();
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
 
-                            section_heading(ui, "Appearance", &current_theme);
-                            ui.label(
-                                RichText::new("Theme")
-                                    .size(11.0)
-                                    .color(current_theme.fg_muted),
-                            );
-                            egui::Grid::new("ams_settings_theme_grid")
-                                .num_columns(2)
-                                .spacing([10.0, 8.0])
-                                .show(ui, |ui| {
-                                    for (i, th) in ThemeName::ALL.into_iter().enumerate() {
-                                        let selected = settings.theme == th;
-                                        if theme_swatch_card(
-                                            ui,
-                                            th,
-                                            selected,
-                                            card_w,
-                                            &current_theme,
-                                        )
-                                        .clicked()
-                                        {
-                                            actions.push(AppAction::SwitchTheme(th));
-                                        }
-                                        if i % 2 == 1 {
-                                            ui.end_row();
-                                        }
-                                    }
-                                });
+                // ── Section navigation ──
+                let (nav_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(NAV_W, BODY_H), Sense::hover());
+                ui.painter().rect_filled(
+                    nav_rect,
+                    CornerRadius::ZERO,
+                    current_theme.bg_panel.gamma_multiply(0.6),
+                );
+                let mut nav_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(nav_rect.shrink2(Vec2::new(10.0, 12.0)))
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                nav_ui.spacing_mut().item_spacing.y = 4.0;
+                for tab in SettingsTab::ALL {
+                    if settings_nav_item(
+                        &mut nav_ui,
+                        atlas,
+                        tab.icon(),
+                        tab.label(),
+                        modal.tab == tab,
+                        &current_theme,
+                    )
+                    .clicked()
+                    {
+                        modal.tab = tab;
+                    }
+                }
+                let (sep, _) = ui.allocate_exact_size(Vec2::new(1.0, BODY_H), Sense::hover());
+                ui.painter()
+                    .rect_filled(sep, 0.0, current_theme.border.gamma_multiply(0.8));
 
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new("Icon style")
-                                    .size(11.0)
-                                    .color(current_theme.fg_muted),
-                            );
-                            egui::Grid::new("ams_settings_icon_pack_grid")
-                                .num_columns(2)
-                                .spacing([10.0, 6.0])
-                                .show(ui, |ui| {
-                                    for (i, pack) in IconPack::ALL.into_iter().enumerate() {
-                                        let selected = settings.icon_pack == pack;
-                                        if icon_pack_card(
-                                            ui,
-                                            pack,
-                                            selected,
-                                            card_w,
-                                            &current_theme,
-                                            atlas,
-                                        )
-                                        .clicked()
-                                        {
-                                            actions.push(AppAction::SwitchIconPack(pack));
-                                        }
-                                        if i % 2 == 1 {
-                                            ui.end_row();
-                                        }
-                                    }
-                                });
-
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
+                // ── Section content ──
+                let content_w = WIN_W - NAV_W - 1.0;
+                ui.allocate_ui_with_layout(
+                    Vec2::new(content_w, BODY_H),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin::symmetric(24, 16))
+                            .show(ui, |ui| {
+                                ui.set_width(content_w - 48.0);
+                                style_modal_scrollbars(ui, &current_theme);
                                 ui.label(
-                                    RichText::new("Terminal font size")
-                                        .size(12.5)
+                                    RichText::new(modal.tab.label())
+                                        .size(16.0)
                                         .color(current_theme.fg_primary),
                                 );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if mini_button(ui, "+", 26.0, false, &current_theme)
-                                            .clicked()
-                                        {
-                                            actions.push(AppAction::AdjustFontSize(1.0));
-                                        }
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{:.0} pt",
-                                                settings.font_size
-                                            ))
-                                            .size(12.0)
-                                            .monospace()
-                                            .color(current_theme.fg_primary),
-                                        );
-                                        if mini_button(ui, "−", 26.0, false, &current_theme)
-                                            .clicked()
-                                        {
-                                            actions.push(AppAction::AdjustFontSize(-1.0));
-                                        }
-                                    },
+                                ui.label(
+                                    RichText::new(modal.tab.blurb())
+                                        .size(11.0)
+                                        .color(current_theme.fg_muted),
                                 );
-                            });
-
-                            ui.add_space(4.0);
-                            ui.separator();
-                            section_heading(ui, "Terminal behavior", &current_theme);
-
-                            if let Some(v) = settings_toggle_row(
-                                ui,
-                                "Right-click pastes clipboard",
-                                Some("Hold Shift while right-clicking for the context menu."),
-                                settings.right_click_paste,
-                                &current_theme,
-                            ) {
-                                manager.update_settings(|s| s.right_click_paste = v);
-                            }
-
-                            if let Some(v) = settings_toggle_row(
-                                ui,
-                                "Copy on selection",
-                                Some("Automatically copy highlighted terminal text."),
-                                settings.copy_on_select,
-                                &current_theme,
-                            ) {
-                                manager.update_settings(|s| s.copy_on_select = v);
-                            }
-
-                            if let Some(v) = settings_toggle_row(
-                                ui,
-                                "SFTP follows terminal folder",
-                                Some("Keep the remote file browser in sync with the shell's directory."),
-                                settings.sftp_follow_terminal,
-                                &current_theme,
-                            ) {
-                                actions.push(AppAction::SetSftpFollowTerminal(v));
-                            }
-
-                            ui.add_space(4.0);
-                            ui.separator();
-                            section_heading(ui, "AI agent server", &current_theme);
-                            ui.horizontal(|ui| {
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 1.0;
-                                    ui.label(
-                                        RichText::new("Preferred port")
-                                            .size(12.5)
-                                            .color(current_theme.fg_primary),
-                                    );
-                                    ui.label(
-                                        RichText::new("Applied on next launch · default 7878")
-                                            .size(10.5)
-                                            .color(current_theme.fg_muted),
-                                    );
-                                });
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new("Apply").size(12.0),
-                                                )
-                                                .min_size(Vec2::new(64.0, 28.0)),
-                                            )
-                                            .clicked()
-                                            && let Ok(p) =
-                                                modal.port_buf.trim().parse::<u16>()
-                                        {
-                                            manager.update_settings(|s| s.agent_port = p);
-                                        }
-                                        ui.add(
-                                            egui::TextEdit::singleline(&mut modal.port_buf)
-                                                .desired_width(68.0)
-                                                .font(FontId::monospace(12.5)),
+                                ui.add_space(10.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt(("ams_settings_content", modal.tab as u8))
+                                    .max_height(BODY_H - 32.0 - 48.0)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.y = 6.0;
+                                        settings_section_body(
+                                            ui,
+                                            modal,
+                                            &settings,
+                                            manager,
+                                            atlas,
+                                            &current_theme,
+                                            actions,
                                         );
-                                    },
-                                );
+                                    });
                             });
-                        });
-                });
+                    },
+                );
+            });
             ui.separator();
 
             // Footer
@@ -1797,6 +1866,522 @@ pub fn render_settings_modal(
                 modal.port_buf.clear();
             }
         });
+}
+
+fn settings_section_body(
+    ui: &mut Ui,
+    modal: &mut SettingsModalState,
+    settings: &ams_core::AppSettings,
+    manager: &Arc<SessionManager>,
+    atlas: &PixelIconAtlas,
+    theme: &AppTheme,
+    actions: &mut Vec<AppAction>,
+) {
+    match modal.tab {
+        SettingsTab::Appearance => {
+            let card_w = ((ui.available_width() - 18.0) * 0.5).floor();
+            section_heading(ui, "Theme", theme);
+            egui::Grid::new("ams_settings_theme_grid")
+                .num_columns(2)
+                .spacing([10.0, 8.0])
+                .show(ui, |ui| {
+                    for (i, th) in ThemeName::ALL.into_iter().enumerate() {
+                        if theme_swatch_card(ui, th, settings.theme == th, card_w, theme).clicked()
+                        {
+                            actions.push(AppAction::SwitchTheme(th));
+                        }
+                        if i % 2 == 1 {
+                            ui.end_row();
+                        }
+                    }
+                });
+            ui.add_space(14.0);
+            section_heading(ui, "Icon style", theme);
+            egui::Grid::new("ams_settings_icon_pack_grid")
+                .num_columns(2)
+                .spacing([10.0, 6.0])
+                .show(ui, |ui| {
+                    for (i, pack) in IconPack::ALL.into_iter().enumerate() {
+                        if icon_pack_card(ui, pack, settings.icon_pack == pack, card_w, theme, atlas)
+                            .clicked()
+                        {
+                            actions.push(AppAction::SwitchIconPack(pack));
+                        }
+                        if i % 2 == 1 {
+                            ui.end_row();
+                        }
+                    }
+                });
+            ui.add_space(6.0);
+        }
+        SettingsTab::Terminal => {
+            section_heading(ui, "Text", theme);
+            let d = settings_stepper_row(
+                ui,
+                "Font size",
+                Some("Also: Ctrl + mouse wheel, or Ctrl + / Ctrl −. Ctrl 0 resets."),
+                &format!("{:.0} pt", settings.font_size),
+                theme,
+            );
+            if d != 0 {
+                actions.push(AppAction::AdjustFontSize(d as f32));
+            }
+            let idx = SCROLLBACK_STEPS
+                .iter()
+                .position(|v| *v >= settings.scrollback_lines)
+                .unwrap_or(SCROLLBACK_STEPS.len() - 1);
+            let d = settings_stepper_row(
+                ui,
+                "Scrollback",
+                Some("Lines kept per terminal. Applies to new sessions."),
+                &format!("{} lines", group_thousands(settings.scrollback_lines)),
+                theme,
+            );
+            if d != 0 {
+                let next = (idx as i32 + d).clamp(0, SCROLLBACK_STEPS.len() as i32 - 1) as usize;
+                let v = SCROLLBACK_STEPS[next];
+                manager.update_settings(|s| s.scrollback_lines = v);
+            }
+
+            ui.add_space(10.0);
+            section_heading(ui, "Mouse & clipboard", theme);
+            if let Some(v) = settings_toggle_row(
+                ui,
+                "Right-click pastes clipboard",
+                Some("Hold Shift while right-clicking for the context menu."),
+                settings.right_click_paste,
+                theme,
+            ) {
+                manager.update_settings(|s| s.right_click_paste = v);
+            }
+            if let Some(v) = settings_toggle_row(
+                ui,
+                "Copy on selection",
+                Some("Automatically copy highlighted terminal text."),
+                settings.copy_on_select,
+                theme,
+            ) {
+                manager.update_settings(|s| s.copy_on_select = v);
+            }
+
+            ui.add_space(10.0);
+            section_heading(ui, "SSH files", theme);
+            if let Some(v) = settings_toggle_row(
+                ui,
+                "SFTP follows terminal folder",
+                Some("Keep the remote file browser in sync with the shell's directory."),
+                settings.sftp_follow_terminal,
+                theme,
+            ) {
+                actions.push(AppAction::SetSftpFollowTerminal(v));
+            }
+        }
+        SettingsTab::Editor => {
+            section_heading(ui, "Display", theme);
+            let d = settings_stepper_row(
+                ui,
+                "Font size",
+                Some("Also: Ctrl + mouse wheel while the editor is focused."),
+                &format!("{:.0} pt", settings.editor_font_size),
+                theme,
+            );
+            if d != 0 {
+                actions.push(AppAction::AdjustEditorFontSize(d as f32));
+            }
+            if let Some(v) = settings_toggle_row(
+                ui,
+                "Line numbers",
+                Some("Show the line number gutter."),
+                settings.editor_line_numbers,
+                theme,
+            ) {
+                manager.update_settings(|s| s.editor_line_numbers = v);
+            }
+            ui.add_space(10.0);
+            section_heading(ui, "Per-file rules", theme);
+            ui.label(
+                RichText::new(
+                    "Indentation, syntax and save behaviour are remembered per file type. \
+                     Change them from the status bar at the bottom of the editor.",
+                )
+                .size(11.5)
+                .color(theme.fg_muted),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "Unrecognised files are coloured by their content (or a generic \
+                     highlighter), so nothing is left plain by accident.",
+                )
+                .size(11.5)
+                .color(theme.fg_muted),
+            );
+        }
+        SettingsTab::Shortcuts => shortcuts_body(ui, modal, settings, manager, theme),
+        SettingsTab::Agents => {
+            section_heading(ui, "MCP server", theme);
+            if let Some(v) = settings_toggle_row(
+                ui,
+                "Enable local agent server",
+                Some("Lets AI tools drive your terminals. Applies on next launch."),
+                settings.agent_enabled,
+                theme,
+            ) {
+                manager.update_settings(|s| s.agent_enabled = v);
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.label(RichText::new("Preferred port").size(12.5).color(theme.fg_primary));
+                    ui.label(
+                        RichText::new("Applied on next launch · default 7878")
+                            .size(10.5)
+                            .color(theme.fg_muted),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let parsed = modal.port_buf.trim().parse::<u16>().ok().filter(|p| *p > 0);
+                    ui.add_enabled_ui(parsed.is_some() && parsed != Some(settings.agent_port), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("Apply").size(12.0))
+                                    .min_size(Vec2::new(64.0, 28.0)),
+                            )
+                            .clicked()
+                            && let Some(p) = parsed
+                        {
+                            manager.update_settings(|s| s.agent_port = p);
+                        }
+                    });
+                    ui.add(
+                        egui::TextEdit::singleline(&mut modal.port_buf)
+                            .desired_width(68.0)
+                            .font(FontId::monospace(12.5)),
+                    );
+                });
+            });
+            if modal.port_buf.trim().parse::<u16>().ok().filter(|p| *p > 0).is_none() {
+                ui.label(
+                    RichText::new("Enter a port between 1 and 65535")
+                        .size(10.5)
+                        .color(theme.status_err),
+                );
+            }
+            ui.add_space(10.0);
+            section_heading(ui, "Access control", theme);
+            ui.label(
+                RichText::new(
+                    "Permission level, token and connection snippets live in the AI Hub \
+                     tab of the sidebar (robot icon in the dock).",
+                )
+                .size(11.5)
+                .color(theme.fg_muted),
+            );
+        }
+    }
+}
+
+fn shortcut_label(manager: &Arc<SessionManager>, id: &str) -> String {
+    if let Some(sid) = id.strip_prefix("snippet:") {
+        return manager
+            .snippets()
+            .into_iter()
+            .find(|s| s.id == sid)
+            .map(|s| format!("Snippet: {}", s.name))
+            .unwrap_or_else(|| id.to_string());
+    }
+    crate::keymap::COMMANDS
+        .iter()
+        .find(|c| c.id == id)
+        .map(|c| c.label.to_string())
+        .unwrap_or_else(|| id.to_string())
+}
+
+fn shortcuts_body(
+    ui: &mut Ui,
+    modal: &mut SettingsModalState,
+    settings: &ams_core::AppSettings,
+    manager: &Arc<SessionManager>,
+    theme: &AppTheme,
+) {
+    use crate::keymap::{COMMANDS, default_text, shortcut_text};
+
+    if let Some(msg) = &modal.shortcut_msg {
+        ui.label(RichText::new(msg).size(11.5).color(theme.accent));
+        ui.add_space(2.0);
+    }
+    let mut start_capture: Option<String> = None;
+    let mut set_text: Option<(String, Option<String>)> = None; // None = reset to default
+
+    let mut groups: Vec<&str> = Vec::new();
+    for c in COMMANDS {
+        if !groups.contains(&c.group) {
+            groups.push(c.group);
+        }
+    }
+    for g in groups {
+        ui.add_space(6.0);
+        section_heading(ui, g, theme);
+        for c in COMMANDS.iter().filter(|c| c.group == g) {
+            let cur = shortcut_text(&settings.keybindings, c.id);
+            match shortcut_row(
+                ui,
+                c.label,
+                &cur,
+                cur != default_text(c.id),
+                modal.capturing.as_deref() == Some(c.id),
+                theme,
+            ) {
+                ShortcutClick::Rebind => start_capture = Some(c.id.to_string()),
+                ShortcutClick::Clear => set_text = Some((c.id.to_string(), Some(String::new()))),
+                ShortcutClick::Reset => set_text = Some((c.id.to_string(), None)),
+                ShortcutClick::None => {}
+            }
+        }
+    }
+
+    let snippets = manager.snippets();
+    ui.add_space(10.0);
+    section_heading(ui, "Snippets & macros", theme);
+    if snippets.is_empty() {
+        ui.label(
+            RichText::new("Create snippets in the sidebar, then give them a key here.")
+                .size(11.5)
+                .color(theme.fg_muted),
+        );
+    } else {
+        ui.label(
+            RichText::new("A bound snippet runs in the focused terminal.")
+                .size(11.0)
+                .color(theme.fg_muted),
+        );
+    }
+    for sn in snippets {
+        let id = format!("snippet:{}", sn.id);
+        let cur = settings.keybindings.get(&id).cloned().unwrap_or_default();
+        match shortcut_row(
+            ui,
+            &sn.name,
+            &cur,
+            false,
+            modal.capturing.as_deref() == Some(id.as_str()),
+            theme,
+        ) {
+            ShortcutClick::Rebind => start_capture = Some(id),
+            ShortcutClick::Clear | ShortcutClick::Reset => set_text = Some((id, None)),
+            ShortcutClick::None => {}
+        }
+    }
+
+    ui.add_space(12.0);
+    if mini_button(ui, "Restore all defaults", 150.0, false, theme).clicked() {
+        manager.update_settings(|s| s.keybindings.clear());
+        modal.capturing = None;
+        modal.shortcut_msg = Some("All shortcuts restored".to_string());
+    }
+    ui.add_space(4.0);
+
+    if let Some((id, val)) = set_text {
+        manager.update_settings(|s| match val {
+            Some(v) => {
+                s.keybindings.insert(id.clone(), v);
+            }
+            None => {
+                s.keybindings.remove(&id);
+            }
+        });
+        modal.capturing = None;
+        modal.shortcut_msg = None;
+    }
+    if let Some(id) = start_capture {
+        modal.capturing = Some(id);
+        modal.shortcut_msg = None;
+    }
+}
+
+enum ShortcutClick {
+    None,
+    Rebind,
+    Clear,
+    Reset,
+}
+
+/// `label ........ [↺] [Ctrl+T] [×]`
+fn shortcut_row(
+    ui: &mut Ui,
+    label: &str,
+    combo: &str,
+    changed: bool,
+    capturing: bool,
+    theme: &AppTheme,
+) -> ShortcutClick {
+    let mut out = ShortcutClick::None;
+    ui.horizontal(|ui| {
+        ui.add_space(10.0);
+        ui.label(RichText::new(label).size(12.5).color(theme.fg_primary));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_space(8.0);
+            if !combo.is_empty() && !capturing
+                && mini_button(ui, "×", 22.0, false, theme)
+                    .on_hover_text("Remove shortcut")
+                    .clicked()
+            {
+                out = ShortcutClick::Clear;
+            }
+            let text = if capturing {
+                "Press keys…  (Esc cancels)".to_string()
+            } else if combo.is_empty() {
+                "Unassigned".to_string()
+            } else {
+                combo.to_string()
+            };
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(168.0, 24.0), Sense::click());
+            let painter = ui.painter();
+            painter.rect_filled(
+                rect,
+                CornerRadius::same(7),
+                if capturing {
+                    theme.accent.gamma_multiply(0.14)
+                } else if resp.hovered() {
+                    theme.bg_hover
+                } else {
+                    theme.bg_panel
+                },
+            );
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(7),
+                Stroke::new(
+                    1.0,
+                    if capturing || resp.hovered() { theme.accent } else { theme.border },
+                ),
+                StrokeKind::Inside,
+            );
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                text,
+                FontId::monospace(11.5),
+                if combo.is_empty() && !capturing { theme.fg_muted } else { theme.fg_primary },
+            );
+            if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                out = ShortcutClick::Rebind;
+            }
+            if changed
+                && !capturing
+                && mini_button(ui, "↺", 22.0, false, theme)
+                    .on_hover_text("Restore default")
+                    .clicked()
+            {
+                out = ShortcutClick::Reset;
+            }
+        });
+    });
+    ui.add_space(1.0);
+    out
+}
+
+fn group_thousands(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Left-hand navigation entry of the settings window.
+fn settings_nav_item(
+    ui: &mut Ui,
+    atlas: &PixelIconAtlas,
+    icon: PixelIcon,
+    label: &str,
+    selected: bool,
+    theme: &AppTheme,
+) -> Response {
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::click());
+    let hovered = response.hovered();
+    let painter = ui.painter();
+    if selected {
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(9),
+            theme.accent.gamma_multiply(0.16),
+        );
+        painter.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(rect.left(), rect.top() + 9.0),
+                Pos2::new(rect.left() + 3.0, rect.bottom() - 9.0),
+            ),
+            CornerRadius::same(2),
+            theme.accent,
+        );
+    } else if hovered {
+        painter.rect_filled(rect, CornerRadius::same(9), theme.bg_hover.gamma_multiply(0.7));
+    }
+    atlas.paint_colored(
+        painter,
+        icon,
+        Rect::from_center_size(
+            Pos2::new(rect.left() + 20.0, rect.center().y),
+            Vec2::splat(16.0),
+        ),
+        if selected { theme.fg_primary } else { theme.fg_muted },
+    );
+    painter.text(
+        Pos2::new(rect.left() + 38.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(13.0),
+        if selected { theme.fg_primary } else { theme.fg_muted },
+    );
+    response.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// Row with a title, optional description and a `−  value  +` stepper. Returns -1, 0 or +1.
+fn settings_stepper_row(
+    ui: &mut Ui,
+    title: &str,
+    desc: Option<&str>,
+    value: &str,
+    theme: &AppTheme,
+) -> i32 {
+    let mut delta = 0;
+    ui.horizontal(|ui| {
+        ui.add_space(10.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.label(RichText::new(title).size(12.5).color(theme.fg_primary));
+            if let Some(d) = desc {
+                ui.label(RichText::new(d).size(10.5).color(theme.fg_muted));
+            }
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_space(10.0);
+            if mini_button(ui, "+", 26.0, false, theme).clicked() {
+                delta = 1;
+            }
+            ui.add_sized(
+                [74.0, 20.0],
+                egui::Label::new(
+                    RichText::new(value)
+                        .size(12.0)
+                        .monospace()
+                        .color(theme.fg_primary),
+                ),
+            );
+            if mini_button(ui, "−", 26.0, false, theme).clicked() {
+                delta = -1;
+            }
+        });
+    });
+    ui.add_space(2.0);
+    delta
 }
 
 fn modal_done_button(ui: &mut Ui, label: &str, theme: &AppTheme) -> bool {
@@ -2140,73 +2725,6 @@ fn favorite_toggle_button(
     );
 
     response.on_hover_cursor(CursorIcon::PointingHand)
-}
-
-pub fn render_sftp_preview_modal(
-    ctx: &Context,
-    preview_opt: &mut Option<SftpPreviewState>,
-    theme: &AppTheme,
-    actions: &mut Vec<AppAction>,
-) {
-    let Some(prev) = preview_opt.as_mut() else {
-        return;
-    };
-
-    let mut close = false;
-    egui::Window::new(format!("SFTP Editor — {}", prev.file_name))
-        .collapsible(false)
-        .resizable(true)
-        .default_size(Vec2::new(620.0, 440.0))
-        .show(ctx, |ui| {
-            ui.label(
-                RichText::new(&prev.remote_path)
-                    .size(11.5)
-                    .color(theme.fg_muted),
-            );
-            if let Some(ref err) = prev.error {
-                ui.colored_label(theme.status_err, err);
-            }
-            egui::ScrollArea::vertical()
-                .max_height(330.0)
-                .show(ui, |ui| {
-                    let resp = ui.add(
-                        egui::TextEdit::multiline(&mut prev.content)
-                            .font(egui::TextStyle::Monospace)
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(18),
-                    );
-                    if resp.changed() {
-                        prev.dirty = true;
-                    }
-                });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(!prev.saving, egui::Button::new("Save to Remote"))
-                    .clicked()
-                {
-                    prev.saving = true;
-                    actions.push(AppAction::SftpSavePreview {
-                        session_id: prev.session_id.clone(),
-                        remote_path: prev.remote_path.clone(),
-                        content: prev.content.clone(),
-                    });
-                }
-                if prev.saving {
-                    ui.spinner();
-                }
-                if prev.dirty {
-                    ui.colored_label(theme.status_warn, "Unsaved changes");
-                }
-                if ui.button("Close").clicked() {
-                    close = true;
-                }
-            });
-        });
-
-    if close {
-        *preview_opt = None;
-    }
 }
 
 pub fn render_search_overlay(
@@ -2604,6 +3122,7 @@ mod tests {
         let mut settings_modal = SettingsModalState {
             open: true,
             port_buf: String::new(),
+            ..Default::default()
         };
         let mut session_editor = Some(SessionEditorState::new_ssh());
         let mut search = SearchOverlayState::default();

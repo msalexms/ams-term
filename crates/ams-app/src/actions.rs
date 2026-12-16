@@ -23,17 +23,6 @@ pub enum WizardProtocol {
     Wsl,
 }
 
-#[derive(Debug, Clone)]
-pub struct SftpPreviewState {
-    pub session_id: SessionId,
-    pub remote_path: String,
-    pub file_name: String,
-    pub content: String,
-    pub dirty: bool,
-    pub saving: bool,
-    pub error: Option<String>,
-}
-
 #[derive(Debug, Default)]
 pub struct SftpBrowserState {
     pub bound_session_id: Option<SessionId>,
@@ -50,7 +39,6 @@ pub struct SftpBrowserState {
     pub new_folder_name: String,
     pub show_new_folder: bool,
     pub pending_delete: Option<(String, bool)>,
-    pub preview: Option<SftpPreviewState>,
 }
 
 #[derive(Debug, Clone)]
@@ -195,6 +183,8 @@ pub enum AppAction {
     },
     CloseSessionEditor,
     DeleteSavedSession(String),
+    /// Asks for confirmation before deleting a saved session.
+    RequestDeleteSavedSession(String),
     ImportSshConfig,
 
     // SFTP
@@ -217,11 +207,19 @@ pub enum AppAction {
         remote_path: String,
         file_name: String,
     },
-    SftpSavePreview {
-        session_id: SessionId,
-        remote_path: String,
-        content: String,
-    },
+    EditorSave(u64),
+    EditorClose(u64),
+    EditorCloseAfterSave(u64),
+    EditorHide,
+    EditorShow,
+    EditorOpenLocalDialog,
+    EditorOpenLocal(String),
+    EditorSetRule(ams_core::EditorRule),
+    EditorToggleSplit,
+    /// Jump from an editor file to the terminal of the session it came from.
+    EditorGotoSession(String),
+    AdjustEditorFontSize(f32),
+    ResetEditorFontSize,
     SftpMkdir {
         session_id: SessionId,
         path: String,
@@ -285,6 +283,7 @@ pub enum AppAction {
     CycleTheme,
     SwitchIconPack(IconPack),
     AdjustFontSize(f32),
+    ResetFontSize,
     OpenSearchOverlay,
     OpenSettingsModal,
     OpenCommandPalette,

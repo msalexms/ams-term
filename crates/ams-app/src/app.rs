@@ -11,15 +11,16 @@ use egui::{Color32, CornerRadius, FontId, Pos2, Rect, RichText, Stroke, Vec2};
 use tokio::sync::mpsc;
 
 use crate::actions::{
-    AppAction, SessionEditorState, SftpPreviewState, SidebarTab, SnippetEditorState,
+    AppAction, SessionEditorState, SidebarTab, SnippetEditorState,
     WizardProtocol,
 };
+use crate::editor::{EditorState, prepare_save, render_editor, MAX_EDIT_BYTES};
 use crate::fonts::install_fonts;
 use crate::home::{icon_for_shell_type, render_home_dashboard};
 use crate::modals::{
     CommandPaletteState, SearchOverlayState, SettingsModalState, render_command_palette,
     render_search_overlay, render_session_editor_modal, render_settings_modal,
-    render_sftp_preview_modal, render_snippet_editor_modal,
+    render_snippet_editor_modal,
 };
 use crate::pixel_icons::{PixelIcon, PixelIconAtlas};
 use crate::sidebar::{SidebarState, render_sftp_island, render_sidebar_drawer};
@@ -46,14 +47,20 @@ pub enum BgMessage {
         error: String,
         from_follow: bool,
     },
-    SftpPreviewLoaded {
+    EditorLoaded {
         session_id: SessionId,
         remote_path: String,
         file_name: String,
-        content: String,
+        bytes: Vec<u8>,
     },
-    SftpPreviewSaved {
-        remote_path: String,
+    EditorSaved {
+        doc_id: u64,
+        hash: u64,
+        path: String,
+    },
+    EditorSaveFailed {
+        doc_id: u64,
+        error: String,
     },
     TunnelStarted(TunnelInfo),
 }
@@ -98,6 +105,13 @@ pub struct AmsTermApp {
     sidebar: SidebarState,
     sidebar_visible: bool,
     sftp_visible: bool,
+    editor: EditorState,
+    editor_close_after_save: std::collections::HashSet<u64>,
+    /// Show the editor next to the terminal instead of replacing it.
+    editor_split: bool,
+    editor_split_ratio: f32,
+    /// In split view: keyboard input goes to the editor (true) or the terminal (false).
+    editor_focus: bool,
     multi_exec: bool,
     session_editor: Option<SessionEditorState>,
     snippet_editor: Option<SnippetEditorState>,
@@ -105,6 +119,10 @@ pub struct AmsTermApp {
     settings_modal: SettingsModalState,
     search_overlay: SearchOverlayState,
     toast: Option<(String, Instant)>,
+    toast_error: bool,
+    /// Developer aid: `AMS_BENCH=<frames>` prints frame-time stats and exits.
+    bench: Option<(usize, Instant, Vec<f32>)>,
+    pending_delete_session: Option<(String, String)>,
     clipboard: Option<arboard::Clipboard>,
     bg_tx: mpsc::UnboundedSender<BgMessage>,
     bg_rx: mpsc::UnboundedReceiver<BgMessage>,
@@ -140,7 +158,7 @@ impl AmsTermApp {
         let shells = manager.detect_shells();
         let (bg_tx, bg_rx) = mpsc::unbounded_channel();
 
-        let app = Self {
+        let mut app = Self {
             manager,
             runtime,
             agent_port,
@@ -158,6 +176,11 @@ impl AmsTermApp {
             sidebar: SidebarState::default(),
             sidebar_visible: settings.sidebar_visible,
             sftp_visible: false,
+            editor: EditorState::default(),
+            editor_close_after_save: Default::default(),
+            editor_split: false,
+            editor_split_ratio: 0.5,
+            editor_focus: true,
             multi_exec: false,
             session_editor: None,
             snippet_editor: None,
@@ -165,6 +188,12 @@ impl AmsTermApp {
             settings_modal: SettingsModalState::default(),
             search_overlay: SearchOverlayState::default(),
             toast: None,
+            toast_error: false,
+            bench: std::env::var("AMS_BENCH")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .map(|n| (n, Instant::now(), Vec::new())),
+            pending_delete_session: None,
             clipboard: arboard::Clipboard::new().ok(),
             bg_tx,
             bg_rx,
@@ -177,6 +206,13 @@ impl AmsTermApp {
         };
 
         app.spawn_local_into("powershell", None, None, true);
+        // `ams-term --edit <file>` opens a file straight in the editor.
+        let args: Vec<String> = std::env::args().collect();
+        if let Some(pos) = args.iter().position(|a| a == "--edit")
+            && let Some(path) = args.get(pos + 1)
+        {
+            app.open_local_path(path);
+        }
         app
     }
 
@@ -194,8 +230,23 @@ impl AmsTermApp {
 
     fn set_toast(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), Instant::now()));
+        self.toast_error = false;
         if let Some(ctx) = &self.egui_ctx {
             ctx.request_repaint();
+        }
+    }
+
+    /// Error toasts stay on screen longer and are drawn with a warning marker.
+    fn set_error_toast(&mut self, msg: impl Into<String>) {
+        self.set_toast(msg);
+        self.toast_error = true;
+    }
+
+    fn toast_total(&self) -> Duration {
+        if self.toast_error {
+            Duration::from_millis(9000)
+        } else {
+            Duration::from_millis(3200)
         }
     }
 
@@ -283,6 +334,14 @@ impl AmsTermApp {
         let manager = self.manager.clone();
         let tx = self.bg_tx.clone();
         let ctx = self.egui_ctx.clone();
+        let target = match (&req.saved_id, &req.host) {
+            (Some(id), _) => manager
+                .get_saved_session(id)
+                .map(|s| format!("{}@{}", s.username, s.host))
+                .unwrap_or_default(),
+            (None, Some(h)) => format!("{}@{h}", req.username.as_deref().unwrap_or("root")),
+            _ => String::new(),
+        };
         self.runtime.spawn(async move {
             match manager.open_ssh(req).await {
                 Ok(session) => {
@@ -293,7 +352,7 @@ impl AmsTermApp {
                     });
                 }
                 Err(e) => {
-                    let _ = tx.send(BgMessage::ErrorToast(format!("SSH failed: {e}")));
+                    let _ = tx.send(BgMessage::ErrorToast(friendly_ssh_error(&e.to_string(), &target)));
                 }
             }
             if let Some(c) = ctx {
@@ -382,7 +441,7 @@ impl AmsTermApp {
                 }
                 BgMessage::ErrorToast(e) => {
                     self.sidebar.sftp.loading = false;
-                    self.set_toast(e);
+                    self.set_error_toast(e);
                 }
                 BgMessage::InfoToast(m) => {
                     self.set_toast(m);
@@ -426,31 +485,33 @@ impl AmsTermApp {
                         }
                     }
                 }
-                BgMessage::SftpPreviewLoaded {
+                BgMessage::EditorLoaded {
                     session_id,
                     remote_path,
                     file_name,
-                    content,
+                    bytes,
                 } => {
                     self.sidebar.sftp.loading = false;
-                    self.sidebar.sftp.preview = Some(SftpPreviewState {
-                        session_id,
-                        remote_path,
-                        file_name,
-                        content,
-                        dirty: false,
-                        saving: false,
-                        error: None,
-                    });
-                }
-                BgMessage::SftpPreviewSaved { remote_path } => {
-                    if let Some(prev) = self.sidebar.sftp.preview.as_mut()
-                        && prev.remote_path == remote_path
+                    let origin = self.session_origin(&session_id);
+                    if let Some(note) =
+                        self.editor.open_remote(session_id, origin, remote_path, file_name, bytes)
                     {
-                        prev.saving = false;
-                        prev.dirty = false;
+                        self.set_toast(note);
                     }
-                    self.set_toast(format!("Saved {remote_path}"));
+                }
+                BgMessage::EditorSaved { doc_id, hash, path } => {
+                    self.editor.mark_saved(doc_id, hash);
+                    if self.editor_close_after_save.remove(&doc_id) {
+                        self.editor.close_doc(doc_id);
+                    }
+                    self.set_toast(format!("Saved {path}"));
+                }
+                BgMessage::EditorSaveFailed { doc_id, error } => {
+                    self.editor_close_after_save.remove(&doc_id);
+                    if let Some(d) = self.editor.doc_mut(doc_id) {
+                        d.saving = false;
+                    }
+                    self.set_error_toast(format!("Save failed: {error}"));
                 }
                 BgMessage::TunnelStarted(info) => {
                     self.set_toast(format!(
@@ -522,6 +583,61 @@ impl AmsTermApp {
         self.manager.set_active_session_id(active_sid);
     }
 
+    /// (display name, `user@host:port`) of the session a remote file was opened from.
+    fn session_origin(&self, session_id: &str) -> (String, String) {
+        match self.manager.get_session(session_id) {
+            Some(s) => {
+                let detail = match &s.kind {
+                    ams_core::SessionKind::Ssh { host, port, username, .. } => {
+                        format!("{username}@{host}:{port}")
+                    }
+                    _ => String::new(),
+                };
+                (s.display_title(), detail)
+            }
+            None => ("remote host".to_string(), String::new()),
+        }
+    }
+
+    /// Opens a file from this machine in the built-in editor.
+    fn open_local_path(&mut self, path: &str) {
+        let p = std::path::Path::new(path);
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string());
+        match std::fs::metadata(p) {
+            Ok(m) if m.len() as usize > MAX_EDIT_BYTES => {
+                self.set_error_toast(format!("{name} is too large to edit"));
+                return;
+            }
+            Err(e) => {
+                self.set_error_toast(format!("Cannot open {name}: {e}"));
+                return;
+            }
+            _ => {}
+        }
+        match std::fs::read(p) {
+            Ok(bytes) => {
+                if bytes.iter().take(8192).any(|b| *b == 0) {
+                    self.set_error_toast(format!("{name} looks binary"));
+                    return;
+                }
+                self.show_home = false;
+                if let Some(note) = self.editor.open_remote(
+                    String::new(),
+                    ("This PC".to_string(), String::new()),
+                    path.to_string(),
+                    name,
+                    bytes,
+                ) {
+                    self.set_toast(note);
+                }
+            }
+            Err(e) => self.set_error_toast(format!("Cannot open {name}: {e}")),
+        }
+    }
+
     fn launch_saved(&mut self, saved_id: &str, target_pane: Option<(u64, PaneId)>) {
         let Some(saved) = self.manager.get_saved_session(saved_id) else {
             return;
@@ -591,7 +707,7 @@ impl AmsTermApp {
                         ));
                         self.spawn_ssh_request(req, None, true);
                     } else {
-                        self.set_toast("Invalid format — use user@host[:port]");
+                        self.set_error_toast("Invalid format — use user@host[:port]");
                     }
                 }
                 AppAction::LaunchSavedSession(saved_id) => {
@@ -674,12 +790,49 @@ impl AmsTermApp {
                                 WizardProtocol::Wsl => format!("WSL ({})", ed.wsl_distro.trim()),
                             };
                         }
-                        if protocol == SavedProtocol::Ssh && ed.host.trim().is_empty() {
-                            ed.error = Some("Remote Host is required for SSH sessions".to_string());
+                        let mut problem: Option<String> = None;
+                        let port_txt = ed.port_str.trim();
+                        let port = if port_txt.is_empty() {
+                            22
+                        } else {
+                            match port_txt.parse::<u16>() {
+                                Ok(p) if p > 0 => p,
+                                _ => {
+                                    problem = Some("Port must be a number between 1 and 65535".to_string());
+                                    22
+                                }
+                            }
+                        };
+                        if protocol == SavedProtocol::Ssh {
+                            if ed.host.trim().is_empty() {
+                                problem = Some("Remote host is required".to_string());
+                            } else if ed.host.contains(char::is_whitespace) {
+                                problem = Some("Remote host can't contain spaces".to_string());
+                            } else if ed.username.trim().is_empty() {
+                                problem = Some("Username is required".to_string());
+                            } else if ed.auth_method == ams_core::AuthMethod::KeyFile {
+                                let kp = ed.key_path.trim();
+                                if kp.is_empty() {
+                                    problem = Some(
+                                        "Choose a private key file (use Browse…), or switch authentication to Auto or Password"
+                                            .to_string(),
+                                    );
+                                } else if !std::path::Path::new(&ams_core::storage::expand_tilde(kp)).is_file() {
+                                    problem = Some(format!("Key file not found: {kp}"));
+                                }
+                            } else if ed.auth_method == ams_core::AuthMethod::Password
+                                && ed.password.is_empty()
+                                && !CredentialVault::get_secret(&ed.id).is_some_and(|p| !p.is_empty())
+                            {
+                                problem = Some("Enter a password, or switch authentication to Auto or Private key".to_string());
+                            }
+                        }
+                        if let Some(msg) = problem {
+                            ed.error = Some(msg);
                             self.session_editor = Some(ed);
                             continue;
                         }
-                        let port = ed.port_str.trim().parse::<u16>().unwrap_or(22);
+                        ed.error = None;
                         let prev = self.manager.get_saved_session(&ed.id);
                         let saved = SavedSession {
                             id: ed.id.clone(),
@@ -721,12 +874,17 @@ impl AmsTermApp {
                         }
                         let saved_id = saved.id.clone();
                         if let Err(e) = self.manager.upsert_saved_session(saved) {
-                            self.set_toast(format!("Failed to save: {e}"));
+                            self.set_error_toast(format!("Failed to save: {e}"));
                         } else if and_connect {
                             self.launch_saved(&saved_id, None);
                         } else {
                             self.set_toast("Session saved");
                         }
+                    }
+                }
+                AppAction::RequestDeleteSavedSession(id) => {
+                    if let Some(sess) = self.manager.get_saved_session(&id) {
+                        self.pending_delete_session = Some((id, sess.name));
                     }
                 }
                 AppAction::DeleteSavedSession(id) => {
@@ -743,10 +901,10 @@ impl AmsTermApp {
                                     "Imported {added} new host(s) ({total} in ~/.ssh/config)"
                                 ));
                             }
-                            Err(e) => self.set_toast(format!("Import save failed: {e}")),
+                            Err(e) => self.set_error_toast(format!("Import save failed: {e}")),
                         }
                     }
-                    Err(e) => self.set_toast(format!("Failed reading ~/.ssh/config: {e}")),
+                    Err(e) => self.set_error_toast(format!("Failed reading ~/.ssh/config: {e}")),
                 },
                 AppAction::SftpNavigate { session_id, path } => {
                     self.sidebar.sftp.pending_follow_path = None;
@@ -782,7 +940,7 @@ impl AmsTermApp {
                             self.sidebar.sftp.pending_follow_path = None;
                             self.trigger_sftp_list_inner(sid, target, false);
                         } else {
-                            self.set_toast("Remote home directory unknown yet — wait for SFTP init");
+                            self.set_error_toast("Remote home directory unknown yet — wait for SFTP init");
                         }
                     }
                 }
@@ -878,56 +1036,147 @@ impl AmsTermApp {
                     remote_path,
                     file_name,
                 } => {
+                    if let Some(idx) = self
+                        .editor
+                        .docs
+                        .iter()
+                        .position(|d| d.session_id == session_id && d.path == remote_path)
+                    {
+                        self.editor.active = idx;
+                        self.editor.visible = true;
+                        continue;
+                    }
                     let Some(sess) = self.manager.get_session(&session_id) else {
                         continue;
                     };
                     let Some(sftp) = sess.sftp() else { continue };
-                    self.sidebar.sftp.loading = true;
+                    self.set_toast(format!("Opening {file_name}…"));
                     let tx = self.bg_tx.clone();
                     let ctx2 = ctx.clone();
                     self.runtime.spawn(async move {
-                        match sftp.read_file(&remote_path, 512 * 1024).await {
+                        let outcome: Result<Vec<u8>, String> = async {
+                            let st = sftp.stat(&remote_path).await.map_err(|e| e.to_string())?;
+                            if st.size as usize > MAX_EDIT_BYTES {
+                                return Err(format!(
+                                    "{file_name} is {:.1} MB — too large to edit, download it instead",
+                                    st.size as f64 / 1048576.0
+                                ));
+                            }
+                            let bytes = sftp
+                                .read_file(&remote_path, MAX_EDIT_BYTES + 1)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            if bytes.len() > MAX_EDIT_BYTES {
+                                return Err(format!("{file_name} is too large to edit"));
+                            }
+                            if bytes.iter().take(8192).any(|b| *b == 0) {
+                                return Err(format!("{file_name} looks binary — download it instead"));
+                            }
+                            Ok(bytes)
+                        }
+                        .await;
+                        match outcome {
                             Ok(bytes) => {
-                                let content = String::from_utf8_lossy(&bytes).into_owned();
-                                let _ = tx.send(BgMessage::SftpPreviewLoaded {
+                                let _ = tx.send(BgMessage::EditorLoaded {
                                     session_id,
                                     remote_path,
                                     file_name,
-                                    content,
+                                    bytes,
                                 });
                             }
+                            Err(error) => {
+                                let _ = tx.send(BgMessage::ErrorToast(error));
+                            }
+                        }
+                        ctx2.request_repaint();
+                    });
+                }
+                AppAction::EditorSave(doc_id) => {
+                    let settings = self.manager.settings();
+                    let Some(doc) = self.editor.doc_mut(doc_id) else {
+                        continue;
+                    };
+                    if doc.read_only || doc.saving || !doc.dirty {
+                        continue;
+                    }
+                    let rule = settings.editor_rule_for(&doc.name);
+                    let (bytes, hash) = prepare_save(doc, &rule);
+                    let (sid, path) = (doc.session_id.clone(), doc.path.clone());
+                    if sid.is_empty() {
+                        if let Some(d) = self.editor.doc_mut(doc_id) {
+                            d.saving = true;
+                        }
+                        let tx = self.bg_tx.clone();
+                        let ctx2 = ctx.clone();
+                        self.runtime.spawn(async move {
+                            match tokio::fs::write(&path, &bytes).await {
+                                Ok(()) => {
+                                    let _ = tx.send(BgMessage::EditorSaved { doc_id, hash, path });
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(BgMessage::EditorSaveFailed { doc_id, error: e.to_string() });
+                                }
+                            }
+                            ctx2.request_repaint();
+                        });
+                        continue;
+                    }
+                    let sftp = self.manager.get_session(&sid).and_then(|s| s.sftp());
+                    let Some(sftp) = sftp else {
+                        self.set_error_toast("Save failed: the SSH session is closed".to_string());
+                        continue;
+                    };
+                    if let Some(d) = self.editor.doc_mut(doc_id) {
+                        d.saving = true;
+                    }
+                    let tx = self.bg_tx.clone();
+                    let ctx2 = ctx.clone();
+                    self.runtime.spawn(async move {
+                        match sftp.write_file(&path, &bytes).await {
+                            Ok(()) => {
+                                let _ = tx.send(BgMessage::EditorSaved { doc_id, hash, path });
+                            }
                             Err(e) => {
-                                let _ = tx.send(BgMessage::SftpError {
-                                    session_id,
+                                let _ = tx.send(BgMessage::EditorSaveFailed {
+                                    doc_id,
                                     error: e.to_string(),
-                                    from_follow: false,
                                 });
                             }
                         }
                         ctx2.request_repaint();
                     });
                 }
-                AppAction::SftpSavePreview {
-                    session_id,
-                    remote_path,
-                    content,
-                } => {
-                    let Some(sess) = self.manager.get_session(&session_id) else {
-                        continue;
-                    };
-                    let Some(sftp) = sess.sftp() else { continue };
-                    let tx = self.bg_tx.clone();
-                    let ctx2 = ctx.clone();
-                    self.runtime.spawn(async move {
-                        match sftp.write_file(&remote_path, content.as_bytes()).await {
-                            Ok(()) => {
-                                let _ = tx.send(BgMessage::SftpPreviewSaved { remote_path });
-                            }
-                            Err(e) => {
-                                let _ = tx.send(BgMessage::ErrorToast(format!("Save failed: {e}")));
-                            }
+                AppAction::EditorClose(doc_id) => {
+                    self.editor_close_after_save.remove(&doc_id);
+                    self.editor.close_doc(doc_id);
+                }
+                AppAction::EditorCloseAfterSave(doc_id) => {
+                    self.editor_close_after_save.insert(doc_id);
+                }
+                AppAction::EditorOpenLocalDialog => {
+                    if let Some(p) = rfd::FileDialog::new().pick_file() {
+                        self.open_local_path(&p.to_string_lossy());
+                    }
+                }
+                AppAction::EditorOpenLocal(path) => {
+                    self.open_local_path(&path);
+                }
+                AppAction::EditorHide => {
+                    self.editor.visible = false;
+                }
+                AppAction::EditorShow => {
+                    if !self.editor.docs.is_empty() {
+                        self.editor.visible = true;
+                        self.show_home = false;
+                    }
+                }
+                AppAction::EditorSetRule(rule) => {
+                    self.manager.update_settings(|st| {
+                        if let Some(r) = st.editor_rules.iter_mut().find(|r| r.ext == rule.ext) {
+                            *r = rule.clone();
+                        } else {
+                            st.editor_rules.push(rule.clone());
                         }
-                        ctx2.request_repaint();
                     });
                 }
                 AppAction::SftpMkdir { session_id, path } => {
@@ -1007,7 +1256,7 @@ impl AmsTermApp {
                     broadcast,
                 } => {
                     if self.tabs.is_empty() || self.show_home {
-                        self.set_toast("Open a terminal tab first");
+                        self.set_error_toast("Open a terminal tab first");
                         continue;
                     }
                     let mut targets = Vec::new();
@@ -1060,7 +1309,7 @@ impl AmsTermApp {
                             description: ed.description.trim().to_string(),
                         };
                         if let Err(e) = self.manager.upsert_snippet(sn) {
-                            self.set_toast(format!("Save snippet failed: {e}"));
+                            self.set_error_toast(format!("Save snippet failed: {e}"));
                         } else {
                             self.set_toast("Snippet saved");
                         }
@@ -1369,7 +1618,7 @@ impl AmsTermApp {
                                     "Exported log to {}",
                                     path.display()
                                 )),
-                                Err(e) => self.set_toast(format!("Export failed: {e}")),
+                                Err(e) => self.set_error_toast(format!("Export failed: {e}")),
                             }
                         }
                     }
@@ -1409,8 +1658,57 @@ impl AmsTermApp {
                 }
                 AppAction::AdjustFontSize(delta) => {
                     self.manager.update_settings(|s| {
-                        s.font_size = (s.font_size + delta).clamp(9.0, 28.0);
+                        s.font_size = (s.font_size + delta).clamp(9.0, 32.0);
                     });
+                    let size = self.manager.settings().font_size;
+                    self.set_toast(format!("Font size {size:.0} pt"));
+                }
+                AppAction::AdjustEditorFontSize(delta) => {
+                    self.manager.update_settings(|s| {
+                        s.editor_font_size = (s.editor_font_size + delta).clamp(9.0, 28.0);
+                    });
+                    let size = self.manager.settings().editor_font_size;
+                    self.set_toast(format!("Editor font size {size:.0} pt"));
+                }
+                AppAction::ResetEditorFontSize => {
+                    self.manager.update_settings(|s| s.editor_font_size = 13.0);
+                    self.set_toast("Editor font size 13 pt");
+                }
+                AppAction::EditorGotoSession(sid) => {
+                    let found = self.tabs.iter().position(|t| {
+                        let mut ids = Vec::new();
+                        t.root.collect_session_ids(&mut ids);
+                        ids.contains(&sid)
+                    });
+                    match found {
+                        Some(idx) => {
+                            self.active_tab_idx = idx;
+                            self.show_home = false;
+                            if !self.editor_split {
+                                self.editor.visible = false;
+                            } else {
+                                self.editor_focus = false;
+                            }
+                            self.manager.set_active_session_id(Some(sid));
+                            self.clear_text_edit_focus(ctx);
+                        }
+                        None => self.set_error_toast("That session is no longer open"),
+                    }
+                }
+                AppAction::EditorToggleSplit => {
+                    self.editor_split = !self.editor_split;
+                    if !self.editor.docs.is_empty() {
+                        self.editor.visible = true;
+                        self.show_home = false;
+                        self.editor_focus = true;
+                    }
+                    if self.editor_split && self.tabs.is_empty() {
+                        self.set_toast("Open a terminal to see it next to the editor");
+                    }
+                }
+                AppAction::ResetFontSize => {
+                    self.manager.update_settings(|s| s.font_size = 14.0);
+                    self.set_toast("Font size 14 pt".to_string());
                 }
                 AppAction::OpenSearchOverlay => {
                     self.search_overlay.open = true;
@@ -1539,77 +1837,197 @@ impl AmsTermApp {
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context, actions: &mut Vec<AppAction>) {
-        let mut tab_switched = false;
+        // While Settings is waiting for a new shortcut, every key belongs to it.
+        if self.settings_modal.capturing.is_some() {
+            return;
+        }
+        let escape_closes = ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            && (self.session_editor.is_some()
+                || self.snippet_editor.is_some()
+                || self.settings_modal.open
+                || self.command_palette.open
+                || self.search_overlay.open);
+        if escape_closes {
+            actions.push(AppAction::CloseModals);
+            return;
+        }
+
+        let editor_on = self.editor.is_active()
+            && !self.show_home
+            && (!self.editor_split || self.tabs.is_empty() || self.editor_focus);
+
+        // Zoom keys act on whichever surface has focus (fixed, not rebindable).
         ctx.input(|i| {
-            if i.key_pressed(egui::Key::Escape)
-                && (self.session_editor.is_some()
-                    || self.snippet_editor.is_some()
-                    || self.settings_modal.open
-                    || self.command_palette.open
-                    || self.search_overlay.open)
-            {
-                actions.push(AppAction::CloseModals);
-                return;
-            }
             let m = i.modifiers;
             if m.ctrl && !m.alt && !m.shift {
-                if i.key_pressed(egui::Key::T) {
-                    actions.push(AppAction::OpenLocalShell {
-                        shell: "powershell".to_string(),
-                        title: None,
-                    });
-                } else if i.key_pressed(egui::Key::W) {
-                    if let Some(sid) = self.active_session_id() {
-                        actions.push(AppAction::CloseSession(sid));
-                    }
-                } else if i.key_pressed(egui::Key::B) {
-                    actions.push(AppAction::ToggleSidebar);
-                } else if i.key_pressed(egui::Key::K) {
-                    actions.push(AppAction::OpenCommandPalette);
-                } else if i.key_pressed(egui::Key::F) {
-                    actions.push(AppAction::OpenSearchOverlay);
-                } else if i.key_pressed(egui::Key::Equals) || i.key_pressed(egui::Key::Plus) {
-                    actions.push(AppAction::AdjustFontSize(1.0));
-                } else if i.key_pressed(egui::Key::Minus) {
-                    actions.push(AppAction::AdjustFontSize(-1.0));
-                } else if let Some(idx) = ctrl_digit_tab_index(i, self.tabs.len()) {
-                    self.active_tab_idx = idx;
-                    self.show_home = false;
-                    tab_switched = true;
-                } else if i.key_pressed(egui::Key::Tab) && self.tabs.len() > 1 {
-                    self.active_tab_idx = (self.active_tab_idx + 1) % self.tabs.len();
-                    self.show_home = false;
-                    tab_switched = true;
-                }
-            } else if m.ctrl && m.shift && !m.alt {
-                if i.key_pressed(egui::Key::D) {
-                    actions.push(AppAction::SplitActivePane(SplitDir::Horizontal));
-                } else if i.key_pressed(egui::Key::E) {
-                    actions.push(AppAction::SplitActivePane(SplitDir::Vertical));
-                } else if i.key_pressed(egui::Key::T) {
-                    actions.push(AppAction::DuplicateTab(self.active_tab_idx));
-                } else if i.key_pressed(egui::Key::Tab) && self.tabs.len() > 1 {
-                    self.active_tab_idx = if self.active_tab_idx == 0 {
-                        self.tabs.len() - 1
+                if i.key_pressed(egui::Key::Equals) || i.key_pressed(egui::Key::Plus) {
+                    actions.push(if editor_on {
+                        AppAction::AdjustEditorFontSize(1.0)
                     } else {
-                        self.active_tab_idx - 1
-                    };
-                    self.show_home = false;
-                    tab_switched = true;
+                        AppAction::AdjustFontSize(1.0)
+                    });
+                } else if i.key_pressed(egui::Key::Minus) {
+                    actions.push(if editor_on {
+                        AppAction::AdjustEditorFontSize(-1.0)
+                    } else {
+                        AppAction::AdjustFontSize(-1.0)
+                    });
+                } else if i.key_pressed(egui::Key::Num0) {
+                    actions.push(if editor_on {
+                        AppAction::ResetEditorFontSize
+                    } else {
+                        AppAction::ResetFontSize
+                    });
                 }
             }
         });
+
+        // While the editor has focus it owns its own Ctrl+ keys (save, find, close…).
+        if editor_on {
+            let owned = ctx.input(|i| {
+                i.modifiers.ctrl
+                    && !i.modifiers.alt
+                    && [
+                        egui::Key::W,
+                        egui::Key::F,
+                        egui::Key::S,
+                        egui::Key::H,
+                        egui::Key::G,
+                        egui::Key::D,
+                        egui::Key::Slash,
+                    ]
+                    .iter()
+                    .any(|k| i.key_pressed(*k))
+            });
+            if owned {
+                return;
+            }
+        }
+
+        let hits = crate::keymap::poll(ctx, &self.manager.settings().keybindings);
+        let mut tab_switched = false;
+        for id in hits {
+            tab_switched |= self.run_command(&id, actions);
+        }
         if tab_switched {
             let sid = self.active_session_id();
             self.manager.set_active_session_id(sid);
             self.clear_text_edit_focus(ctx);
         }
     }
+
+    /// Executes a bound command. Returns true when the active tab changed.
+    fn run_command(&mut self, id: &str, actions: &mut Vec<AppAction>) -> bool {
+        let n = self.tabs.len();
+        if let Some(digit) = id.strip_prefix("tab.").and_then(|d| d.parse::<usize>().ok()) {
+            if n == 0 {
+                return false;
+            }
+            let idx = if digit == 9 { n - 1 } else { digit - 1 };
+            if idx < n {
+                self.active_tab_idx = idx;
+                self.show_home = false;
+                return true;
+            }
+            return false;
+        }
+        if let Some(sn_id) = id.strip_prefix("snippet:") {
+            if let Some(sn) = self.manager.snippets().into_iter().find(|s| s.id == sn_id) {
+                actions.push(AppAction::RunSnippet {
+                    command: sn.command,
+                    send_enter: sn.send_enter,
+                    broadcast: false,
+                });
+            }
+            return false;
+        }
+        match id {
+            "tab.next" if n > 1 => {
+                self.active_tab_idx = (self.active_tab_idx + 1) % n;
+                self.show_home = false;
+                return true;
+            }
+            "tab.prev" if n > 1 => {
+                self.active_tab_idx = if self.active_tab_idx == 0 { n - 1 } else { self.active_tab_idx - 1 };
+                self.show_home = false;
+                return true;
+            }
+            "tab.new" => actions.push(AppAction::OpenLocalShell {
+                shell: "powershell".to_string(),
+                title: None,
+            }),
+            "tab.duplicate" if n > 0 => actions.push(AppAction::DuplicateTab(self.active_tab_idx)),
+            "tab.close" => {
+                if let Some(sid) = self.active_session_id() {
+                    actions.push(AppAction::CloseSession(sid));
+                }
+            }
+            "home" => actions.push(AppAction::ToggleHomeView(!self.show_home)),
+            "pane.split_h" => actions.push(AppAction::SplitActivePane(SplitDir::Horizontal)),
+            "pane.split_v" => actions.push(AppAction::SplitActivePane(SplitDir::Vertical)),
+            "broadcast" => actions.push(AppAction::ToggleMultiExec),
+            "panel.sessions" | "panel.snippets" | "panel.tunnels" | "panel.ai" => {
+                let tab = match id {
+                    "panel.sessions" => SidebarTab::Sessions,
+                    "panel.snippets" => SidebarTab::Snippets,
+                    "panel.tunnels" => SidebarTab::Tunnels,
+                    _ => SidebarTab::AiHub,
+                };
+                let showing = self.sidebar_visible && self.sidebar.active_tab == tab;
+                actions.push(if showing {
+                    AppAction::ToggleSidebar
+                } else {
+                    AppAction::SelectSidebarTab(tab)
+                });
+            }
+            "palette" => actions.push(AppAction::OpenCommandPalette),
+            "sidebar.toggle" => actions.push(AppAction::ToggleSidebar),
+            "sftp.toggle" => actions.push(AppAction::ToggleSftpPanel),
+            "find.terminal" => actions.push(AppAction::OpenSearchOverlay),
+            "settings" => actions.push(AppAction::OpenSettingsModal),
+            "file.open" => actions.push(AppAction::EditorOpenLocalDialog),
+            "editor.toggle" => {
+                if self.editor.docs.is_empty() {
+                    self.set_toast("No files open in the editor");
+                } else {
+                    actions.push(if self.editor.is_active() && !self.show_home {
+                        AppAction::EditorHide
+                    } else {
+                        AppAction::EditorShow
+                    });
+                }
+            }
+            "editor.split" => {
+                if self.editor.docs.is_empty() {
+                    self.set_toast("No files open in the editor");
+                } else {
+                    actions.push(AppAction::EditorToggleSplit);
+                }
+            }
+            _ => {}
+        }
+        false
+    }
 }
 
 impl eframe::App for AmsTermApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if let Some((target, last, dts)) = &mut self.bench {
+            dts.push(last.elapsed().as_secs_f32() * 1000.0);
+            *last = Instant::now();
+            ctx.request_repaint();
+            if dts.len() >= *target {
+                let mut v: Vec<f32> = dts.iter().skip(30).copied().collect();
+                v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let p = |q: f32| v[((v.len() - 1) as f32 * q) as usize];
+                eprintln!(
+                    "AMS_BENCH frames={} p50={:.1}ms p95={:.1}ms max={:.1}ms",
+                    v.len(), p(0.5), p(0.95), v[v.len() - 1]
+                );
+                std::process::exit(0);
+            }
+        }
         self.drain_background();
         self.sync_external_sessions();
 
@@ -1655,6 +2073,16 @@ impl eframe::App for AmsTermApp {
         let mut actions = Vec::new();
         self.handle_global_shortcuts(&ctx, &mut actions);
 
+        // Files dropped onto the window open in the built-in editor.
+        let dropped: Vec<String> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_string_lossy().into_owned())
+                .collect()
+        });
+        actions.extend(dropped.into_iter().map(AppAction::EditorOpenLocal));
+
         // ====================================================================
         // 1. Top bar: brand · tabs · layout · command
         // ====================================================================
@@ -1667,6 +2095,7 @@ impl eframe::App for AmsTermApp {
         };
 
         egui::Panel::top("ams_top_ribbon")
+            .show_separator_line(false)
             .exact_size(TAB_STRIP_H)
             .frame(
                 egui::Frame::new()
@@ -1871,6 +2300,10 @@ impl eframe::App for AmsTermApp {
                     let mut pending_commit_rename: Option<(u64, String)> = None;
                     let mut tab_to_focus: Option<usize> = None;
                     let mut tab_to_close: Option<usize> = None;
+                    let mut tab_rects: Vec<Rect> = Vec::new();
+                    let mut tab_drag_from: Option<usize> = None;
+                    let mut tab_dropped: Option<usize> = None;
+                    let mut pending_move: Option<(usize, usize)> = None;
 
                     if scroll_rect.width() > 8.0 {
                         let mut scroll_ui =
@@ -1979,9 +2412,19 @@ impl eframe::App for AmsTermApp {
                                             .interact(
                                                 tab_rect,
                                                 egui::Id::unique(("ams_tab", tab.id)),
-                                                egui::Sense::click(),
+                                                egui::Sense::click_and_drag(),
                                             )
                                             .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        tab_rects.push(tab_rect);
+                                        if tab_resp.drag_started() {
+                                            tab_to_focus = Some(idx);
+                                        }
+                                        if tab_resp.dragged() {
+                                            tab_drag_from = Some(idx);
+                                        }
+                                        if tab_resp.drag_stopped() {
+                                            tab_dropped = Some(idx);
+                                        }
                                         let hovered = tab_resp.hovered();
                                         let painter = ui.painter().with_clip_rect(
                                             ui.clip_rect().intersect(scroll_rect),
@@ -2032,16 +2475,21 @@ impl eframe::App for AmsTermApp {
                                             ),
                                             Vec2::splat(15.0),
                                         );
-                                        self.atlas.paint_colored(
-                                            &painter,
-                                            proto_icon,
-                                            icon_rect,
-                                            if is_active {
-                                                theme.fg_primary
-                                            } else {
-                                                theme.fg_muted
-                                            },
-                                        );
+                                        // SSH tabs wear their session colour; files opened from the
+                                        // session carry the same colour in the editor.
+                                        let icon_col = match (&sess_opt, &sid_opt) {
+                                            (Some(s), Some(sid))
+                                                if matches!(
+                                                    s.kind,
+                                                    ams_core::SessionKind::Ssh { .. }
+                                                ) =>
+                                            {
+                                                theme.session_color(sid)
+                                            }
+                                            _ if is_active => theme.fg_primary,
+                                            _ => theme.fg_muted,
+                                        };
+                                        self.atlas.paint_colored(&painter, proto_icon, icon_rect, icon_col);
                                         let mut x = icon_rect.right() + gap;
 
                                         if is_renaming {
@@ -2266,6 +2714,41 @@ impl eframe::App for AmsTermApp {
                                             }
                                         });
                                     }
+                                    // Dragging a tab: show the drop position, then reorder on release.
+                                    if let (Some(_), Some(pos)) = (
+                                        tab_drag_from.or(tab_dropped),
+                                        ui.input(|i| i.pointer.interact_pos()),
+                                    ) && let (Some(first), Some(last)) =
+                                        (tab_rects.first(), tab_rects.last())
+                                    {
+                                        let target = tab_rects
+                                            .iter()
+                                            .position(|r| pos.x < r.center().x)
+                                            .unwrap_or(tab_rects.len());
+                                        if tab_drag_from.is_some() {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                                            let x = if target < tab_rects.len() {
+                                                tab_rects[target].left() - 3.0
+                                            } else {
+                                                last.right() + 3.0
+                                            };
+                                            ui.painter()
+                                                .with_clip_rect(scroll_rect)
+                                                .rect_filled(
+                                                    Rect::from_min_max(
+                                                        Pos2::new(x - 1.0, first.top() + 3.0),
+                                                        Pos2::new(x + 1.0, first.bottom() - 3.0),
+                                                    ),
+                                                    CornerRadius::same(1),
+                                                    theme.accent,
+                                                );
+                                        } else if let Some(from) = tab_dropped {
+                                            let to = if target > from { target - 1 } else { target };
+                                            if to != from {
+                                                pending_move = Some((from, to));
+                                            }
+                                        }
+                                    }
                                 });
                             });
                         tabs_end_x = scroll_rect.left()
@@ -2298,6 +2781,20 @@ impl eframe::App for AmsTermApp {
                             .memory_mut(|m| m.request_focus(tab_rename_id(id)));
                     }
 
+                    if let Some((from, to)) = pending_move
+                        && from < self.tabs.len()
+                    {
+                        let active_id = self.tabs.get(self.active_tab_idx).map(|t| t.id);
+                        let moved = self.tabs.remove(from);
+                        self.tabs.insert(to.min(self.tabs.len()), moved);
+                        if let Some(id) = active_id
+                            && let Some(p) = self.tabs.iter().position(|t| t.id == id)
+                        {
+                            self.active_tab_idx = p;
+                        }
+                        tab_to_focus = None;
+                        tab_to_close = None;
+                    }
                     if let Some(idx) = tab_to_focus {
                         self.active_tab_idx = idx;
                         self.show_home = false;
@@ -2388,6 +2885,7 @@ impl eframe::App for AmsTermApp {
         // 2. Bottom bar: readouts (left/right) + floating dock (centre)
         // ====================================================================
         egui::Panel::bottom("ams_status_bar")
+            .show_separator_line(false)
             .exact_size(58.0)
             .frame(
                 egui::Frame::new()
@@ -2400,7 +2898,6 @@ impl eframe::App for AmsTermApp {
                     if let Some(sid) = self.active_session_id()
                         && let Some(sess) = self.manager.get_session(&sid)
                     {
-                        let (cols, rows) = sess.terminal.dimensions();
                         let tunnel_count = sess
                             .tunnels()
                             .map(|t| t.list_tunnels().len())
@@ -2417,13 +2914,6 @@ impl eframe::App for AmsTermApp {
                             RichText::new(sess.shell_type.display_name())
                                 .size(11.5)
                                 .color(theme.fg_primary),
-                        );
-                        status_separator(ui, &theme);
-                        ui.label(
-                            RichText::new(format!("{cols} × {rows}"))
-                                .size(11.0)
-                                .monospace()
-                                .color(theme.fg_muted),
                         );
                         if tunnel_count > 0 {
                             status_separator(ui, &theme);
@@ -2619,6 +3109,7 @@ impl eframe::App for AmsTermApp {
         if self.sidebar_visible {
             let active_sid = self.active_session_id();
             egui::Panel::left("ams_sidebar_drawer")
+            .show_separator_line(false)
                 .resizable(true)
                 .default_size(settings.sidebar_width)
                 .min_size(240.0)
@@ -2657,6 +3148,7 @@ impl eframe::App for AmsTermApp {
         if self.sftp_visible {
             let active_sid = self.active_session_id();
             egui::Panel::right("ams_sftp_island")
+            .show_separator_line(false)
                 .resizable(true)
                 .default_size(360.0)
                 .min_size(280.0)
@@ -2693,8 +3185,7 @@ impl eframe::App for AmsTermApp {
         let modal_open = self.session_editor.is_some()
             || self.snippet_editor.is_some()
             || self.command_palette.open
-            || self.settings_modal.open
-            || self.sidebar.sftp.preview.is_some();
+            || self.settings_modal.open;
 
         let mut toast_anchor: Option<Pos2> = None;
         egui::CentralPanel::default()
@@ -2712,6 +3203,89 @@ impl eframe::App for AmsTermApp {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let content_rect = ui.available_rect_before_wrap();
                 toast_anchor = Some(content_rect.max - Vec2::new(14.0, 14.0));
+                self.editor.can_split = !self.tabs.is_empty();
+                self.editor.split = self.editor_split && !self.tabs.is_empty();
+                let editor_shown = self.editor.is_active() && !self.show_home;
+                let split_mode = editor_shown && self.editor_split && !self.tabs.is_empty();
+                if editor_shown && !split_mode {
+                    let settings_snapshot = self.manager.settings();
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+                        render_editor(
+                            ui,
+                            &mut self.editor,
+                            &theme,
+                            &settings_snapshot,
+                            &self.atlas,
+                            !modal_open && !self.command_palette.open,
+                            &mut actions,
+                        );
+                    });
+                    return;
+                }
+                // Side-by-side: terminal on the left, editor on the right, draggable divider.
+                let mut content_rect = content_rect;
+                if split_mode {
+                    const GAP: f32 = 10.0;
+                    let total_w = (content_rect.width() - GAP).max(200.0);
+                    let ratio = self.editor_split_ratio.clamp(0.2, 0.8);
+                    let term_w = (total_w * ratio).round();
+                    let term_rect = Rect::from_min_size(
+                        content_rect.min,
+                        Vec2::new(term_w, content_rect.height()),
+                    );
+                    let editor_rect = Rect::from_min_max(
+                        Pos2::new(term_rect.right() + GAP, content_rect.top()),
+                        content_rect.max,
+                    );
+                    let handle = Rect::from_min_max(
+                        Pos2::new(term_rect.right(), content_rect.top()),
+                        Pos2::new(editor_rect.left(), content_rect.bottom()),
+                    );
+                    let hresp = ui.interact(handle, egui::Id::unique("ams_split_handle"), egui::Sense::drag());
+                    if hresp.hovered() || hresp.dragged() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                        ui.painter().rect_filled(
+                            Rect::from_center_size(
+                                handle.center(),
+                                Vec2::new(3.0, 48.0),
+                            ),
+                            CornerRadius::same(2),
+                            theme.accent.gamma_multiply(0.8),
+                        );
+                    }
+                    if hresp.dragged() {
+                        self.editor_split_ratio =
+                            (ratio + hresp.drag_delta().x / total_w).clamp(0.2, 0.8);
+                    }
+                    // Whichever side was clicked last owns the keyboard.
+                    let pressed = ui.input(|i| {
+                        i.pointer.primary_pressed().then(|| i.pointer.interact_pos()).flatten()
+                    });
+                    if let Some(pos) = pressed {
+                        if editor_rect.contains(pos) {
+                            self.editor_focus = true;
+                        } else if term_rect.contains(pos) {
+                            if self.editor_focus {
+                                self.editor_focus = false;
+                                self.clear_text_edit_focus(ui.ctx());
+                            }
+                        }
+                    }
+                    let settings_snapshot = self.manager.settings();
+                    let editor_keys = self.editor_focus && !modal_open && !self.command_palette.open;
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(editor_rect), |ui| {
+                        render_editor(
+                            ui,
+                            &mut self.editor,
+                            &theme,
+                            &settings_snapshot,
+                            &self.atlas,
+                            editor_keys,
+                            &mut actions,
+                        );
+                    });
+                    content_rect = term_rect;
+                }
                 if self.show_home || self.tabs.is_empty() {
                     ui.painter().rect_filled(content_rect, CornerRadius::same(14), theme.bg_terminal);
                     ui.painter().rect_stroke(
@@ -2753,6 +3327,7 @@ impl eframe::App for AmsTermApp {
                     leaves.iter().filter_map(|(_, s, _)| s.clone()).collect();
 
                 let allow_kbd = !modal_open
+                    && !(split_mode && self.editor_focus)
                     && !self.search_overlay.open
                     && self.renaming_tab.is_none()
                     && !egui::Popup::is_any_open(ui.ctx());
@@ -2885,8 +3460,24 @@ impl eframe::App for AmsTermApp {
                 sidebar_visible: self.sidebar_visible,
                 sidebar_tab: self.sidebar.active_tab,
                 sftp_visible: self.sftp_visible,
+                editor_docs: self.editor.docs.len(),
+                editor_visible: self.editor.is_active(),
                 multi_exec: self.multi_exec,
+                has_ssh: !self.show_home
+                    && self
+                        .active_session_id()
+                        .and_then(|sid| self.manager.get_session(&sid))
+                        .is_some_and(|s| matches!(s.kind, ams_core::SessionKind::Ssh { .. })),
+                pane_count: if self.show_home {
+                    0
+                } else {
+                    self.tabs
+                        .get(self.active_tab_idx)
+                        .map(|t| t.root.leaf_count())
+                        .unwrap_or(0)
+                },
             },
+            &settings.keybindings,
             &theme,
             &mut actions,
         );
@@ -2896,7 +3487,7 @@ impl eframe::App for AmsTermApp {
             && let Some((msg, at)) = &self.toast
         {
             let elapsed = at.elapsed().as_secs_f32();
-            let total = 3.2_f32;
+            let total = self.toast_total().as_secs_f32();
             if elapsed < total {
                 let fade = 0.4_f32;
                 let remaining = total - elapsed;
@@ -2905,7 +3496,7 @@ impl eframe::App for AmsTermApp {
                 } else {
                     1.0
                 };
-                render_toast_pill(&ctx, anchor, msg, alpha, &theme);
+                render_toast_pill(&ctx, anchor, msg, alpha, self.toast_error, &theme);
             }
         }
 
@@ -2943,7 +3534,66 @@ impl eframe::App for AmsTermApp {
             &self.atlas,
             &mut actions,
         );
-        render_sftp_preview_modal(&ctx, &mut self.sidebar.sftp.preview, &theme, &mut actions);
+
+        if let Some((id, name)) = self.pending_delete_session.clone() {
+            let mut decision: Option<bool> = None;
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                decision = Some(false);
+            }
+            egui::Window::new("Delete session")
+                .title_bar(false)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .fixed_size(Vec2::new(380.0, 0.0))
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme.bg_surface)
+                        .stroke(Stroke::new(1.0, theme.border))
+                        .corner_radius(CornerRadius::same(14))
+                        .inner_margin(egui::Margin::same(20)),
+                )
+                .show(&ctx, |ui| {
+                    ui.label(
+                        egui::RichText::new(format!("Delete \"{name}\"?"))
+                            .size(16.0)
+                            .color(theme.fg_primary),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "The saved connection and its stored password will be removed. This can't be undone.",
+                        )
+                        .size(12.0)
+                        .color(theme.fg_muted),
+                    );
+                    ui.add_space(16.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let del = egui::Button::new(
+                            egui::RichText::new("Delete").color(Color32::WHITE),
+                        )
+                        .fill(theme.status_err)
+                        .min_size(Vec2::new(84.0, 30.0));
+                        if ui.add(del).clicked() {
+                            decision = Some(true);
+                        }
+                        if ui
+                            .add(egui::Button::new("Cancel").min_size(Vec2::new(84.0, 30.0)))
+                            .clicked()
+                        {
+                            decision = Some(false);
+                        }
+                    });
+                });
+            match decision {
+                Some(true) => {
+                    actions.push(AppAction::DeleteSavedSession(id));
+                    self.pending_delete_session = None;
+                }
+                Some(false) => self.pending_delete_session = None,
+                None => {}
+            }
+        }
 
         self.process_actions(actions, &ctx);
         self.sync_sftp_follow(&ctx);
@@ -2959,7 +3609,7 @@ impl eframe::App for AmsTermApp {
             next_repaint = Some(Duration::from_millis(500));
         }
         if let Some((_, at)) = &self.toast {
-            let total = Duration::from_millis(3200);
+            let total = self.toast_total();
             let fade = Duration::from_millis(400);
             let elapsed = at.elapsed();
             if elapsed < total {
@@ -3074,44 +3724,17 @@ fn parse_quick_connect(spec: &str) -> Option<OpenSshRequest> {
     })
 }
 
-fn ctrl_digit_tab_index(input: &egui::InputState, tab_count: usize) -> Option<usize> {
-    if tab_count == 0 {
-        return None;
-    }
-    const DIGIT_KEYS: [(egui::Key, usize); 9] = [
-        (egui::Key::Num1, 1),
-        (egui::Key::Num2, 2),
-        (egui::Key::Num3, 3),
-        (egui::Key::Num4, 4),
-        (egui::Key::Num5, 5),
-        (egui::Key::Num6, 6),
-        (egui::Key::Num7, 7),
-        (egui::Key::Num8, 8),
-        (egui::Key::Num9, 9),
-    ];
-    let digit = DIGIT_KEYS
-        .iter()
-        .find_map(|(key, digit)| input.key_pressed(*key).then_some(*digit))?;
-    if digit == 9 {
-        if tab_count > 9 {
-            Some(tab_count - 1)
-        } else if tab_count > 8 {
-            Some(8)
-        } else {
-            None
-        }
-    } else if tab_count > digit - 1 {
-        Some(digit - 1)
-    } else {
-        None
-    }
-}
-
 struct DockState {
     sidebar_visible: bool,
     sidebar_tab: SidebarTab,
     sftp_visible: bool,
+    editor_docs: usize,
+    editor_visible: bool,
     multi_exec: bool,
+    /// The focused terminal is an SSH session (SFTP only makes sense then).
+    has_ssh: bool,
+    /// Panes in the active tab (broadcast typing needs at least two).
+    pane_count: usize,
 }
 
 fn island_frame(theme: &AppTheme) -> egui::Frame {
@@ -3119,6 +3742,12 @@ fn island_frame(theme: &AppTheme) -> egui::Frame {
         .fill(theme.bg_panel)
         .corner_radius(CornerRadius::same(16))
         .stroke(Stroke::new(1.0, theme.border.gamma_multiply(0.85)))
+        .shadow(egui::Shadow {
+            offset: [0, 4],
+            blur: 18,
+            spread: 0,
+            color: Color32::from_black_alpha(if theme.is_dark_ui { 110 } else { 34 }),
+        })
         .inner_margin(egui::Margin::same(12))
 }
 
@@ -3131,43 +3760,113 @@ fn dock_button(
     theme: &AppTheme,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(42.0), egui::Sense::click());
-    let hovered = response.hovered();
+    let ctx = ui.ctx().clone();
+    let id = response.id;
+
+    // Dock magnification: icons swell towards the pointer and the hovered one lifts.
+    let pointer = ctx.input(|i| i.pointer.hover_pos());
+    let near = pointer
+        .filter(|p| p.y > rect.top() - 26.0 && p.y < rect.bottom() + 14.0)
+        .map(|p| {
+            let falloff = 1.0 - ((p.x - rect.center().x).abs() / 78.0).clamp(0.0, 1.0);
+            falloff * falloff * (3.0 - 2.0 * falloff)
+        })
+        .unwrap_or(0.0);
+    let swell = ctx.animate_value_with_time(id.with("swell"), near, 0.11);
+    let hover = ctx.animate_bool_with_time(id.with("hover"), response.hovered(), 0.10);
+    let press = ctx.animate_bool_with_time(
+        id.with("press"),
+        response.is_pointer_button_down_on(),
+        0.06,
+    );
+    let on = ctx.animate_bool_with_time(id.with("on"), active, 0.16);
+
+    let scale = (1.0 + 0.38 * swell) * (1.0 - 0.10 * press);
+    let lift = -(7.0 * swell + 3.0 * hover);
+    let center = Pos2::new(rect.center().x, rect.center().y + lift);
     let painter = ui.painter();
-    if active {
-        painter.rect_filled(rect, CornerRadius::same(14), with_alpha(theme.fg_primary, 0.10));
-    } else if hovered {
-        painter.rect_filled(rect, CornerRadius::same(14), with_alpha(theme.fg_primary, 0.06));
+
+    // Resting plate for the active item + glow when hovered.
+    if on > 0.01 {
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(14),
+            with_alpha(theme.fg_primary, 0.10 * on),
+        );
     }
-    let col = if active || hovered {
-        theme.fg_primary
-    } else {
-        theme.fg_muted
-    };
+    if hover > 0.01 {
+        for (r, a) in [(26.0, 0.05), (20.0, 0.07), (15.0, 0.09)] {
+            painter.circle_filled(center, r * (0.9 + 0.1 * hover), with_alpha(theme.accent, a * hover));
+        }
+    }
+    let col = lerp_color(theme.fg_muted, theme.fg_primary, hover.max(on));
     atlas.paint_colored(
         painter,
         icon,
-        Rect::from_center_size(rect.center(), Vec2::splat(20.0)),
+        Rect::from_center_size(center, Vec2::splat(20.0 * scale)),
         col,
     );
-    if active {
+    if on > 0.01 {
         painter.circle_filled(
-            Pos2::new(rect.center().x, rect.bottom() - 4.0),
-            2.0,
+            Pos2::new(rect.center().x, rect.bottom() - 3.5),
+            2.0 * on,
             theme.accent,
         );
     }
-    response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(tooltip)
+
+    // Floating label above the hovered item.
+    if hover > 0.02 {
+        let layer = egui::LayerId::new(egui::Order::Tooltip, id.with("label"));
+        let lp = ctx.layer_painter(layer);
+        let galley = lp.layout_no_wrap(
+            tooltip.to_string(),
+            FontId::proportional(11.5),
+            with_alpha(theme.fg_primary, hover),
+        );
+        let size = galley.size() + Vec2::new(18.0, 10.0);
+        let mut min = Pos2::new(
+            rect.center().x - size.x * 0.5,
+            rect.top() - 14.0 - size.y - 6.0 * hover,
+        );
+        let screen = ctx.content_rect();
+        min.x = min.x.clamp(screen.left() + 8.0, (screen.right() - size.x - 8.0).max(8.0));
+        let pill = Rect::from_min_size(min, size);
+        lp.rect_filled(
+            pill.translate(Vec2::new(0.0, 4.0)).expand(1.0),
+            CornerRadius::same(10),
+            Color32::from_black_alpha((70.0 * hover) as u8),
+        );
+        lp.rect_filled(pill, CornerRadius::same(9), with_alpha(theme.bg_surface, hover));
+        lp.rect_stroke(
+            pill,
+            CornerRadius::same(9),
+            Stroke::new(1.0, with_alpha(theme.fg_primary, 0.14 * hover)),
+            egui::StrokeKind::Inside,
+        );
+        lp.galley(pill.min + Vec2::new(9.0, 5.0), galley, theme.fg_primary);
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgba_unmultiplied(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()), l(a.a(), b.a()))
 }
 
 fn render_dock(
     ctx: &egui::Context,
     atlas: &PixelIconAtlas,
     st: DockState,
+    keys: &std::collections::BTreeMap<String, String>,
     theme: &AppTheme,
     actions: &mut Vec<AppAction>,
 ) {
+    // "Label · Shortcut", reading the user's current binding.
+    let tip = |label: &str, id: &str| {
+        let k = crate::keymap::shortcut_text(keys, id);
+        if k.is_empty() { label.to_string() } else { format!("{label} · {k}") }
+    };
     egui::Area::new(egui::Id::unique("ams_dock"))
         .order(egui::Order::Foreground)
         .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -8.0))
@@ -3186,63 +3885,120 @@ fn render_dock(
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        let tabs = [
-                            (SidebarTab::Sessions, PixelIcon::SshServer, "Sessions & hosts · Ctrl+B"),
-                        ];
-                        for (tab, icon, tip) in tabs {
+                        let panel = |ui: &mut egui::Ui,
+                                     actions: &mut Vec<AppAction>,
+                                     tab: SidebarTab,
+                                     icon: PixelIcon,
+                                     label: String| {
                             let active = st.sidebar_visible && st.sidebar_tab == tab;
-                            if dock_button(ui, atlas, icon, tip, active, theme).clicked() {
+                            if dock_button(ui, atlas, icon, &label, active, theme).clicked() {
                                 actions.push(if active {
                                     AppAction::ToggleSidebar
                                 } else {
                                     AppAction::SelectSidebarTab(tab)
                                 });
                             }
-                        }
-                        if dock_button(
+                        };
+                        panel(
                             ui,
-                            atlas,
-                            PixelIcon::Sftp,
-                            "Files (SFTP) next to the terminal",
-                            st.sftp_visible,
-                            theme,
-                        )
-                        .clicked()
+                            actions,
+                            SidebarTab::Sessions,
+                            PixelIcon::SshServer,
+                            format!(
+                                "Sessions & hosts · {} / {}",
+                                crate::keymap::shortcut_text(keys, "sidebar.toggle"),
+                                crate::keymap::shortcut_text(keys, "panel.sessions"),
+                            ),
+                        );
+                        if (st.has_ssh || st.sftp_visible)
+                            && dock_button(
+                                ui,
+                                atlas,
+                                PixelIcon::Sftp,
+                                &tip("Remote files (SFTP) next to the terminal", "sftp.toggle"),
+                                st.sftp_visible,
+                                theme,
+                            )
+                            .clicked()
                         {
                             actions.push(AppAction::ToggleSftpPanel);
                         }
-                        let tabs = [
-                            (SidebarTab::Snippets, PixelIcon::Snippets, "Snippets & macros"),
-                            (SidebarTab::Tunnels, PixelIcon::Tunnel, "SSH tunnels"),
-                            (SidebarTab::AiHub, PixelIcon::AiRobot, "AI Hub & MCP"),
-                        ];
-                        for (tab, icon, tip) in tabs {
-                            let active = st.sidebar_visible && st.sidebar_tab == tab;
-                            if dock_button(ui, atlas, icon, tip, active, theme).clicked() {
-                                actions.push(if active {
-                                    AppAction::ToggleSidebar
+                        if st.editor_docs > 0 {
+                            let n = st.editor_docs;
+                            let label = format!(
+                                "Editor ↔ Terminal · {n} open file{}",
+                                if n == 1 { "" } else { "s" }
+                            );
+                            if dock_button(
+                                ui,
+                                atlas,
+                                PixelIcon::FileCode,
+                                &tip(&label, "editor.toggle"),
+                                st.editor_visible,
+                                theme,
+                            )
+                            .clicked()
+                            {
+                                actions.push(if st.editor_visible {
+                                    AppAction::EditorHide
                                 } else {
-                                    AppAction::SelectSidebarTab(tab)
+                                    AppAction::EditorShow
                                 });
                             }
                         }
+                        panel(
+                            ui,
+                            actions,
+                            SidebarTab::Snippets,
+                            PixelIcon::Snippets,
+                            tip("Snippets & macros", "panel.snippets"),
+                        );
+                        panel(
+                            ui,
+                            actions,
+                            SidebarTab::Tunnels,
+                            PixelIcon::Tunnel,
+                            tip("SSH tunnels", "panel.tunnels"),
+                        );
+                        panel(
+                            ui,
+                            actions,
+                            SidebarTab::AiHub,
+                            PixelIcon::AiRobot,
+                            tip("AI Hub & MCP", "panel.ai"),
+                        );
                         ui.add_space(2.0);
                         v_divider(ui, 22.0, theme.fg_muted.gamma_multiply(0.5));
                         ui.add_space(2.0);
-                        if dock_button(
-                            ui,
-                            atlas,
-                            PixelIcon::MultiExec,
-                            "Broadcast typing to all panes",
-                            st.multi_exec,
-                            theme,
-                        )
-                        .clicked()
+                        if (st.pane_count > 1 || st.multi_exec)
+                            && dock_button(
+                                ui,
+                                atlas,
+                                PixelIcon::MultiExec,
+                                &tip(
+                                    if st.multi_exec {
+                                        "Broadcast typing: ON — typing goes to every pane"
+                                    } else {
+                                        "Broadcast typing to all panes"
+                                    },
+                                    "broadcast",
+                                ),
+                                st.multi_exec,
+                                theme,
+                            )
+                            .clicked()
                         {
                             actions.push(AppAction::ToggleMultiExec);
                         }
-                        if dock_button(ui, atlas, PixelIcon::Settings, "Settings", false, theme)
-                            .clicked()
+                        if dock_button(
+                            ui,
+                            atlas,
+                            PixelIcon::Settings,
+                            &tip("Settings", "settings"),
+                            false,
+                            theme,
+                        )
+                        .clicked()
                         {
                             actions.push(AppAction::OpenSettingsModal);
                         }
@@ -3652,7 +4408,14 @@ fn appearance_theme_item(
         .clicked()
 }
 
-fn render_toast_pill(ctx: &egui::Context, anchor: Pos2, msg: &str, alpha: f32, theme: &AppTheme) {
+fn render_toast_pill(
+    ctx: &egui::Context,
+    anchor: Pos2,
+    msg: &str,
+    alpha: f32,
+    is_error: bool,
+    theme: &AppTheme,
+) {
     let painter = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Foreground,
         egui::Id::unique("ams_toast_pill"),
@@ -3689,32 +4452,74 @@ fn render_toast_pill(ctx: &egui::Context, anchor: Pos2, msg: &str, alpha: f32, t
         egui::StrokeKind::Inside,
     );
     let icon_center = Pos2::new(pill_rect.left() + pad_left + icon_w * 0.5, pill_rect.center().y);
-    painter.circle_filled(
-        icon_center,
-        icon_w * 0.5,
-        with_alpha(theme.accent, 0.22 * alpha),
-    );
-    let check_col = with_alpha(theme.accent, alpha);
-    let check_stroke = Stroke::new(1.8, check_col);
-    painter.line_segment(
-        [
-            Pos2::new(icon_center.x - 4.0, icon_center.y + 0.2),
-            Pos2::new(icon_center.x - 1.2, icon_center.y + 3.0),
-        ],
-        check_stroke,
-    );
-    painter.line_segment(
-        [
-            Pos2::new(icon_center.x - 1.2, icon_center.y + 3.0),
-            Pos2::new(icon_center.x + 4.4, icon_center.y - 3.0),
-        ],
-        check_stroke,
-    );
+    let mark = if is_error { theme.status_err } else { theme.accent };
+    painter.circle_filled(icon_center, icon_w * 0.5, with_alpha(mark, 0.22 * alpha));
+    let mark_stroke = Stroke::new(1.8, with_alpha(mark, alpha));
+    if is_error {
+        painter.line_segment(
+            [
+                Pos2::new(icon_center.x, icon_center.y - 4.2),
+                Pos2::new(icon_center.x, icon_center.y + 0.8),
+            ],
+            mark_stroke,
+        );
+        painter.circle_filled(
+            Pos2::new(icon_center.x, icon_center.y + 3.7),
+            1.1,
+            with_alpha(mark, alpha),
+        );
+    } else {
+        painter.line_segment(
+            [
+                Pos2::new(icon_center.x - 4.0, icon_center.y + 0.2),
+                Pos2::new(icon_center.x - 1.2, icon_center.y + 3.0),
+            ],
+            mark_stroke,
+        );
+        painter.line_segment(
+            [
+                Pos2::new(icon_center.x - 1.2, icon_center.y + 3.0),
+                Pos2::new(icon_center.x + 4.4, icon_center.y - 3.0),
+            ],
+            mark_stroke,
+        );
+    }
     let text_pos = Pos2::new(
         (pill_rect.left() + pad_left + icon_w + icon_gap).round(),
         (pill_rect.center().y - text_size.y * 0.5).round(),
     );
     painter.galley(text_pos, galley, text_color);
+}
+
+/// Turns a raw connection error into one short, actionable sentence.
+pub(crate) fn friendly_ssh_error(raw: &str, target: &str) -> String {
+    let who = if target.is_empty() {
+        "the server".to_string()
+    } else {
+        target.to_string()
+    };
+    let low = raw.to_lowercase();
+    let msg = if low.contains("no key_path was provided") {
+        format!("Can't sign in to {who}: no private key file is set. Edit the session and choose one.")
+    } else if low.contains("authentication failed") {
+        if low.contains("was rejected by the server") && low.contains("public key") {
+            format!("{who} rejected the key. Check the username, and that this key is in the server's authorized_keys.")
+        } else if low.contains("failed to load ssh private key") {
+            format!("Couldn't read the private key for {who}. Check the file path and passphrase.")
+        } else {
+            format!("Sign-in to {who} failed. Check the username, password or key.")
+        }
+    } else if low.contains("refused") {
+        format!("{who} refused the connection. Is the SSH server running and the port correct?")
+    } else if low.contains("timed out") || low.contains("timeout") {
+        format!("Timed out connecting to {who}. Check the host address and your network.")
+    } else if low.contains("failed to lookup") || low.contains("no such host") || low.contains("dns") {
+        format!("Couldn't find the host for {who}. Check the address.")
+    } else {
+        let short: String = raw.chars().take(220).collect();
+        format!("SSH connection failed: {short}")
+    };
+    msg
 }
 
 pub(crate) fn resolve_remote_cwd(raw_cwd: &str, home_dir: Option<&str>) -> Option<String> {
@@ -3752,7 +4557,19 @@ fn normalize_abs_posix(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_remote_cwd;
+    use super::{friendly_ssh_error, resolve_remote_cwd};
+
+    #[test]
+    fn ssh_errors_become_short_actionable_messages() {
+        let raw = "SSH authentication failed for root@h:22. Attempted: default key 'k', none. Details: key-file authentication was selected but no key_path was provided; default key 'k' was rejected by the server.";
+        let m = friendly_ssh_error(raw, "root@h");
+        assert!(m.contains("no private key file"), "{m}");
+        let m = friendly_ssh_error("SSH authentication failed for a@b:22. Attempted: password.", "a@b");
+        assert!(m.starts_with("Sign-in to a@b failed"), "{m}");
+        let m = friendly_ssh_error("Connection refused (os error 10061)", "a@b");
+        assert!(m.contains("refused"), "{m}");
+        assert!(m.len() < 140);
+    }
 
     #[test]
     fn resolves_remote_tilde_and_absolute_paths() {

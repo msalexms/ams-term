@@ -231,12 +231,48 @@ pub fn render_home_dashboard(
                         for (i, s) in left_rows.iter().enumerate() {
                             let (icon, meta) = saved_row_info(s);
                             let selected = !query.is_empty() && i == sel;
-                            let resp = list_row(
-                                ui, atlas, icon, &s.name, &meta, selected, s.favorite, theme,
+                            let (resp, hit) = list_row_ex(
+                                ui, atlas, icon, &s.name, &meta, selected, s.favorite, true,
+                                theme,
                             );
-                            if resp.clicked() {
-                                actions.push(AppAction::LaunchSavedSession(s.id.clone()));
+                            match hit {
+                                RowHit::Edit => {
+                                    actions.push(AppAction::OpenSessionEditor(Some(s.clone())))
+                                }
+                                RowHit::Delete => actions
+                                    .push(AppAction::RequestDeleteSavedSession(s.id.clone())),
+                                RowHit::Open => {
+                                    actions.push(AppAction::LaunchSavedSession(s.id.clone()))
+                                }
+                                RowHit::None => {}
                             }
+                            resp.context_menu(|ui| {
+                                if ui.button("Connect").clicked() {
+                                    actions.push(AppAction::LaunchSavedSession(s.id.clone()));
+                                    ui.close();
+                                }
+                                if ui.button("Edit…").clicked() {
+                                    actions.push(AppAction::OpenSessionEditor(Some(s.clone())));
+                                    ui.close();
+                                }
+                                if ui
+                                    .button(if s.favorite { "Unpin" } else { "Pin to Favorites" })
+                                    .clicked()
+                                {
+                                    actions.push(AppAction::ToggleFavorite(s.id.clone()));
+                                    ui.close();
+                                }
+                                if ui.button("Duplicate").clicked() {
+                                    actions.push(AppAction::DuplicateSavedSession(s.id.clone()));
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button("Delete…").clicked() {
+                                    actions
+                                        .push(AppAction::RequestDeleteSavedSession(s.id.clone()));
+                                    ui.close();
+                                }
+                            });
                         }
                     };
                     let render_right = |ui: &mut Ui, actions: &mut Vec<AppAction>| {
@@ -361,6 +397,14 @@ fn list_header(ui: &mut Ui, title: &str, theme: &AppTheme) {
     ui.add_space(6.0);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowHit {
+    None,
+    Open,
+    Edit,
+    Delete,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn list_row(
     ui: &mut Ui,
@@ -372,6 +416,22 @@ fn list_row(
     pinned: bool,
     theme: &AppTheme,
 ) -> egui::Response {
+    list_row_ex(ui, atlas, icon, title, meta, selected, pinned, false, theme).0
+}
+
+/// A list row; with `with_actions` it shows edit/delete buttons while hovered.
+#[allow(clippy::too_many_arguments)]
+fn list_row_ex(
+    ui: &mut Ui,
+    atlas: &PixelIconAtlas,
+    icon: PixelIcon,
+    title: &str,
+    meta: &str,
+    selected: bool,
+    pinned: bool,
+    with_actions: bool,
+    theme: &AppTheme,
+) -> (egui::Response, RowHit) {
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, ROW_H), Sense::click());
     let hovered = resp.hovered();
@@ -419,7 +479,21 @@ fn list_row(
         FontId::monospace(10.5),
         theme.fg_muted.gamma_multiply(0.9),
     );
-    let meta_w = meta_galley.size().x.min(w * 0.45);
+    let show_actions = with_actions && hovered;
+    let btn = 24.0;
+    let edit_rect = Rect::from_center_size(
+        Pos2::new(rect.right() - 10.0 - btn * 1.5 - 4.0, rect.center().y),
+        Vec2::splat(btn),
+    );
+    let del_rect = Rect::from_center_size(
+        Pos2::new(rect.right() - 10.0 - btn * 0.5, rect.center().y),
+        Vec2::splat(btn),
+    );
+    let meta_w = if show_actions {
+        btn * 2.0 + 4.0
+    } else {
+        meta_galley.size().x.min(w * 0.45)
+    };
     let title_max = (w - 44.0 - meta_w - 22.0 - if pinned { 16.0 } else { 0.0 }).max(40.0);
     let title_txt = elide_text(ui, title, FontId::proportional(13.0), title_max);
     let painter = ui.painter();
@@ -445,16 +519,59 @@ fn list_row(
             theme.fg_muted,
         );
     }
-    painter.with_clip_rect(Rect::from_min_max(
-        Pos2::new(rect.right() - 10.0 - meta_w, rect.top()),
-        rect.right_bottom(),
-    ))
-    .galley(
-        Pos2::new(rect.right() - 10.0 - meta_galley.size().x.min(meta_w), rect.center().y - meta_galley.size().y * 0.5),
-        meta_galley,
-        theme.fg_muted,
-    );
-    resp.on_hover_cursor(CursorIcon::PointingHand)
+    let pointer = ui.input(|i| i.pointer.hover_pos());
+    let over_edit = show_actions && pointer.is_some_and(|p| edit_rect.contains(p));
+    let over_del = show_actions && pointer.is_some_and(|p| del_rect.contains(p));
+    if show_actions {
+        for (r, ic, over, tip) in [
+            (edit_rect, PixelIcon::Edit, over_edit, "Edit session"),
+            (del_rect, PixelIcon::Trash, over_del, "Delete session"),
+        ] {
+            if over {
+                painter.rect_filled(r, CornerRadius::same(6), theme.fg_primary.gamma_multiply(0.12));
+            }
+            atlas.paint_colored(
+                painter,
+                ic,
+                Rect::from_center_size(r.center(), Vec2::splat(13.0)),
+                if over { theme.fg_primary } else { theme.fg_muted },
+            );
+            let _ = tip;
+        }
+    } else {
+        painter
+            .with_clip_rect(Rect::from_min_max(
+                Pos2::new(rect.right() - 10.0 - meta_w, rect.top()),
+                rect.right_bottom(),
+            ))
+            .galley(
+                Pos2::new(
+                    rect.right() - 10.0 - meta_galley.size().x.min(meta_w),
+                    rect.center().y - meta_galley.size().y * 0.5,
+                ),
+                meta_galley,
+                theme.fg_muted,
+            );
+    }
+    let hit = if resp.clicked() {
+        if over_edit {
+            RowHit::Edit
+        } else if over_del {
+            RowHit::Delete
+        } else {
+            RowHit::Open
+        }
+    } else {
+        RowHit::None
+    };
+    let resp = if over_edit {
+        resp.on_hover_text("Edit session")
+    } else if over_del {
+        resp.on_hover_text("Delete session")
+    } else {
+        resp
+    };
+    (resp.on_hover_cursor(CursorIcon::PointingHand), hit)
 }
 
 fn link_action(

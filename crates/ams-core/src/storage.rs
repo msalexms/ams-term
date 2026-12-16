@@ -373,6 +373,80 @@ fn default_true() -> bool {
     true
 }
 
+/// Per-extension editor behaviour (`ext` is lower-case without dot, `*` = fallback).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EditorRule {
+    pub ext: String,
+    pub tab_width: u8,
+    pub use_spaces: bool,
+    pub word_wrap: bool,
+    /// `auto` or a language id (`rust`, `python`, `json`, `plain`, …).
+    pub syntax: String,
+    pub trim_trailing_ws: bool,
+    pub final_newline: bool,
+    pub auto_indent: bool,
+}
+
+impl Default for EditorRule {
+    fn default() -> Self {
+        Self {
+            ext: "*".to_string(),
+            tab_width: 4,
+            use_spaces: true,
+            word_wrap: false,
+            syntax: "auto".to_string(),
+            trim_trailing_ws: false,
+            final_newline: false,
+            auto_indent: true,
+        }
+    }
+}
+
+impl EditorRule {
+    pub fn new(ext: &str, tab_width: u8, use_spaces: bool, word_wrap: bool) -> Self {
+        Self {
+            ext: ext.to_string(),
+            tab_width,
+            use_spaces,
+            word_wrap,
+            ..Self::default()
+        }
+    }
+}
+
+pub fn default_editor_rules() -> Vec<EditorRule> {
+    let mut v = vec![
+        EditorRule::new("*", 4, true, false),
+        EditorRule::new("rs", 4, true, false),
+        EditorRule::new("py", 4, true, false),
+        EditorRule::new("go", 4, false, false),
+        EditorRule::new("c", 4, true, false),
+        EditorRule::new("h", 4, true, false),
+        EditorRule::new("cpp", 4, true, false),
+        EditorRule::new("java", 4, true, false),
+        EditorRule::new("php", 4, true, false),
+        EditorRule::new("sql", 2, true, false),
+        EditorRule::new("makefile", 8, false, false),
+        EditorRule::new("mk", 8, false, false),
+    ];
+    for ext in [
+        "js", "mjs", "ts", "tsx", "jsx", "json", "yml", "yaml", "html", "css", "scss", "xml",
+        "sh", "bash", "zsh", "toml", "lua",
+    ] {
+        v.push(EditorRule::new(ext, 2, true, false));
+    }
+    for ext in ["md", "txt", "log"] {
+        v.push(EditorRule::new(ext, 2, true, true));
+    }
+    for ext in ["conf", "ini", "cfg", "service", "env", "properties"] {
+        let mut r = EditorRule::new(ext, 4, true, false);
+        r.final_newline = true;
+        v.push(r);
+    }
+    v
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -397,6 +471,32 @@ pub struct AppSettings {
     /// Internal schema version for one-time appearance upgrades.
     #[serde(default)]
     pub appearance_version: u8,
+    #[serde(default = "default_editor_font_size")]
+    pub editor_font_size: f32,
+    #[serde(default = "default_true")]
+    pub editor_line_numbers: bool,
+    #[serde(default = "default_editor_rules")]
+    pub editor_rules: Vec<EditorRule>,
+    /// Keyboard shortcut overrides: command id → `Ctrl+Shift+X` (empty = unassigned).
+    #[serde(default)]
+    pub keybindings: std::collections::BTreeMap<String, String>,
+}
+
+fn default_editor_font_size() -> f32 {
+    13.5
+}
+
+impl AppSettings {
+    /// Rule for `file_name`: exact lower-cased file name (e.g. `makefile`), then extension, then `*`.
+    pub fn editor_rule_for(&self, file_name: &str) -> EditorRule {
+        let lower = file_name.to_lowercase();
+        let ext = lower.rsplit_once('.').map(|(_, e)| e.to_string());
+        let find = |key: &str| self.editor_rules.iter().find(|r| r.ext == key).cloned();
+        find(&lower)
+            .or_else(|| ext.as_deref().and_then(find))
+            .or_else(|| find("*"))
+            .unwrap_or_default()
+    }
 }
 
 impl Default for AppSettings {
@@ -405,7 +505,7 @@ impl Default for AppSettings {
             theme: ThemeName::MonoIce,
             icon_pack: IconPack::Signal,
             font_size: 14.0,
-            font_family: "Cascadia Mono".to_string(),
+            font_family: "OpenMono".to_string(),
             scrollback_lines: 10_000,
             agent_port: 7878,
             agent_enabled: true,
@@ -417,7 +517,11 @@ impl Default for AppSettings {
             sidebar_width: 288.0,
             compact_toolbar: false,
             sftp_follow_terminal: true,
-            appearance_version: 3,
+            appearance_version: 4,
+            editor_font_size: default_editor_font_size(),
+            editor_line_numbers: true,
+            editor_rules: default_editor_rules(),
+            keybindings: Default::default(),
         }
     }
 }
@@ -461,6 +565,14 @@ impl AppSettings {
                 settings.icon_pack = IconPack::Signal;
             }
             settings.appearance_version = 3;
+            let _ = settings.save_default();
+        }
+        if settings.appearance_version < 4 {
+            // OpenMono is now the bundled default terminal face.
+            if settings.font_family == "Cascadia Mono" || settings.font_family.is_empty() {
+                settings.font_family = "OpenMono".to_string();
+            }
+            settings.appearance_version = 4;
             let _ = settings.save_default();
         }
         settings
@@ -718,6 +830,6 @@ font_size = 13.0
         let defaults = AppSettings::default();
         assert_eq!(defaults.theme, ThemeName::MonoIce);
         assert_eq!(defaults.icon_pack, IconPack::Signal);
-        assert_eq!(defaults.appearance_version, 3);
+        assert_eq!(defaults.appearance_version, 4);
     }
 }

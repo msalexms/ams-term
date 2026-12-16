@@ -172,29 +172,9 @@ pub fn render_terminal_pane(
         );
         cursor_x += 15.0 + 7.0;
 
-        // Right-aligned grid size readout (mono).
-        let (cols, rows) = session.terminal.dimensions();
-        let dims_galley = ui.fonts_mut(|f| {
-            f.layout_no_wrap(
-                format!("{cols}×{rows}"),
-                FontId::monospace(10.0),
-                theme.fg_muted.gamma_multiply(0.8),
-            )
-        });
-        let dims_w = dims_galley.size().x;
-        let dims_x = controls_left - dims_w;
-        let show_dims = dims_x > cursor_x + 120.0;
-        if show_dims {
-            painter.galley_with_override_text_color(
-                Pos2::new(dims_x, mid_y - dims_galley.size().y * 0.5),
-                dims_galley,
-                theme.fg_muted.gamma_multiply(0.8),
-            );
-        }
-
         let ai_recent = session.is_ai_active_recently();
         let spark_space = if ai_recent { 4.0 + 12.0 } else { 0.0 };
-        let right_limit = if show_dims { dims_x - 10.0 } else { controls_left };
+        let right_limit = controls_left;
         let max_title_w = (right_limit - cursor_x - spark_space).max(0.0);
         let title_font = FontId::proportional(12.0);
         let title_color = if opts.is_focused {
@@ -1021,6 +1001,11 @@ pub fn render_terminal_pane(
     }
 
     if response.hovered() {
+        // Ctrl + wheel zooms the terminal font (egui turns it into a zoom delta).
+        let steps = zoom_steps(ui.ctx());
+        if steps != 0 {
+            actions.push(AppAction::AdjustFontSize(steps as f32));
+        }
         let scroll_delta = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll_delta.abs() > 0.1 {
             let lines = ((scroll_delta / 24.0).round() as i32)
@@ -1972,5 +1957,68 @@ mod tests {
             &mut meta_res,
         );
         assert_eq!(meta_res.bytes_to_send, b"\x1bb");
+    }
+}
+
+
+/// Turns Ctrl+wheel / pinch zoom into whole font-size steps.
+///
+/// egui reports a continuous zoom factor spread over many frames, so adjusting the font on
+/// every frame made zooming race through the whole range. Here the factor is accumulated and
+/// a single point is granted per ~one wheel notch; stale leftovers are dropped after a pause.
+pub fn zoom_steps(ctx: &egui::Context) -> i32 {
+    const STEP: f32 = 0.30; // ln(zoom) needed per 1 pt (≈ one notch of the wheel)
+    let id = egui::Id::unique("ams_zoom_accumulator");
+    let (zoom, now) = ctx.input(|i| (i.zoom_delta(), i.time));
+    let (mut acc, last): (f32, f64) = ctx.data(|d| d.get_temp(id)).unwrap_or((0.0, now));
+    if now - last > 0.35 {
+        acc = 0.0;
+    }
+    if (zoom - 1.0).abs() < 1e-4 {
+        ctx.data_mut(|d| d.insert_temp(id, (acc, last)));
+        return 0;
+    }
+    acc += zoom.ln();
+    let mut steps = 0;
+    while acc >= STEP {
+        acc -= STEP;
+        steps += 1;
+    }
+    while acc <= -STEP {
+        acc += STEP;
+        steps -= 1;
+    }
+    ctx.data_mut(|d| d.insert_temp(id, (acc, now)));
+    steps
+}
+
+#[cfg(test)]
+mod zoom_tests {
+    use super::zoom_steps;
+
+    fn run_zoom(ctx: &egui::Context, factor: f32, time: f64) -> i32 {
+        let mut out = 0;
+        let raw = egui::RawInput {
+            time: Some(time),
+            events: vec![egui::Event::Zoom(factor)],
+            ..Default::default()
+        };
+        let mut o = ctx.run_ui(raw, |ui| out = zoom_steps(ui.ctx()));
+        o.textures_delta.clear();
+        out
+    }
+
+    #[test]
+    fn one_wheel_notch_is_about_one_point_not_a_runaway() {
+        let ctx = egui::Context::default();
+        // A notch (≈ +0.25 in ln space) spread over many small frames.
+        let total: i32 = (0..20).map(|f| run_zoom(&ctx, 1.0125, f as f64 * 0.016)).sum();
+        assert!(total <= 1, "one notch must not jump {total} points");
+        // A long scroll accumulates proportionally.
+        let long: i32 = (0..200).map(|f| run_zoom(&ctx, 1.0125, 1.0 + f as f64 * 0.016)).sum();
+        assert!((6..=9).contains(&long), "got {long}");
+        // Zooming out is symmetric.
+        let out: i32 = (0..200).map(|f| run_zoom(&ctx, 0.9875, 10.0 + f as f64 * 0.016)).sum();
+        assert!((-9..=-6).contains(&out), "got {out}");
     }
 }
