@@ -448,6 +448,14 @@ pub fn default_editor_rules() -> Vec<EditorRule> {
     v
 }
 
+/// One terminal tab remembered between runs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum WorkspaceEntry {
+    Local { shell: String },
+    Ssh { saved_id: String },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -478,6 +486,12 @@ pub struct AppSettings {
     pub editor_line_numbers: bool,
     #[serde(default = "default_editor_rules")]
     pub editor_rules: Vec<EditorRule>,
+    /// Reopen the tabs and local files from the last session at startup.
+    pub restore_tabs: bool,
+    /// Tabs open when the app last closed (written on exit).
+    pub workspace: Vec<WorkspaceEntry>,
+    pub workspace_active: usize,
+    pub workspace_files: Vec<String>,
     /// Keyboard shortcut overrides: command id → `Ctrl+Shift+X` (empty = unassigned).
     #[serde(default)]
     pub keybindings: std::collections::BTreeMap<String, String>,
@@ -522,6 +536,10 @@ impl Default for AppSettings {
             editor_font_size: default_editor_font_size(),
             editor_line_numbers: true,
             editor_rules: default_editor_rules(),
+            restore_tabs: true,
+            workspace: Vec::new(),
+            workspace_active: 0,
+            workspace_files: Vec::new(),
             keybindings: Default::default(),
         }
     }
@@ -822,6 +840,22 @@ impl CredentialVault {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_round_trips_through_toml() {
+        let mut s = AppSettings::default();
+        s.workspace = vec![
+            WorkspaceEntry::Local { shell: "pwsh".into() },
+            WorkspaceEntry::Ssh { saved_id: "abc".into() },
+        ];
+        s.workspace_active = 1;
+        s.workspace_files = vec!["C:/a.txt".into()];
+        let text = toml::to_string_pretty(&s).expect("serialize");
+        let back: AppSettings = toml::from_str(&text).expect("parse");
+        assert_eq!(back.workspace, s.workspace);
+        assert_eq!(back.workspace_active, 1);
+        assert!(back.restore_tabs);
+    }
 
     #[test]
     fn settings_writer_coalesces_bursts_into_latest_state() {

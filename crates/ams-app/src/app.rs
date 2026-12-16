@@ -221,7 +221,10 @@ impl AmsTermApp {
             last_font_family: settings.font_family.clone(),
         };
 
-        app.spawn_local_into("powershell", None, None, true);
+        let restored = app.restore_workspace(&settings);
+        if !restored {
+            app.spawn_local_into("powershell", None, None, true);
+        }
         // `ams-term --edit <file>` opens a file straight in the editor.
         let args: Vec<String> = std::env::args().collect();
         if let Some(pos) = args.iter().position(|a| a == "--edit")
@@ -230,6 +233,85 @@ impl AmsTermApp {
             app.open_local_path(path);
         }
         app
+    }
+
+    /// Reopens last session's tabs and local files. Returns `false` if there was nothing to restore.
+    fn restore_workspace(&mut self, settings: &ams_core::AppSettings) -> bool {
+        use ams_core::WorkspaceEntry;
+        if !settings.restore_tabs || self.bench.is_some() {
+            return false;
+        }
+        let mut any = false;
+        for (i, entry) in settings.workspace.iter().enumerate() {
+            let focus = i == settings.workspace_active.min(settings.workspace.len().saturating_sub(1));
+            match entry {
+                WorkspaceEntry::Local { shell } => {
+                    self.spawn_local_into(shell, None, None, focus);
+                    any = true;
+                }
+                WorkspaceEntry::Ssh { saved_id } => {
+                    if self.manager.get_saved_session(saved_id).is_some() {
+                        self.launch_saved(saved_id, None);
+                        any = true;
+                    }
+                }
+            }
+        }
+        for f in &settings.workspace_files {
+            if std::path::Path::new(f).is_file() {
+                self.open_local_path(f);
+            }
+        }
+        if !self.editor.docs.is_empty() {
+            // Files come back in the background; the terminal stays the landing view.
+            self.editor.visible = false;
+        }
+        any
+    }
+
+    /// Snapshot of what's open, written on exit so the next launch can restore it.
+    fn save_workspace(&self) {
+        use ams_core::WorkspaceEntry;
+        let mut entries: Vec<WorkspaceEntry> = Vec::new();
+        let mut active = 0usize;
+        for (ti, tab) in self.tabs.iter().enumerate() {
+            let mut sids = Vec::new();
+            tab.root.collect_session_ids(&mut sids);
+            for sid in sids {
+                let Some(sess) = self.manager.get_session(&sid) else { continue };
+                let entry = match &sess.kind {
+                    ams_core::SessionKind::Local { shell, .. } => WorkspaceEntry::Local {
+                        shell: match shell {
+                            ShellType::Cmd => "cmd".to_string(),
+                            ShellType::Pwsh => "pwsh".to_string(),
+                            ShellType::Bash => "bash".to_string(),
+                            ShellType::Wsl(d) => d.clone(),
+                            _ => "powershell".to_string(),
+                        },
+                    },
+                    ams_core::SessionKind::Ssh { saved_id: Some(id), .. } => {
+                        WorkspaceEntry::Ssh { saved_id: id.clone() }
+                    }
+                    _ => continue,
+                };
+                if ti == self.active_tab_idx {
+                    active = entries.len();
+                }
+                entries.push(entry);
+            }
+        }
+        let files: Vec<String> = self
+            .editor
+            .docs
+            .iter()
+            .filter(|d| d.session_id.is_empty())
+            .map(|d| d.path.clone())
+            .collect();
+        self.manager.update_settings(|s| {
+            s.workspace = entries;
+            s.workspace_active = active;
+            s.workspace_files = files;
+        });
     }
 
     fn alloc_tab_id(&mut self) -> u64 {
@@ -3870,6 +3952,7 @@ impl eframe::App for AmsTermApp {
     }
 
     fn on_exit(&mut self) {
+        self.save_workspace();
         self.manager.flush_settings();
         if let Some(cb) = self.on_exit_cb.take() {
             cb();

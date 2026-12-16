@@ -1965,6 +1965,18 @@ fn settings_section_body(
             }
 
             ui.add_space(10.0);
+            section_heading(ui, "Startup", theme);
+            if let Some(v) = settings_toggle_row(
+                ui,
+                "Restore tabs on startup",
+                Some("Reopen the terminals, saved SSH sessions and local files from last time."),
+                settings.restore_tabs,
+                theme,
+            ) {
+                manager.update_settings(|s| s.restore_tabs = v);
+            }
+
+            ui.add_space(10.0);
             section_heading(ui, "SSH files", theme);
             if let Some(v) = settings_toggle_row(
                 ui,
