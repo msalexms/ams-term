@@ -122,6 +122,8 @@ pub struct AmsTermApp {
     next_pane_id: u64,
     pane_views: HashMap<SessionId, TerminalViewState>,
     known_sessions: HashSet<SessionId>,
+    /// Last output sequence the user has seen per session, to flag activity in background tabs.
+    seen_seq: HashMap<SessionId, u64>,
     sidebar: SidebarState,
     sidebar_visible: bool,
     sftp_visible: bool,
@@ -193,6 +195,7 @@ impl AmsTermApp {
             next_pane_id: 1,
             pane_views: HashMap::new(),
             known_sessions: HashSet::new(),
+            seen_seq: HashMap::new(),
             sidebar: SidebarState::default(),
             sidebar_visible: settings.sidebar_visible,
             sftp_visible: false,
@@ -316,6 +319,27 @@ impl AmsTermApp {
             s.workspace_active = active;
             s.workspace_files = files;
         });
+    }
+
+    /// Marks the visible tab as seen and returns ids of other tabs that printed something since.
+    fn update_tab_activity(&mut self) -> HashSet<u64> {
+        let mut unread = HashSet::new();
+        let visible = if self.show_home { None } else { Some(self.active_tab_idx) };
+        for (idx, tab) in self.tabs.iter().enumerate() {
+            let mut sids = Vec::new();
+            tab.root.collect_session_ids(&mut sids);
+            for sid in sids {
+                let Some(sess) = self.manager.get_session(&sid) else { continue };
+                let seq = sess.current_seq();
+                let seen = self.seen_seq.entry(sid).or_insert(seq);
+                if Some(idx) == visible {
+                    *seen = seq;
+                } else if seq > *seen {
+                    unread.insert(tab.id);
+                }
+            }
+        }
+        unread
     }
 
     fn alloc_tab_id(&mut self) -> u64 {
@@ -2697,6 +2721,7 @@ impl eframe::App for AmsTermApp {
                     let mut renaming = self.renaming_tab.take();
                     let mut pending_rename: Option<(u64, String)> = None;
                     let mut pending_reset_title: Option<u64> = None;
+                    let unread_tabs = self.update_tab_activity();
                     let mut pending_commit_rename: Option<(u64, String)> = None;
                     let mut tab_to_focus: Option<usize> = None;
                     let mut tab_to_close: Option<usize> = None;
@@ -2890,6 +2915,11 @@ impl eframe::App for AmsTermApp {
                                             _ => theme.fg_muted,
                                         };
                                         self.atlas.paint_colored(&painter, proto_icon, icon_rect, icon_col);
+                                        if !is_active && unread_tabs.contains(&tab.id) {
+                                            let c = icon_rect.right_top() + Vec2::new(1.0, 1.0);
+                                            painter.circle_filled(c, 4.5, theme.bg_rail);
+                                            painter.circle_filled(c, 3.0, theme.accent);
+                                        }
                                         let mut x = icon_rect.right() + gap;
 
                                         if is_renaming {
