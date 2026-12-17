@@ -392,6 +392,8 @@ pub struct AmsTermApp {
     pending_delete_session: Option<(String, String)>,
     /// Output / connection tracking per session (long-command and auto-reconnect watching).
     watches: HashMap<SessionId, crate::watch::SessionWatch>,
+    /// Sessions being written to a log file: id → flag that stops the writer.
+    recordings: HashMap<SessionId, Arc<std::sync::atomic::AtomicBool>>,
     /// Reconnect attempts so far per server (`user@host:port`) and when the last one was made.
     reconnect_tries: HashMap<String, (usize, Instant)>,
     /// Reconnects scheduled: session id → when to try.
@@ -487,6 +489,7 @@ impl AmsTermApp {
                 .map(|n| (n, Instant::now(), Vec::new())),
             pending_delete_session: None,
             watches: HashMap::new(),
+            recordings: HashMap::new(),
             reconnect_tries: HashMap::new(),
             reconnect_at: HashMap::new(),
             pending_drop: None,
@@ -2106,6 +2109,13 @@ impl AmsTermApp {
         let active = self.active_session_id();
         let ids = self.manager.session_ids();
         self.watches.retain(|k, _| ids.contains(k));
+        self.recordings.retain(|k, stop| {
+            let alive = ids.contains(k);
+            if !alive {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            alive
+        });
         self.reconnect_at.retain(|k, _| ids.contains(k));
         let mut busy = false;
         for id in ids {
@@ -3296,6 +3306,52 @@ impl AmsTermApp {
                             let _ = sess.send_bytes(&bytes).await;
                         });
                     }
+                }
+                AppAction::ToggleSessionLog(sid) => {
+                    if let Some(stop) = self.recordings.remove(&sid) {
+                        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                        self.set_toast("Stopped recording the session");
+                        continue;
+                    }
+                    let Some(sess) = self.manager.get_session(&sid) else { continue };
+                    let title = sess.display_title();
+                    let safe: String = title.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();
+                    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+                    let Some(path) = rfd::FileDialog::new()
+                        .set_title("Record this session to…")
+                        .set_file_name(format!("{safe}-{stamp}.log"))
+                        .save_file()
+                    else {
+                        continue;
+                    };
+                    let file = std::fs::OpenOptions::new().create(true).append(true).open(&path);
+                    let mut file = match file {
+                        Ok(f) => f,
+                        Err(e) => {
+                            self.set_error_toast(format!("Cannot write {}: {e}", path.display()));
+                            continue;
+                        }
+                    };
+                    use std::io::Write;
+                    let _ = writeln!(file, "# AMS Term session log — {title} — {}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
+                    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    self.recordings.insert(sid.clone(), stop.clone());
+                    let mut seq = sess.current_seq();
+                    self.runtime.spawn(async move {
+                        loop {
+                            tokio::time::sleep(Duration::from_millis(400)).await;
+                            let done = stop.load(std::sync::atomic::Ordering::Relaxed);
+                            let slice = sess.read_output_since(seq, 4 * 1024 * 1024, true);
+                            seq = slice.next_seq;
+                            if !slice.text.is_empty() {
+                                let _ = file.write_all(slice.text.as_bytes());
+                            }
+                            if done {
+                                break;
+                            }
+                        }
+                    });
+                    self.set_toast(format!("Recording this session to {}", path.display()));
                 }
                 AppAction::ExportTerminalLog(sid) => {
                     if let Some(sess) = self.manager.get_session(&sid) {
@@ -5024,6 +5080,7 @@ impl eframe::App for AmsTermApp {
                         allow_keyboard_capture: allow_kbd,
                         cursor_style: settings.cursor_style,
                         cursor_smooth: settings.cursor_smooth,
+                        recording: self.recordings.contains_key(&sid),
                     };
 
                     let wres = render_terminal_pane(

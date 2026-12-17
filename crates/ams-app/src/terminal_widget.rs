@@ -61,6 +61,8 @@ pub struct TerminalPaneOpts<'a> {
     pub allow_keyboard_capture: bool,
     pub cursor_style: ams_core::CursorStyle,
     pub cursor_smooth: bool,
+    /// The session's output is being recorded to a file.
+    pub recording: bool,
 }
 
 pub struct TerminalWidgetResult {
@@ -357,6 +359,14 @@ pub fn render_terminal_pane(
             }
             if ui.button("Export Terminal Log...").clicked() {
                 actions.push(AppAction::ExportTerminalLog(session.id.clone()));
+                ui.close();
+            }
+            if ui
+                .button(if opts.recording { "■ Stop recording to file" } else { "● Record session to file…" })
+                .on_hover_text("Write everything this terminal prints to a log file, as it happens")
+                .clicked()
+            {
+                actions.push(AppAction::ToggleSessionLog(session.id.clone()));
                 ui.close();
             }
             ui.separator();
@@ -2005,6 +2015,7 @@ mod tests {
                         allow_keyboard_capture: allow_kbd,
                         cursor_style: ams_core::CursorStyle::Bar,
                         cursor_smooth: false,
+                        recording: false,
                     },
                     &mut actions,
                 );

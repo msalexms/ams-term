@@ -375,6 +375,8 @@ pub enum AppAction {
     CloseSession(SessionId),
     ClearTerminal(SessionId),
     ExportTerminalLog(SessionId),
+    /// Start (asks for a file) or stop writing everything the session prints to a log file.
+    ToggleSessionLog(SessionId),
 
     // Appearance / AI / Modals
     CopyText {
