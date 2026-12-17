@@ -5,7 +5,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use ams_core::{AppSettings, EditorRule};
-use egui::text::{CCursor, CCursorRange, LayoutJob};
+use egui::text::{CCursor, CCursorRange};
 use egui::text_edit::TextEditState;
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, FontId, Id, Key, Modifiers, Pos2, Rect, RichText,
@@ -25,7 +25,6 @@ const FIND_H: f32 = 40.0;
 
 struct HlCache {
     key: u64,
-    job: Arc<LayoutJob>,
     /// The laid-out result for this job at one display scale, so unchanged frames skip layout.
     galley: Option<(u32, Arc<egui::Galley>)>,
 }
@@ -1450,19 +1449,15 @@ pub fn render_editor(
                         {
                             return g.clone();
                         }
-                        let job = match &doc.hl {
-                            Some(c) if c.key == key => c.job.clone(),
-                            _ => {
-                                let job = if big {
-                                    syntax::plain_job(s, &pal, font.clone(), ww)
-                                } else {
-                                    syntax::highlight_doc(&mut doc.syn, s, &doc_name, lang, rule.syntax != "auto", &pal, font.clone(), ww)
-                                };
-                                Arc::new(job)
-                            }
+                        // The job is moved into the layout (no copy); a display-scale change just
+                        // re-colours, which is incremental.
+                        let job = if big {
+                            syntax::plain_job(s, &pal, font.clone(), ww)
+                        } else {
+                            syntax::highlight_doc(&mut doc.syn, s, &doc_name, lang, rule.syntax != "auto", &pal, font.clone(), ww)
                         };
-                        let galley = ui.fonts_mut(|f| f.layout_job((*job).clone()));
-                        doc.hl = Some(HlCache { key, job, galley: Some((ppp, galley.clone())) });
+                        let galley = ui.fonts_mut(|f| f.layout_job(job));
+                        doc.hl = Some(HlCache { key, galley: Some((ppp, galley.clone())) });
                         galley
                     };
                     let mut edit = |ui: &mut Ui| {

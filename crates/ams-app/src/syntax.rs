@@ -607,10 +607,11 @@ pub fn highlight_doc(
         let c = syntect_update(cache, text, sx, pal);
         return syntect_job(c, text, pal, font, wrap_width);
     }
-    *cache = None;
     if matches!(lang.kind, Kind::Log) && text.len() > LIGHT_LOG_BYTES {
-        return highlight_log_light(text, pal, font, wrap_width);
+        let c = cache.get_or_insert_with(SyntectCache::empty);
+        return highlight_log_light_inc(&mut c.light, text, pal, font, wrap_width);
     }
+    *cache = None;
     highlight(text, lang, pal, font, wrap_width)
 }
 
@@ -620,6 +621,7 @@ pub const LIGHT_LOG_BYTES: usize = 96 * 1024;
 
 /// Log colouring with far fewer colour runs (timestamps, `[tags]`, levels, `key=value` and
 /// level words; punctuation and quoted strings stay plain), so typing in a big log stays snappy.
+#[cfg(test)]
 pub fn highlight_log_light(text: &str, pal: &Palette, font: FontId, wrap_width: f32) -> LayoutJob {
     let mut runs = Runs { text, sections: Vec::with_capacity(text.len() / 24 + 4), font: font.clone() };
     scan_log_light(&mut runs, pal);
@@ -636,11 +638,131 @@ pub fn highlight_log_light(text: &str, pal: &Palette, font: FontId, wrap_width: 
     job
 }
 
+/// The last light-coloured text and its runs, so an edit only re-scans the lines it touches.
+pub struct LightCache {
+    text: String,
+    sections: Vec<LayoutSection>,
+    font: FontId,
+    pal: u64,
+}
+
+fn pal_key(pal: &Palette) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for c in [
+        pal.fg, pal.comment, pal.string, pal.number, pal.keyword, pal.func, pal.ty, pal.key,
+        pal.punct, pal.heading, pal.err, pal.warn, pal.ok,
+    ] {
+        c.to_array().hash(&mut h);
+    }
+    h.finish()
+}
+
+fn common_prefix(a: &[u8], b: &[u8]) -> usize {
+    let m = a.len().min(b.len());
+    let mut i = 0;
+    while i + 64 <= m && a[i..i + 64] == b[i..i + 64] {
+        i += 64;
+    }
+    while i < m && a[i] == b[i] {
+        i += 1;
+    }
+    i
+}
+
+fn common_suffix(a: &[u8], b: &[u8], max: usize) -> usize {
+    let m = a.len().min(b.len()).min(max);
+    let mut i = 0;
+    while i + 64 <= m && a[a.len() - i - 64..a.len() - i] == b[b.len() - i - 64..b.len() - i] {
+        i += 64;
+    }
+    while i < m && a[a.len() - 1 - i] == b[b.len() - 1 - i] {
+        i += 1;
+    }
+    i
+}
+
+/// Same result as [`highlight_log_light`], but re-scans only the lines around the edit when
+/// `cache` holds the previous version of the text (typing costs the edited line, not the window).
+pub fn highlight_log_light_inc(
+    cache: &mut Option<LightCache>,
+    text: &str,
+    pal: &Palette,
+    font: FontId,
+    wrap_width: f32,
+) -> LayoutJob {
+    let pk = pal_key(pal);
+    let mk = |text: &str, sections: Vec<LayoutSection>| {
+        let mut job = LayoutJob { text: text.to_string(), sections, ..Default::default() };
+        job.wrap.max_width = wrap_width;
+        job
+    };
+    let sections = match cache.take() {
+        Some(old) if old.pal == pk && old.font == font && !old.sections.is_empty() => {
+            if old.text == text {
+                old.sections
+            } else {
+                let (ob, nb) = (old.text.as_bytes(), text.as_bytes());
+                let p = common_prefix(ob, nb);
+                let suf = common_suffix(ob, nb, ob.len().min(nb.len()) - p);
+                // Widen to whole lines: runs never cross a newline except by merging.
+                let start = nb[..p].iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1);
+                let new_edit_end = nb.len() - suf;
+                let end = nb[new_edit_end..]
+                    .iter()
+                    .position(|&c| c == b'\n')
+                    .map_or(nb.len(), |i| new_edit_end + i + 1);
+                let old_end = (end as isize - (nb.len() as isize - ob.len() as isize)) as usize;
+                let delta = nb.len() as isize - ob.len() as isize;
+                let mut runs = Runs { text, sections: Vec::with_capacity(old.sections.len() + 8), font: font.clone() };
+                // Untouched runs before the edited lines (a straddling one is cut at `start`).
+                for sec in &old.sections {
+                    if sec.byte_range.start.0 >= start {
+                        break;
+                    }
+                    let e = sec.byte_range.end.0.min(start);
+                    runs.push(sec.byte_range.start.0, e, sec.format.color);
+                }
+                scan_log_light_range(&mut runs, pal, start, end);
+                // Untouched runs after them, moved by the edit's size.
+                for sec in old.sections.iter().filter(|s| s.byte_range.end.0 > old_end) {
+                    let a = sec.byte_range.start.0.max(old_end);
+                    let b = sec.byte_range.end.0;
+                    runs.push((a as isize + delta) as usize, (b as isize + delta) as usize, sec.format.color);
+                }
+                runs.sections
+            }
+        }
+        _ => {
+            let mut runs = Runs { text, sections: Vec::with_capacity(text.len() / 24 + 4), font: font.clone() };
+            scan_log_light(&mut runs, pal);
+            runs.sections
+        }
+    };
+    let mut sections = sections;
+    if sections.is_empty() {
+        sections.push(LayoutSection {
+            leading_space: 0.0,
+            wrap_indent: 0.0,
+            byte_range: egui::text::ByteIndex(0)..egui::text::ByteIndex(text.len()),
+            format: TextFormat::simple(font.clone(), pal.fg),
+        });
+    }
+    let job = mk(text, sections.clone());
+    *cache = Some(LightCache { text: text.to_string(), sections, font, pal: pk });
+    job
+}
+
 fn scan_log_light(runs: &mut Runs, pal: &Palette) {
+    let n = runs.text.len();
+    scan_log_light_range(runs, pal, 0, n);
+}
+
+fn scan_log_light_range(runs: &mut Runs, pal: &Palette, from: usize, to: usize) {
     let text = runs.text;
     let bytes = text.as_bytes();
-    let n = bytes.len();
-    let mut i = 0;
+    let n = to;
+    let mut i = from;
     while i < n {
         let b = bytes[i];
         if let Some(e) = log_timestamp_end(bytes, i) {
@@ -689,12 +811,19 @@ type Checkpoint = (usize, syntect::parsing::ParseState, syntect::highlighting::H
 
 /// Per-document highlighting state, so an edit only re-parses the lines it can affect.
 pub struct SyntectCache {
+    light: Option<LightCache>,
     key: u64,
     text: String,
     /// Colour runs per line: (byte length, rgb).
     lines: Vec<Vec<(u32, [u8; 3])>>,
     /// Parser + highlighter state *before* line `idx`; sorted, first entry is line 0.
     cps: Vec<Checkpoint>,
+}
+
+impl SyntectCache {
+    fn empty() -> Self {
+        SyntectCache { light: None, key: 0, text: String::new(), lines: Vec::new(), cps: Vec::new() }
+    }
 }
 
 fn syntect_key(syntax: &syntect::parsing::SyntaxReference, pal: &Palette) -> u64 {
@@ -809,7 +938,7 @@ fn syntect_update<'a>(
         i += 1;
     }
 
-    *cache = Some(SyntectCache { key, text: text.to_string(), lines, cps });
+    *cache = Some(SyntectCache { light: None, key, text: text.to_string(), lines, cps });
     cache.as_ref().unwrap()
 }
 
@@ -1331,6 +1460,40 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn incremental_light_log_equals_a_full_scan() {
+        let pal = Palette::from_theme(&crate::theme::AppTheme::from_name(ams_core::ThemeName::default()));
+        let font = egui::FontId::monospace(13.0);
+        let line = "[17/12/2026 02:32:37][ERROR][es.x.Y] failed (id=IO-00, intValue=0, status=1) {a=b, c=d}\n";
+        let mut text = line.repeat(40);
+        let mut cache = None;
+        let sig = |j: &LayoutJob| j.sections.iter().map(|s| (s.byte_range.start.0, s.byte_range.end.0, s.format.color)).collect::<Vec<_>>();
+        highlight_log_light_inc(&mut cache, &text, &pal, font.clone(), f32::INFINITY);
+        // A mix of edits: typing, deleting, adding/removing lines, the very start and end.
+        let edits: [(usize, usize, &str); 9] = [
+            (500, 500, "x"),
+            (501, 501, "[WARN]"),
+            (10, 14, ""),
+            (0, 0, "hello\n"),
+            (700, 700, "\n\n"),
+            (900, 1500, ""),
+            (0, 3, "[ERROR] "),
+            (usize::MAX, usize::MAX, "tail without newline"),
+            (usize::MAX - 1, usize::MAX - 1, "é ünï"),
+        ];
+        for (a, b, ins) in edits {
+            let a = a.min(text.len());
+            let b = b.min(text.len());
+            let (a, b) = if a == usize::MAX - 1 { (text.len(), text.len()) } else { (a, b) };
+            let (a, b) = (text.floor_char_boundary(a), text.floor_char_boundary(b));
+            text.replace_range(a..b, ins);
+            let inc = highlight_log_light_inc(&mut cache, &text, &pal, font.clone(), f32::INFINITY);
+            let full = highlight_log_light(&text, &pal, font.clone(), f32::INFINITY);
+            assert_eq!(inc.text, full.text);
+            assert_eq!(sig(&inc), sig(&full), "after edit {a}..{b} -> {ins:?}");
+        }
+    }
 
     fn pal() -> Palette {
         let c = |v: u8| Color32::from_rgb(v, v, v);
