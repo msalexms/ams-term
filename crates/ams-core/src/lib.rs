@@ -1,4 +1,5 @@
 pub mod ansi;
+pub mod backup;
 pub mod output_ring;
 pub mod runtime_info;
 pub mod session;
@@ -8,6 +9,7 @@ pub mod snippets;
 pub mod storage;
 pub mod terminal;
 pub mod tunnel;
+pub mod update;
 
 pub use ansi::strip_ansi;
 pub use output_ring::{OutputRing, OutputSlice};

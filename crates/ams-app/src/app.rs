@@ -31,6 +31,10 @@ use crate::terminal_widget::{TerminalPaneOpts, TerminalViewState, render_termina
 use crate::theme::AppTheme;
 
 pub enum BgMessage {
+    UpdateChecked {
+        manual: bool,
+        result: Result<ams_core::update::Release, String>,
+    },
     SessionOpened {
         session: Arc<SessionHandle>,
         target_pane: Option<(u64, PaneId)>,
@@ -384,6 +388,7 @@ pub struct AmsTermApp {
     snippet_editor: Option<SnippetEditorState>,
     command_palette: CommandPaletteState,
     settings_modal: SettingsModalState,
+    guide: Option<crate::welcome::GuideState>,
     search_overlay: SearchOverlayState,
     toast: Option<(String, Instant)>,
     toast_error: bool,
@@ -480,6 +485,7 @@ impl AmsTermApp {
             snippet_editor: None,
             command_palette: CommandPaletteState::default(),
             settings_modal: SettingsModalState::default(),
+            guide: None,
             search_overlay: SearchOverlayState::default(),
             toast: None,
             toast_error: false,
@@ -510,6 +516,9 @@ impl AmsTermApp {
             last_font_family: settings.font_family.clone(),
         };
 
+        if app.bench.is_none() {
+            app.start_housekeeping(&settings);
+        }
         let restored = app.restore_workspace(&settings);
         if !restored {
             app.spawn_local_into("powershell", None, None, true);
@@ -522,6 +531,40 @@ impl AmsTermApp {
             app.open_local_path(path);
         }
         app
+    }
+
+    /// Daily backup, first-run guide / what's-new, and the background update check.
+    fn start_housekeeping(&mut self, settings: &ams_core::AppSettings) {
+        if let Some(dir) = ams_core::storage::config_dir() {
+            std::thread::spawn(move || {
+                let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+                let _ = ams_core::backup::backup_config(&dir, &day, ams_core::backup::KEEP);
+            });
+        }
+        let version = env!("CARGO_PKG_VERSION");
+        let fresh = !settings.onboarded && self.manager.saved_sessions().is_empty();
+        if fresh {
+            self.guide = Some(crate::welcome::GuideState::new(crate::welcome::GuideKind::Welcome));
+        } else if settings.last_seen_version != version {
+            self.guide = Some(crate::welcome::GuideState::new(crate::welcome::GuideKind::WhatsNew));
+        } else if !settings.onboarded {
+            self.manager.update_settings(|s| s.onboarded = true);
+        }
+        if settings.check_updates {
+            self.check_for_updates(false);
+        }
+    }
+
+    fn check_for_updates(&mut self, manual: bool) {
+        let tx = self.bg_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let result = ams_core::update::fetch_latest().map_err(|e| e.to_string());
+            let _ = tx.send(BgMessage::UpdateChecked { manual, result });
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+        });
     }
 
     /// Reopens last session's tabs and local files. Returns `false` if there was nothing to restore.
@@ -907,6 +950,30 @@ impl AmsTermApp {
                 }
                 BgMessage::InfoToast(m) => {
                     self.set_toast(m);
+                }
+                BgMessage::UpdateChecked { manual, result } => {
+                    use crate::modals::UpdateUi;
+                    match result {
+                        Ok(r) if ams_core::update::is_newer(&r.version, env!("CARGO_PKG_VERSION")) => {
+                            self.set_toast(format!(
+                                "Version {} is available — Settings → About",
+                                r.version
+                            ));
+                            self.settings_modal.update = UpdateUi::Available(r);
+                        }
+                        Ok(_) => {
+                            self.settings_modal.update = UpdateUi::UpToDate;
+                            if manual {
+                                self.set_toast("You have the latest version");
+                            }
+                        }
+                        Err(e) => {
+                            self.settings_modal.update = UpdateUi::Failed(e.clone());
+                            if manual {
+                                self.set_error_toast(format!("Couldn't check for updates: {e}"));
+                            }
+                        }
+                    }
                 }
                 BgMessage::SftpListed {
                     session_id,
@@ -3500,6 +3567,23 @@ impl AmsTermApp {
                     self.search_overlay.open = true;
                     self.search_overlay.just_opened = true;
                 }
+                AppAction::GuideDone => {
+                    let v = env!("CARGO_PKG_VERSION").to_string();
+                    self.manager.update_settings(|s| {
+                        s.onboarded = true;
+                        s.last_seen_version = v.clone();
+                    });
+                }
+                AppAction::OpenGuide(kind) => {
+                    self.settings_modal.open = false;
+                    self.guide = Some(crate::welcome::GuideState::new(kind));
+                }
+                AppAction::CheckForUpdates => self.check_for_updates(true),
+                AppAction::OpenUrl(url) => ctx.open_url(egui::OpenUrl::new_tab(url)),
+                AppAction::OpenFolder(path) => {
+                    let _ = std::fs::create_dir_all(&path);
+                    let _ = std::process::Command::new("explorer.exe").arg(&path).spawn();
+                }
                 AppAction::OpenSettingsModal => {
                     self.settings_modal.open = true;
                 }
@@ -4277,6 +4361,26 @@ impl eframe::App for AmsTermApp {
                                                 tab_rect,
                                                 pill_radius,
                                                 tab_fill,
+                                            );
+                                        }
+                                        let label_col = match sess_opt.as_ref().map(|s| &s.kind) {
+                                            Some(ams_core::SessionKind::Ssh {
+                                                saved_id: Some(id),
+                                                ..
+                                            }) => self
+                                                .manager
+                                                .get_saved_session(id)
+                                                .and_then(|s| crate::sidebar::session_color(s.color)),
+                                            _ => None,
+                                        };
+                                        if let Some(col) = label_col {
+                                            painter.rect_filled(
+                                                Rect::from_min_size(
+                                                    Pos2::new(tab_rect.left() + 8.0, tab_rect.top() + 2.0),
+                                                    Vec2::new((tab_rect.width() - 16.0).max(4.0), 2.5),
+                                                ),
+                                                egui::CornerRadius::same(2),
+                                                col,
                                             );
                                         }
                                         if is_active {
@@ -5283,6 +5387,13 @@ impl eframe::App for AmsTermApp {
             &self.manager,
             &self.shells,
             &open_files,
+            &theme,
+            &mut actions,
+        );
+        crate::welcome::render_guide(
+            &ctx,
+            &mut self.guide,
+            &self.manager.settings().keybindings,
             &theme,
             &mut actions,
         );

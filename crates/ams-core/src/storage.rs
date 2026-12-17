@@ -561,6 +561,12 @@ pub struct AppSettings {
     /// The first-run welcome has been shown.
     #[serde(default)]
     pub onboarded: bool,
+    /// Version whose "What's new" has been shown.
+    #[serde(default)]
+    pub last_seen_version: String,
+    /// Look for a newer release on start (only asks GitHub's public releases page).
+    #[serde(default = "default_true")]
+    pub check_updates: bool,
 }
 
 fn default_editor_font_size() -> f32 {
@@ -655,6 +661,8 @@ impl Default for AppSettings {
             notify_long_commands: true,
             auto_reconnect: true,
             onboarded: false,
+            last_seen_version: String::new(),
+            check_updates: true,
         }
     }
 }

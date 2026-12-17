@@ -7,6 +7,7 @@ mod editor;
 mod filesearch;
 mod logtime;
 mod watch;
+mod welcome;
 mod sftp_view;
 mod fonts;
 mod home;

@@ -37,6 +37,18 @@ pub struct SettingsModalState {
     pub shortcut_msg: Option<String>,
     /// Trusted servers shown in the Sessions tab, loaded when it is opened or changed.
     pub known_hosts: Option<Vec<(String, String, String)>>,
+    pub update: UpdateUi,
+}
+
+/// What the About tab shows about updates.
+#[derive(Default, Clone)]
+pub enum UpdateUi {
+    #[default]
+    Unknown,
+    Checking,
+    UpToDate,
+    Available(ams_core::update::Release),
+    Failed(String),
 }
 
 #[derive(Default)]
@@ -1659,16 +1671,18 @@ pub enum SettingsTab {
     Shortcuts,
     Sessions,
     Agents,
+    About,
 }
 
 impl SettingsTab {
-    const ALL: [SettingsTab; 6] = [
+    const ALL: [SettingsTab; 7] = [
         SettingsTab::Appearance,
         SettingsTab::Terminal,
         SettingsTab::Editor,
         SettingsTab::Shortcuts,
         SettingsTab::Sessions,
         SettingsTab::Agents,
+        SettingsTab::About,
     ];
 
     fn label(self) -> &'static str {
@@ -1679,6 +1693,7 @@ impl SettingsTab {
             SettingsTab::Shortcuts => "Shortcuts",
             SettingsTab::Sessions => "Sessions",
             SettingsTab::Agents => "AI agents",
+            SettingsTab::About => "About",
         }
     }
 
@@ -1690,6 +1705,7 @@ impl SettingsTab {
             SettingsTab::Shortcuts => "Click a shortcut, then press the new keys",
             SettingsTab::Sessions => "Import and export your saved sessions",
             SettingsTab::Agents => "The local MCP server for AI tools",
+            SettingsTab::About => "Version, updates and your data",
         }
     }
 
@@ -1701,6 +1717,7 @@ impl SettingsTab {
             SettingsTab::Shortcuts => PixelIcon::CommandPalette,
             SettingsTab::Sessions => PixelIcon::Download,
             SettingsTab::Agents => PixelIcon::AiRobot,
+            SettingsTab::About => PixelIcon::AiSpark,
         }
     }
 }
@@ -2260,6 +2277,83 @@ fn settings_section_body(
                 });
                 ui.label(RichText::new(format!("{algo}  {fp}")).monospace().size(10.5).color(theme.fg_muted));
                 ui.add_space(4.0);
+            }
+        }
+        SettingsTab::About => {
+            section_heading(ui, "AMS Term", theme);
+            ui.label(
+                RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
+                    .size(12.5)
+                    .color(theme.fg_primary),
+            );
+            ui.add_space(8.0);
+            section_heading(ui, "Updates", theme);
+            if let Some(v) = settings_toggle_row(
+                ui,
+                "Check for updates when starting",
+                Some("Only asks GitHub's public releases page; nothing about you is sent."),
+                settings.check_updates,
+                theme,
+            ) {
+                manager.update_settings(|s| s.check_updates = v);
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let checking = matches!(modal.update, UpdateUi::Checking);
+                if ui.add_enabled(!checking, egui::Button::new("Check now")).clicked() {
+                    modal.update = UpdateUi::Checking;
+                    actions.push(AppAction::CheckForUpdates);
+                }
+                match &modal.update {
+                    UpdateUi::Unknown => {}
+                    UpdateUi::Checking => {
+                        ui.label(RichText::new("Checking…").size(12.0).color(theme.fg_muted));
+                    }
+                    UpdateUi::UpToDate => {
+                        ui.label(RichText::new("You have the latest version.").size(12.0).color(theme.fg_muted));
+                    }
+                    UpdateUi::Failed(e) => {
+                        ui.label(RichText::new(format!("Couldn't check: {e}")).size(12.0).color(theme.status_err));
+                    }
+                    UpdateUi::Available(r) => {
+                        ui.label(RichText::new(format!("Version {} is available.", r.version)).size(12.0).color(theme.accent));
+                        let url = r.download_url.clone().unwrap_or_else(|| r.page_url.clone());
+                        if ui.button("Download").clicked() {
+                            actions.push(AppAction::OpenUrl(url));
+                        }
+                        if ui.button("Release notes").clicked() {
+                            actions.push(AppAction::OpenUrl(r.page_url.clone()));
+                        }
+                    }
+                }
+            });
+            ui.add_space(12.0);
+            section_heading(ui, "Help", theme);
+            ui.horizontal(|ui| {
+                if ui.button("Show the welcome guide").clicked() {
+                    actions.push(AppAction::OpenGuide(crate::welcome::GuideKind::Welcome));
+                }
+                if ui.button("What's new").clicked() {
+                    actions.push(AppAction::OpenGuide(crate::welcome::GuideKind::WhatsNew));
+                }
+            });
+            ui.add_space(12.0);
+            section_heading(ui, "Your data", theme);
+            ui.label(
+                RichText::new("Sessions and settings are backed up automatically once a day (the last 7 are kept).")
+                    .size(12.0)
+                    .color(theme.fg_muted),
+            );
+            ui.add_space(6.0);
+            if let Some(dir) = ams_core::storage::config_dir() {
+                ui.horizontal(|ui| {
+                    if ui.button("Open backups folder").clicked() {
+                        actions.push(AppAction::OpenFolder(dir.join("backups").to_string_lossy().into_owned()));
+                    }
+                    if ui.button("Open settings folder").clicked() {
+                        actions.push(AppAction::OpenFolder(dir.to_string_lossy().into_owned()));
+                    }
+                });
             }
         }
         SettingsTab::Agents => {

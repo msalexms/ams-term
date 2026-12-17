@@ -384,6 +384,11 @@ pub enum AppAction {
     ExportTerminalLog(SessionId),
     /// Start (asks for a file) or stop writing everything the session prints to a log file.
     ToggleSessionLog(SessionId),
+    GuideDone,
+    OpenGuide(crate::welcome::GuideKind),
+    CheckForUpdates,
+    OpenUrl(String),
+    OpenFolder(String),
 
     // Appearance / AI / Modals
     CopyText {
