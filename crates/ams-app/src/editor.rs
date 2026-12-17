@@ -72,6 +72,10 @@ pub struct EditorDoc {
     pending_sel: Option<(usize, usize)>,
     scroll_to_sel: bool,
     want_focus: bool,
+    /// Scroll position the big map asked for; applied to the scroll area next frame.
+    pending_scroll_y: Option<f32>,
+    /// Miniature of the loaded text for the big map: (content hash, rows, per-row width/flag).
+    mini: Option<(u64, usize, Vec<(f32, u8)>)>,
 }
 
 impl EditorDoc {
@@ -154,6 +158,8 @@ pub struct EditorState {
     pub can_split: bool,
     /// Set when the user starts dragging the editor by its grip: the app picks the column up.
     pub grab: bool,
+    /// Large file map (miniature of the loaded part + black not-loaded areas) instead of the slim strip.
+    pub map_big: bool,
     next_id: u64,
 }
 
@@ -270,6 +276,8 @@ impl EditorState {
             pending_sel: None,
             scroll_to_sel: false,
             want_focus: true,
+            pending_scroll_y: None,
+            mini: None,
         };
         self.docs.push(doc);
         self.active = self.docs.len() - 1;
@@ -1397,9 +1405,11 @@ pub fn render_editor(
         let big = doc.content.len() > HIGHLIGHT_LIMIT;
         let read_only = doc.read_only;
         // Huge files get a slim "file map" down the right edge (see below).
-        let map_rect = Rect::from_min_max(Pos2::new(body.right() - 14.0, body.top()), body.max);
+        let map_big = ed.map_big;
+        let map_w = if map_big { BIG_MAP_W.min(body.width() * 0.4) } else { 14.0 };
+        let map_rect = Rect::from_min_max(Pos2::new(body.right() - map_w, body.top()), body.max);
         let body_ui_rect = if doc.tail_of.is_some() {
-            Rect::from_min_max(body.min, Pos2::new(body.right() - 14.0, body.bottom()))
+            Rect::from_min_max(body.min, Pos2::new(body.right() - map_w, body.bottom()))
         } else {
             body
         };
@@ -1408,9 +1418,12 @@ pub fn render_editor(
         let doc_name = doc.name.clone();
 
         ui.scope_builder(egui::UiBuilder::new().max_rect(body_ui_rect.shrink2(Vec2::new(0.0, 0.0))), |ui| {
-            let scroll = egui::ScrollArea::vertical()
+            let mut scroll = egui::ScrollArea::vertical()
                 .id_salt(("ams_editor_scroll", doc.id))
                 .auto_shrink([false, false]);
+            if let Some(y) = doc.pending_scroll_y.take() {
+                scroll = scroll.vertical_scroll_offset(y);
+            }
             let scroll_out = scroll.show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 let origin = ui.cursor().min;
@@ -1597,6 +1610,9 @@ pub fn render_editor(
                 // File map: the whole file as a slim track down the right edge. The lit segment is
                 // the part loaded now, the notch inside it is where you're reading; arrows show
                 // that more lies above/below. Click or drag to jump anywhere.
+                if map_big {
+                    big_map(ui, theme, doc, content_key, map_rect, off, scroll_out.inner_rect.height(), scroll_out.content_size.y, total, actions);
+                } else {
                 let mb = |b: u64| b as f64 / 1048576.0;
                 let end = doc.win_start + doc.size_bytes as u64;
                 let id = egui::Id::NULL.with(("ams_file_map", doc.id));
@@ -1671,6 +1687,7 @@ pub fn render_editor(
                 {
                     let f = ((p.y - track.top()) / track.height()).clamp(0.0, 1.0);
                     actions.push(AppAction::EditorWindow(doc.id, WindowMove::Seek((f as f64 * total as f64) as u64)));
+                }
                 }
             }
         });
@@ -1788,6 +1805,7 @@ pub fn render_editor(
         status_inner.min,
         Pos2::new((right_used.left() - 12.0).max(status_inner.left() + 40.0), status_inner.max.y),
     );
+    let mut map_toggle = false;
     ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -1820,6 +1838,21 @@ pub fn render_editor(
                     .color(theme.fg_primary),
                 )
                 .on_hover_text("This file is too big to open whole, so you see one part of it at a time. You can edit that part and save: only it is rewritten. Scroll past the top/bottom, use the map on the right edge, or Start / Earlier / Later / End to move (save first). Find searches the whole file. Follow at the end to watch it grow.");
+                let chip = ui
+                    .add(
+                        egui::Label::new(
+                            RichText::new(if ed.map_big { " ▥ Map ▸ " } else { " ▥ Map " })
+                                .size(10.5)
+                                .color(if ed.map_big { theme.accent } else { theme.fg_muted })
+                                .background_color(alpha(theme.accent, if ed.map_big { 0.16 } else { 0.07 })),
+                        )
+                        .sense(Sense::click()),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Show a large map of the file: a miniature of the part that is loaded, and black where the rest of the file is. Click or drag it to move around fast.");
+                if chip.clicked() {
+                    map_toggle = true;
+                }
             } else if d.read_only {
                 ui.label(RichText::new("READ-ONLY").size(10.5).color(theme.status_warn));
             }
@@ -1853,6 +1886,183 @@ pub fn render_editor(
             }
         });
     });
+    if map_toggle {
+        ed.map_big = !ed.map_big;
+    }
+}
+
+const BIG_MAP_W: f32 = 132.0;
+
+/// Per-row summary of the loaded text for the big map: relative line length and a flag
+/// (1 = WARN, 2 = ERROR) so problems stand out in the miniature.
+fn mini_rows(text: &str, rows: usize) -> Vec<(f32, u8)> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let n = lines.len().max(1);
+    (0..rows)
+        .map(|r| {
+            let (a, b) = (r * n / rows, ((r + 1) * n / rows).max(r * n / rows + 1).min(n));
+            let (mut sum, mut flag) = (0usize, 0u8);
+            for l in &lines[a.min(n - 1)..b] {
+                sum += l.len().min(120);
+                if flag < 2 && (l.contains("ERROR") || l.contains("FATAL") || l.contains("Exception")) {
+                    flag = 2;
+                } else if flag < 1 && l.contains("WARN") {
+                    flag = 1;
+                }
+            }
+            let cnt = (b - a).max(1);
+            ((sum as f32 / cnt as f32 / 120.0).clamp(0.0, 1.0), flag)
+        })
+        .collect()
+}
+
+/// The large file map. Top and bottom are black: that part of the file isn't loaded (click to
+/// load it). The middle is a miniature of the loaded text with a draggable box for what is on
+/// screen — the part you can scroll through without any waiting.
+#[allow(clippy::too_many_arguments)]
+fn big_map(
+    ui: &mut Ui,
+    theme: &AppTheme,
+    doc: &mut EditorDoc,
+    key: u64,
+    rect: Rect,
+    off: f32,
+    view_h: f32,
+    content_h: f32,
+    total: u64,
+    actions: &mut Vec<AppAction>,
+) {
+    let mb = |b: u64| b as f64 / 1048576.0;
+    let end = doc.win_start + doc.size_bytes as u64;
+    let (above, below) = (doc.win_start, total.saturating_sub(end));
+    let r = rect.shrink2(Vec2::new(4.0, 4.0));
+    let (has_top, has_bot) = (above > 0, below > 1);
+    let mid_frac = match (has_top, has_bot) {
+        (true, true) => 0.6,
+        (false, false) => 1.0,
+        _ => 0.75,
+    };
+    let side = r.height() * (1.0 - mid_frac);
+    let top_h = match (has_top, has_bot) {
+        (true, true) => side * (above as f32 / (above + below).max(1) as f32).clamp(0.25, 0.75),
+        (true, false) => side,
+        _ => 0.0,
+    };
+    let bot_h = if has_bot { side - top_h } else { 0.0 };
+    let top = Rect::from_min_size(r.min, Vec2::new(r.width(), top_h));
+    let mid = Rect::from_min_max(Pos2::new(r.left(), top.bottom()), Pos2::new(r.right(), r.bottom() - bot_h));
+    let bot = Rect::from_min_max(Pos2::new(r.left(), mid.bottom()), r.max);
+
+    let id = egui::Id::NULL.with(("ams_big_map", doc.id));
+    let resp = ui.interact(rect, id, egui::Sense::click_and_drag());
+    let painter = ui.painter().clone();
+    let dark = Color32::from_black_alpha(150);
+    let busy = doc.poll_inflight || doc.dirty;
+
+    // Black = not loaded.
+    for (area, has, label) in [(top, has_top, format!("▲ {:.1} MB", mb(above))), (bot, has_bot, format!("▼ {:.1} MB", mb(below)))] {
+        if !has {
+            continue;
+        }
+        painter.rect_filled(area, CornerRadius::same(3), dark);
+        if area.height() > 18.0 {
+            painter.text(area.center(), egui::Align2::CENTER_CENTER, label, FontId::monospace(10.0), alpha(theme.fg_muted, 0.8));
+        }
+    }
+
+    // Miniature of the loaded text.
+    painter.rect_filled(mid, CornerRadius::same(3), alpha(theme.fg_primary, 0.05));
+    let rows = ((mid.height() / 2.0) as usize).clamp(1, 600);
+    if !matches!(&doc.mini, Some((k, n, _)) if *k == key && *n == rows) {
+        doc.mini = Some((key, rows, mini_rows(&doc.content, rows)));
+    }
+    if let Some((_, _, v)) = &doc.mini {
+        let rh = mid.height() / rows as f32;
+        let inner_w = mid.width() - 8.0;
+        let shapes: Vec<egui::Shape> = v
+            .iter()
+            .enumerate()
+            .filter(|(_, (w, f))| *w > 0.0 || *f > 0)
+            .map(|(i, (w, f))| {
+                let col = match f {
+                    2 => alpha(theme.status_err, 0.9),
+                    1 => alpha(theme.status_warn, 0.8),
+                    _ => alpha(theme.fg_primary, 0.3),
+                };
+                let y = mid.top() + i as f32 * rh;
+                egui::Shape::rect_filled(
+                    Rect::from_min_size(Pos2::new(mid.left() + 4.0, y), Vec2::new((inner_w * w.max(0.08)).max(2.0), (rh - 0.5).max(1.0))),
+                    CornerRadius::ZERO,
+                    col,
+                )
+            })
+            .collect();
+        painter.extend(shapes);
+    }
+    // What is on screen now.
+    let ch = content_h.max(1.0);
+    let vy0 = mid.top() + mid.height() * (off / ch).clamp(0.0, 1.0);
+    let vh = (mid.height() * (view_h / ch)).clamp(8.0, mid.height());
+    let vy1 = (vy0 + vh).min(mid.bottom());
+    let view = Rect::from_min_max(Pos2::new(mid.left(), (vy1 - vh).max(mid.top())), Pos2::new(mid.right(), vy1));
+    painter.rect_filled(view, CornerRadius::same(2), alpha(theme.accent, 0.16));
+    painter.rect_stroke(view, CornerRadius::same(2), Stroke::new(1.0, alpha(theme.accent, 0.9)), egui::StrokeKind::Inside);
+    if mid.height() > 40.0 {
+        let lab = |y: f32, a: egui::Align2, t: String| painter.text(Pos2::new(mid.right() - 3.0, y), a, t, FontId::monospace(9.0), alpha(theme.fg_muted, 0.7));
+        lab(mid.top() + 1.0, egui::Align2::RIGHT_TOP, format!("{:.1}", mb(doc.win_start)));
+        lab(mid.bottom() - 1.0, egui::Align2::RIGHT_BOTTOM, format!("{:.1}", mb(end)));
+    }
+
+    // Interaction.
+    let hover = resp.hover_pos();
+    let origin = ui.input(|i| i.pointer.press_origin());
+    let grab_mid = resp.dragged() && origin.is_some_and(|o| mid.contains(o));
+    let to_scroll = |p: Pos2| (((p.y - mid.top()) / mid.height().max(1.0)) * ch - view_h * 0.5).clamp(0.0, (ch - view_h).max(0.0));
+    if let Some(p) = resp.interact_pointer_pos()
+        && (grab_mid || (resp.clicked() && mid.contains(p)))
+    {
+        doc.pending_scroll_y = Some(to_scroll(p));
+        ui.ctx().request_repaint();
+    }
+    let jump = |p: Pos2| -> Option<u64> {
+        if has_top && top.contains(p) {
+            let f = ((p.y - top.top()) / top.height().max(1.0)).clamp(0.0, 1.0) as f64;
+            Some((f * above as f64) as u64)
+        } else if has_bot && bot.contains(p) {
+            let f = ((p.y - bot.top()) / bot.height().max(1.0)).clamp(0.0, 1.0) as f64;
+            Some(end + (f * below as f64) as u64)
+        } else {
+            None
+        }
+    };
+    if let Some(p) = hover
+        && !grab_mid
+    {
+        if let Some(at) = jump(p) {
+            let col = alpha(theme.fg_primary, 0.7);
+            painter.line_segment([Pos2::new(rect.left() + 3.0, p.y), Pos2::new(rect.right() - 3.0, p.y)], Stroke::new(1.5, col));
+            let tip = if busy {
+                "Save your changes to load another part of the file".to_string()
+            } else {
+                format!("Not loaded yet — click to load around {:.1} MB", mb(at))
+            };
+            resp.clone().on_hover_text_at_pointer(tip);
+        } else if mid.contains(p) {
+            resp.clone().on_hover_text_at_pointer(format!(
+                "Loaded part: {:.1}–{:.1} MB. Drag the box (or click) to scroll through it.",
+                mb(doc.win_start),
+                mb(end)
+            ));
+        }
+    }
+    if !busy
+        && (resp.clicked() || resp.drag_stopped())
+        && let Some(p) = resp.interact_pointer_pos().or(hover)
+        && !grab_mid
+        && let Some(at) = jump(p)
+    {
+        actions.push(AppAction::EditorWindow(doc.id, WindowMove::Seek(at)));
+    }
 }
 
 impl EditorState {
@@ -2061,6 +2271,42 @@ mod tests {
         });
         let at = seek.expect("clicking the file map must ask to seek");
         assert!(at > 20_000_000 && at < 80_000_000, "jump target {at} should be mid-file");
+    }
+
+    fn seek_of(acts: &[AppAction]) -> Option<u64> {
+        acts.iter().find_map(|a| match a {
+            AppAction::EditorWindow(_, WindowMove::Seek(at)) => Some(*at),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn the_big_map_loads_black_parts_and_scrolls_the_loaded_part() {
+        let x = 1000.0 - 60.0;
+        // Black area above the loaded window: jumps somewhere before it.
+        let mut ed = big_doc();
+        ed.map_big = true;
+        let at = seek_of(&frame_with(&mut ed, 1000.0, Some(Pos2::new(x, 120.0)))).expect("top is a jump");
+        assert!(at < 61_300_000, "{at} must lie before the loaded part");
+        // Black area below it.
+        let mut ed = big_doc();
+        ed.map_big = true;
+        let at = seek_of(&frame_with(&mut ed, 1000.0, Some(Pos2::new(x, 640.0)))).expect("bottom is a jump");
+        assert!(at > 61_300_000, "{at} must lie after the loaded part");
+        // The miniature of the loaded text scrolls it instead of loading anything.
+        let mut ed = big_doc();
+        ed.map_big = true;
+        let acts = frame_with(&mut ed, 1000.0, Some(Pos2::new(x, 400.0)));
+        assert!(seek_of(&acts).is_none());
+        assert!(ed.docs[0].pending_scroll_y.is_some(), "clicking the miniature must scroll");
+    }
+
+    #[test]
+    fn mini_rows_flag_errors_and_warnings() {
+        let text = "ok line\nsomething ERROR here\nWARN: careful\nok\n";
+        let v = mini_rows(text, 5);
+        assert_eq!(v.len(), 5);
+        assert!(v.iter().any(|(_, f)| *f == 2) && v.iter().any(|(_, f)| *f == 1));
     }
 
     #[test]
