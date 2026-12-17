@@ -175,6 +175,51 @@ pub fn render_sftp_island(
     render_sftp_tab(ui, atlas, state, manager, active_session_id, theme, actions);
 }
 
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
+}
+
+/// Icon and colour for a remote file, by what it is: code, config, scripts, logs, archives,
+/// images, binaries… Colours are tuned separately for dark and light themes.
+fn file_style(name: &str, is_dir: bool, theme: &AppTheme) -> (PixelIcon, Color32) {
+    let icon = PixelIconAtlas::file_icon_for_name(name, is_dir);
+    let d = theme.is_dark_ui;
+    let pick = |dark: (u8, u8, u8), light: (u8, u8, u8)| {
+        let c = if d { dark } else { light };
+        Color32::from_rgb(c.0, c.1, c.2)
+    };
+    if is_dir {
+        return (icon, pick((0xE6, 0xB4, 0x50), (0xB0, 0x78, 0x00)));
+    }
+    let lower = name.to_ascii_lowercase();
+    let ext = lower.rsplit_once('.').filter(|(stem, _)| !stem.is_empty()).map_or("", |(_, e)| e);
+    let tint = match ext {
+        "sh" | "bash" | "zsh" | "fish" | "ps1" | "psm1" | "bat" | "cmd" => pick((0x98, 0xC3, 0x79), (0x2E, 0x7D, 0x32)),
+        "json" | "jsonc" | "yaml" | "yml" | "toml" | "xml" | "ini" | "cfg" | "conf" | "env" | "properties" => {
+            pick((0xD1, 0x9A, 0x66), (0xA3, 0x51, 0x0F))
+        }
+        "log" | "out" | "err" | "trace" | "history" => pick((0x56, 0xB6, 0xC2), (0x0E, 0x74, 0x90)),
+        "zip" | "tar" | "gz" | "gzip" | "tgz" | "bz2" | "xz" | "7z" | "rar" | "zst" | "lz4" | "jar" | "whl" | "deb" | "rpm" => {
+            pick((0xC6, 0x78, 0xDD), (0x7E, 0x3F, 0xA8))
+        }
+        "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "bmp" | "ico" | "mp4" | "mkv" | "avi" | "mp3" | "wav" | "flac" => {
+            pick((0xE0, 0x6C, 0x9F), (0xB0, 0x30, 0x6B))
+        }
+        "bin" | "exe" | "dll" | "so" | "dylib" | "o" | "a" | "class" | "pyc" | "wasm" | "dat" | "iso" | "img" => {
+            pick((0xE0, 0x6C, 0x75), (0xB3, 0x26, 0x1E))
+        }
+        _ if icon == PixelIcon::FileCode => pick((0x61, 0xAF, 0xEF), (0x1F, 0x6F, 0xB5)),
+        _ if lower.ends_with("_history") || lower.contains("history") || lower.contains(".log") => {
+            pick((0x56, 0xB6, 0xC2), (0x0E, 0x74, 0x90))
+        }
+        _ => theme.fg_muted,
+    };
+    // Logs that rotated (`app.log.1`, `.log-2024…`) and shell histories read as logs too.
+    let icon = if tint == pick((0x56, 0xB6, 0xC2), (0x0E, 0x74, 0x90)) { PixelIcon::FileText } else { icon };
+    (icon, tint)
+}
+
 fn paint_text_left(
     painter: &egui::Painter,
     x: f32,
@@ -1489,12 +1534,12 @@ fn render_sftp_tab(
                     ui.painter()
                         .rect_filled(rect, CornerRadius::same(8), theme.bg_hover);
                 }
-                let icon = PixelIconAtlas::file_icon_for_name(&entry.name, entry.is_dir);
+                let (icon, tint) = file_style(&entry.name, entry.is_dir, theme);
                 let icon_rect = Rect::from_min_size(
                     Pos2::new(rect.left() + 4.0, rect.center().y - 7.5),
                     Vec2::splat(15.0),
                 );
-                atlas.paint(ui.painter(), icon, icon_rect, Color32::WHITE);
+                atlas.paint_tinted(ui.painter(), icon, icon_rect, tint);
 
                 let del_rect = Rect::from_center_size(
                     Pos2::new(
@@ -1554,7 +1599,9 @@ fn render_sftp_tab(
                 let name_color = if entry.is_dir {
                     theme.accent
                 } else {
-                    theme.fg_primary
+                    let hidden = entry.name.starts_with('.');
+                    let base = mix(theme.fg_primary, tint, 0.3);
+                    if hidden { base.gamma_multiply(0.8) } else { base }
                 };
                 paint_text_left(
                     ui.painter(),

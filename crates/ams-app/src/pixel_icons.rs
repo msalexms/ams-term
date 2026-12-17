@@ -411,6 +411,17 @@ impl PixelIconAtlas {
         self.vector_tint = tint;
     }
 
+    /// Paints an icon in `tint`. Crisp vector packs take the colour as is; pixel-art packs keep
+    /// their own palette but are washed with a hint of it so categories still read apart.
+    pub fn paint_tinted(&self, painter: &egui::Painter, icon: PixelIcon, rect: Rect, tint: Color32) {
+        if is_vector_pack(self.active_pack) {
+            draw_vector_icon(self.active_pack, painter, icon, rect, tint);
+        } else {
+            let wash = |c: u8| (255.0 - (255.0 - c as f32) * 0.6) as u8;
+            self.paint(painter, icon, rect, Color32::from_rgb(wash(tint.r()), wash(tint.g()), wash(tint.b())));
+        }
+    }
+
     /// Paints an icon in an explicit semantic color when the active pack supports
     /// tinting (Cupertino SF). Legacy pixel-art packs keep their original palette.
     pub fn paint_colored(&self, painter: &egui::Painter, icon: PixelIcon, rect: Rect, color: Color32) {
