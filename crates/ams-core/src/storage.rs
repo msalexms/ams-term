@@ -448,6 +448,15 @@ pub fn default_editor_rules() -> Vec<EditorRule> {
     v
 }
 
+/// Which side of the workspace a dockable island (sessions panel, files browser) sits on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum IslandSide {
+    #[default]
+    Left,
+    Right,
+}
+
 /// One terminal tab remembered between runs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
@@ -488,6 +497,8 @@ pub struct AppSettings {
     pub editor_rules: Vec<EditorRule>,
     /// Reopen the tabs and local files from the last session at startup.
     pub restore_tabs: bool,
+    pub sidebar_side: IslandSide,
+    pub sftp_side: IslandSide,
     /// Tabs open when the app last closed (written on exit).
     pub workspace: Vec<WorkspaceEntry>,
     pub workspace_active: usize,
@@ -537,6 +548,8 @@ impl Default for AppSettings {
             editor_line_numbers: true,
             editor_rules: default_editor_rules(),
             restore_tabs: true,
+            sidebar_side: IslandSide::Left,
+            sftp_side: IslandSide::Right,
             workspace: Vec::new(),
             workspace_active: 0,
             workspace_files: Vec::new(),

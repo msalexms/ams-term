@@ -160,6 +160,36 @@ async fn fetch_for_editor(
     Ok(Fetched { bytes, stamp, tail_of: tail.then_some(size) })
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum IslandKind {
+    Sidebar,
+    Files,
+}
+
+/// Invisible grab area over an island's header; returns true on the frame a drag begins.
+fn island_grab(ui: &mut egui::Ui, id: &str) -> bool {
+    let r = ui.available_rect_before_wrap();
+    let header = Rect::from_min_size(r.min, Vec2::new(r.width(), 50.0));
+    let resp = ui.interact(header, egui::Id::NULL.with(id), egui::Sense::drag());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+    }
+    resp.drag_started()
+}
+
+fn island_panel(id: &'static str, side: ams_core::IslandSide) -> (egui::Panel, egui::Margin) {
+    match side {
+        ams_core::IslandSide::Left => (
+            egui::Panel::left(id),
+            egui::Margin { left: 10, right: 2, top: 0, bottom: 0 },
+        ),
+        ams_core::IslandSide::Right => (
+            egui::Panel::right(id),
+            egui::Margin { left: 2, right: 10, top: 0, bottom: 0 },
+        ),
+    }
+}
+
 struct PendingDrop {
     session_id: SessionId,
     host: String,
@@ -232,6 +262,8 @@ pub struct AmsTermApp {
     pending_delete_session: Option<(String, String)>,
     /// Files dropped on an SSH terminal, waiting for "upload or open?".
     pending_drop: Option<PendingDrop>,
+    /// Island currently being dragged to the other side of the workspace.
+    island_drag: Option<IslandKind>,
     clipboard: Option<arboard::Clipboard>,
     bg_tx: mpsc::UnboundedSender<BgMessage>,
     bg_rx: mpsc::UnboundedReceiver<BgMessage>,
@@ -307,6 +339,7 @@ impl AmsTermApp {
                 .map(|n| (n, Instant::now(), Vec::new())),
             pending_delete_session: None,
             pending_drop: None,
+            island_drag: None,
             clipboard: arboard::Clipboard::new().ok(),
             bg_tx,
             bg_rx,
@@ -3845,27 +3878,23 @@ impl eframe::App for AmsTermApp {
         // ====================================================================
         // 3. Sessions island (left)
         // ====================================================================
+        let mut drag_begin: Option<IslandKind> = None;
         if self.sidebar_visible {
             let active_sid = self.active_session_id();
-            egui::Panel::left("ams_sidebar_drawer")
-            .show_separator_line(false)
+            let (panel, margin) = island_panel("ams_sidebar_drawer", settings.sidebar_side);
+            panel
+                .show_separator_line(false)
                 .resizable(true)
                 .default_size(settings.sidebar_width)
                 .min_size(240.0)
                 .max_size(440.0)
-                .frame(
-                    egui::Frame::new()
-                        .fill(theme.bg_rail)
-                        .inner_margin(egui::Margin {
-                            left: 10,
-                            right: 2,
-                            top: 0,
-                            bottom: 0,
-                        }),
-                )
+                .frame(egui::Frame::new().fill(theme.bg_rail).inner_margin(margin))
                 .show(ui, |ui| {
                     island_frame(&theme).show(ui, |ui| {
                         ui.set_min_height(ui.available_height());
+                        if island_grab(ui, "ams_grab_sidebar") {
+                            drag_begin = Some(IslandKind::Sidebar);
+                        }
                         render_sidebar_drawer(
                             ui,
                             &self.atlas,
@@ -3882,29 +3911,24 @@ impl eframe::App for AmsTermApp {
         }
 
         // ====================================================================
-        // 4. Files island (right) — SFTP next to the terminal
+        // 4. Files island — SFTP next to the terminal
         // ====================================================================
         if self.sftp_visible {
             let active_sid = self.active_session_id();
-            egui::Panel::right("ams_sftp_island")
-            .show_separator_line(false)
+            let (panel, margin) = island_panel("ams_sftp_island", settings.sftp_side);
+            panel
+                .show_separator_line(false)
                 .resizable(true)
                 .default_size(360.0)
                 .min_size(280.0)
                 .max_size(640.0)
-                .frame(
-                    egui::Frame::new()
-                        .fill(theme.bg_rail)
-                        .inner_margin(egui::Margin {
-                            left: 2,
-                            right: 10,
-                            top: 0,
-                            bottom: 0,
-                        }),
-                )
+                .frame(egui::Frame::new().fill(theme.bg_rail).inner_margin(margin))
                 .show(ui, |ui| {
                     island_frame(&theme).show(ui, |ui| {
                         ui.set_min_height(ui.available_height());
+                        if island_grab(ui, "ams_grab_files") {
+                            drag_begin = Some(IslandKind::Files);
+                        }
                         render_sftp_island(
                             ui,
                             &self.atlas,
@@ -3916,6 +3940,66 @@ impl eframe::App for AmsTermApp {
                         );
                     });
                 });
+        }
+
+        // Dragging an island: show where it would land, drop to move it.
+        if let Some(k) = drag_begin {
+            self.island_drag = Some(k);
+        }
+        if let Some(kind) = self.island_drag {
+            let screen = ctx.content_rect();
+            let pointer = ctx.input(|i| i.pointer.hover_pos()).unwrap_or(screen.center());
+            let target = if pointer.x < screen.center().x {
+                ams_core::IslandSide::Left
+            } else {
+                ams_core::IslandSide::Right
+            };
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            let w = 380.0_f32.min(screen.width() * 0.4);
+            let (top, bottom) = (screen.top() + 52.0, screen.bottom() - 12.0);
+            let zone = match target {
+                ams_core::IslandSide::Left => Rect::from_min_max(
+                    Pos2::new(screen.left() + 8.0, top),
+                    Pos2::new(screen.left() + 8.0 + w, bottom),
+                ),
+                ams_core::IslandSide::Right => Rect::from_min_max(
+                    Pos2::new(screen.right() - 8.0 - w, top),
+                    Pos2::new(screen.right() - 8.0, bottom),
+                ),
+            };
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::NULL.with("ams_island_drop_zone"),
+            ));
+            painter.rect_filled(zone, CornerRadius::same(16), with_alpha(theme.accent, 0.16));
+            painter.rect_stroke(
+                zone,
+                CornerRadius::same(16),
+                Stroke::new(2.0, with_alpha(theme.accent, 0.8)),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                zone.center(),
+                egui::Align2::CENTER_CENTER,
+                match kind {
+                    IslandKind::Sidebar => "Move panel here",
+                    IslandKind::Files => "Move files here",
+                },
+                FontId::proportional(14.0),
+                theme.accent,
+            );
+            let cancelled = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            let released = ctx.input(|i| !i.pointer.any_down());
+            if cancelled {
+                self.island_drag = None;
+            } else if released {
+                self.island_drag = None;
+                self.manager.update_settings(|s| match kind {
+                    IslandKind::Sidebar => s.sidebar_side = target,
+                    IslandKind::Files => s.sftp_side = target,
+                });
+            }
+            ctx.request_repaint();
         }
 
         // ====================================================================

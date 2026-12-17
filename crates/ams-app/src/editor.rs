@@ -547,15 +547,6 @@ fn origin_color(theme: &AppTheme, d: &EditorDoc) -> Color32 {
     }
 }
 
-fn origin_short(d: &EditorDoc) -> String {
-    let name = if d.session_id.is_empty() { "local" } else { d.origin.as_str() };
-    if name.chars().count() > 14 {
-        format!("{}…", name.chars().take(13).collect::<String>())
-    } else {
-        name.to_string()
-    }
-}
-
 fn alpha(c: Color32, a: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (255.0 * a.clamp(0.0, 1.0)) as u8)
 }
@@ -753,12 +744,7 @@ pub fn render_editor(
                                 if is_active { theme.fg_primary } else { theme.fg_muted },
                             );
                             let ocol = origin_color(theme, d);
-                            let pill = ui.painter().layout_no_wrap(
-                                origin_short(d),
-                                FontId::proportional(10.5),
-                                ocol,
-                            );
-                            let w = galley.size().x + pill.size().x + 70.0;
+                            let w = galley.size().x + 62.0;
                             let (r, resp) =
                                 ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click_and_drag());
                             rects.push(r);
@@ -781,19 +767,16 @@ pub fn render_editor(
                                 p,
                                 PixelIcon::FileCode,
                                 Rect::from_center_size(Pos2::new(r.left() + 16.0, r.center().y), Vec2::splat(14.0)),
-                                if is_active { theme.fg_primary } else { theme.fg_muted },
+                                if d.session_id.is_empty() {
+                                    if is_active { theme.fg_primary } else { theme.fg_muted }
+                                } else {
+                                    ocol
+                                },
                             );
-                            let galley_w = galley.size().x;
                             p.galley_with_override_text_color(
                                 Pos2::new(r.left() + 30.0, r.center().y - galley.size().y * 0.5),
                                 galley,
                                 if is_active { theme.fg_primary } else { theme.fg_muted },
-                            );
-                            let name_right = r.left() + 30.0 + galley_w;
-                            p.galley_with_override_text_color(
-                                Pos2::new(name_right + 8.0, r.center().y - pill.size().y * 0.5 + 0.5),
-                                pill,
-                                ocol,
                             );
                             p.rect_filled(
                                 Rect::from_min_max(
@@ -815,6 +798,11 @@ pub fn render_editor(
                                     p.rect_filled(close_rect, CornerRadius::same(5), alpha(theme.fg_primary, 0.12));
                                 }
                                 atlas.paint_colored(p, PixelIcon::Close, close_rect.shrink(4.0), theme.fg_muted);
+                            }
+                            if !d.session_id.is_empty() {
+                                resp.clone().on_hover_text(format!("{} · {}\n{}", d.origin, d.origin_detail, d.path));
+                            } else {
+                                resp.clone().on_hover_text(d.path.clone());
                             }
                             if resp.clicked() {
                                 if close_hover {
