@@ -256,6 +256,7 @@ impl EditorState {
         to_end: bool,
     ) {
         let Some(d) = self.doc_mut(id) else { return };
+        let moved = tail_of.is_some() && d.win_start != win_start;
         d.tail_of = tail_of;
         d.win_start = win_start;
         let mut text = String::from_utf8_lossy(&bytes).into_owned();
@@ -279,6 +280,9 @@ impl EditorState {
         if to_end {
             let end = d.content.len();
             d.pending_sel = Some((end, end));
+            d.scroll_to_sel = true;
+        } else if moved {
+            d.pending_sel = Some((0, 0));
             d.scroll_to_sel = true;
         }
     }
@@ -1245,7 +1249,7 @@ pub fn render_editor(
             let scroll = egui::ScrollArea::vertical()
                 .id_salt(("ams_editor_scroll", doc.id))
                 .auto_shrink([false, false]);
-            scroll.show(ui, |ui| {
+            let scroll_out = scroll.show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 let origin = ui.cursor().min;
                 let avail_w = ui.available_width();
@@ -1401,6 +1405,34 @@ pub fn render_editor(
                     }
                 });
             });
+            // Big files: keep scrolling past the edge of the window to load the next/previous one.
+            if let Some(total) = doc.tail_of {
+                let off = scroll_out.state.clamped_offset().y;
+                let at_top = off <= 0.5;
+                let at_bottom = off + scroll_out.inner_rect.height() >= scroll_out.content_size.y - 1.0;
+                let key = egui::Id::NULL.with(("ams_edge", doc.id));
+                let (was_top, was_bottom): (bool, bool) = ui.data(|d| d.get_temp(key)).unwrap_or((false, false));
+                ui.data_mut(|d| d.insert_temp(key, (at_top, at_bottom)));
+                let wheel: f32 = ui.input(|i| {
+                    i.raw
+                        .events
+                        .iter()
+                        .map(|e| match e {
+                            egui::Event::MouseWheel { delta, .. } => delta.y,
+                            _ => 0.0,
+                        })
+                        .sum()
+                });
+                let over = ui.rect_contains_pointer(body_ui_rect);
+                if over && !doc.dirty && !doc.poll_inflight && wheel != 0.0 {
+                    let end = doc.win_start + doc.size_bytes as u64;
+                    if wheel < 0.0 && at_bottom && was_bottom && end + 1 < total {
+                        actions.push(AppAction::EditorWindow(doc.id, WindowMove::Later));
+                    } else if wheel > 0.0 && at_top && was_top && doc.win_start > 0 {
+                        actions.push(AppAction::EditorWindow(doc.id, WindowMove::Earlier));
+                    }
+                }
+            }
         });
 
         if changed {
