@@ -87,6 +87,7 @@ pub struct SessionEditorState {
     pub name: String,
     pub folder: String,
     pub favorite: bool,
+    pub color: u8,
     pub host: String,
     pub port_str: String,
     pub username: String,
@@ -112,6 +113,7 @@ impl SessionEditorState {
             name: String::new(),
             folder: String::new(),
             favorite: false,
+            color: 0,
             host: String::new(),
             port_str: "22".to_string(),
             username: "root".to_string(),
@@ -147,6 +149,7 @@ impl SessionEditorState {
             name: s.name.clone(),
             folder: s.folder.clone(),
             favorite: s.favorite,
+            color: s.color,
             host: s.host.clone(),
             port_str: if s.port == 0 {
                 "22".to_string()
@@ -232,6 +235,8 @@ pub enum AppAction {
     },
     DuplicateSavedSession(String),
     ToggleFavorite(String),
+    SetSessionColor { id: String, color: u8 },
+    MoveSessionToFolder { id: String, folder: String },
     OpenSessionEditor(Option<SavedSession>),
     SaveSessionEditor {
         and_connect: bool,

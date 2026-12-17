@@ -199,6 +199,9 @@ pub struct SavedSession {
     pub startup_command: Option<String>,
     #[serde(default)]
     pub favorite: bool,
+    /// Label colour (0 = none, 1..=6 = red, orange, yellow, green, blue, purple).
+    #[serde(default)]
+    pub color: u8,
     #[serde(default = "Utc::now")]
     pub created_at: DateTime<Utc>,
     /// Last time this entry was launched (drives "Recent" on Home).
@@ -234,6 +237,7 @@ impl SavedSession {
             tags: Vec::new(),
             startup_command: None,
             favorite: false,
+            color: 0,
             created_at: Utc::now(),
             last_used: None,
             use_count: 0,
@@ -256,6 +260,7 @@ impl SavedSession {
             tags: Vec::new(),
             startup_command: None,
             favorite: false,
+            color: 0,
             created_at: Utc::now(),
             last_used: None,
             use_count: 0,

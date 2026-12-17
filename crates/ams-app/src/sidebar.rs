@@ -746,6 +746,16 @@ fn render_sessions_tab(
     let filter = state.filter.trim().to_lowercase();
     let saved = manager.saved_sessions();
     let favorites: Vec<SavedSession> = saved.iter().filter(|s| s.favorite).cloned().collect();
+    let folder_names: Vec<String> = {
+        let mut v: Vec<String> = saved
+            .iter()
+            .map(|s| s.folder.trim().to_string())
+            .filter(|f| !f.is_empty())
+            .collect();
+        v.sort();
+        v.dedup();
+        v
+    };
     let sessions = manager.list_sessions();
 
     egui::ScrollArea::vertical()
@@ -775,7 +785,7 @@ fn render_sessions_tab(
             if !visible_favorites.is_empty() {
                 section_title(ui, "Pinned", Some(visible_favorites.len()), theme);
                 for fav in visible_favorites {
-                    render_saved_session_row(ui, atlas, fav, theme, actions);
+                    render_saved_session_row(ui, atlas, fav, &folder_names, theme, actions);
                 }
                 ui.add_space(10.0);
             }
@@ -870,7 +880,7 @@ fn render_sessions_tab(
                 for (folder, items) in folders {
                     section_title(ui, &folder, Some(items.len()), theme);
                     for item in items {
-                        render_saved_session_row(ui, atlas, &item, theme, actions);
+                        render_saved_session_row(ui, atlas, &item, &folder_names, theme, actions);
                     }
                     ui.add_space(8.0);
                 }
@@ -1005,10 +1015,36 @@ fn render_active_session_row(
     }
 }
 
+/// Label colours for sessions (index 0 = none).
+pub fn session_color(c: u8) -> Option<Color32> {
+    match c {
+        1 => Some(Color32::from_rgb(0xE5, 0x4B, 0x4B)),
+        2 => Some(Color32::from_rgb(0xF0, 0x8A, 0x24)),
+        3 => Some(Color32::from_rgb(0xE8, 0xC5, 0x3A)),
+        4 => Some(Color32::from_rgb(0x4C, 0xB8, 0x5C)),
+        5 => Some(Color32::from_rgb(0x4A, 0x90, 0xE2)),
+        6 => Some(Color32::from_rgb(0x9B, 0x6B, 0xDF)),
+        _ => None,
+    }
+}
+
+pub fn session_color_name(c: u8) -> &'static str {
+    match c {
+        1 => "Red",
+        2 => "Orange",
+        3 => "Yellow",
+        4 => "Green",
+        5 => "Blue",
+        6 => "Purple",
+        _ => "No color",
+    }
+}
+
 fn render_saved_session_row(
     ui: &mut Ui,
     atlas: &PixelIconAtlas,
     item: &SavedSession,
+    folders: &[String],
     theme: &AppTheme,
     actions: &mut Vec<AppAction>,
 ) {
@@ -1087,6 +1123,16 @@ fn render_saved_session_row(
         Vec2::splat(16.0),
     );
     atlas.paint(ui.painter(), icon, icon_rect, Color32::WHITE);
+    if let Some(col) = session_color(item.color) {
+        ui.painter().rect_filled(
+            Rect::from_min_size(
+                Pos2::new(rect.left() + 1.0, rect.top() + 6.0),
+                Vec2::new(3.0, rect.height() - 12.0),
+            ),
+            CornerRadius::same(2),
+            col,
+        );
+    }
     let text_x = icon_rect.right() + 9.0;
     let text_max_w = (star_rect.left() - 6.0 - text_x).max(20.0);
     let subtitle = if item.protocol == SavedProtocol::Ssh && !item.host.trim().is_empty() {
@@ -1217,6 +1263,37 @@ fn render_saved_session_row(
             actions.push(AppAction::DuplicateSavedSession(item.id.clone()));
             ui.close();
         }
+        ui.menu_button("Color label", |ui| {
+            for c in 0u8..=6 {
+                let mut t = RichText::new(format!(
+                    "{} {}",
+                    if session_color(c).is_some() { "●" } else { "○" },
+                    session_color_name(c)
+                ));
+                if let Some(col) = session_color(c) {
+                    t = t.color(col);
+                }
+                if ui.selectable_label(item.color == c, t).clicked() {
+                    actions.push(AppAction::SetSessionColor { id: item.id.clone(), color: c });
+                    ui.close();
+                }
+            }
+        });
+        ui.menu_button("Move to folder", |ui| {
+            if !item.folder.trim().is_empty() && ui.button("(no folder)").clicked() {
+                actions.push(AppAction::MoveSessionToFolder { id: item.id.clone(), folder: String::new() });
+                ui.close();
+            }
+            for f in folders.iter().filter(|f| **f != item.folder) {
+                if ui.button(f).clicked() {
+                    actions.push(AppAction::MoveSessionToFolder { id: item.id.clone(), folder: f.clone() });
+                    ui.close();
+                }
+            }
+            if folders.iter().all(|f| *f == item.folder) && item.folder.trim().is_empty() {
+                ui.label(RichText::new("No folders yet — set one when editing the session").size(11.0).color(theme.fg_muted));
+            }
+        });
         ui.separator();
         if ui.button("Delete").clicked() {
             actions.push(AppAction::RequestDeleteSavedSession(item.id.clone()));

@@ -538,6 +538,32 @@ pub fn render_session_editor_modal(
                             theme,
                         );
                         ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("COLOR").size(10.0).color(theme.fg_muted));
+                            ui.add_space(6.0);
+                            for c in 0u8..=6 {
+                                let (r, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+                                let resp = resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(
+                                    crate::sidebar::session_color_name(c),
+                                );
+                                match crate::sidebar::session_color(c) {
+                                    Some(col) => {
+                                        ui.painter().circle_filled(r.center(), 6.5, col);
+                                    }
+                                    None => {
+                                        ui.painter().circle_stroke(r.center(), 6.5, Stroke::new(1.0, theme.fg_muted));
+                                    }
+                                }
+                                if ed.color == c {
+                                    ui.painter().circle_stroke(r.center(), 9.0, Stroke::new(1.5, theme.fg_primary));
+                                }
+                                if resp.clicked() {
+                                    ed.color = c;
+                                }
+                            }
+                            ui.label(RichText::new("a label to tell servers apart (e.g. red = production)").size(10.0).color(theme.fg_muted));
+                        });
+                        ui.add_space(6.0);
                         ui.columns(2, |cols| {
                             form_field(
                                 &mut cols[0],

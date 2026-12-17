@@ -2404,6 +2404,19 @@ impl AmsTermApp {
                         self.set_toast("Session duplicated");
                     }
                 }
+                AppAction::SetSessionColor { id, color } => {
+                    if let Some(mut s) = self.manager.get_saved_session(&id) {
+                        s.color = color;
+                        let _ = self.manager.upsert_saved_session(s);
+                    }
+                }
+                AppAction::MoveSessionToFolder { id, folder } => {
+                    if let Some(mut s) = self.manager.get_saved_session(&id) {
+                        s.folder = folder.trim().to_string();
+                        let _ = self.manager.upsert_saved_session(s);
+                        self.set_toast("Session moved");
+                    }
+                }
                 AppAction::ToggleFavorite(id) => {
                     if let Ok(fav) = self.manager.toggle_saved_favorite(&id) {
                         self.set_toast(if fav {
@@ -2589,6 +2602,7 @@ impl AmsTermApp {
                                 Some(ed.startup_command.trim().to_string())
                             },
                             favorite: ed.favorite,
+                            color: ed.color,
                             created_at: prev
                                 .as_ref()
                                 .map(|p| p.created_at)
