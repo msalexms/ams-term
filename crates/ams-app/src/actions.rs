@@ -39,6 +39,12 @@ pub struct SftpBrowserState {
     pub new_folder_name: String,
     pub show_new_folder: bool,
     pub pending_delete: Option<(String, bool)>,
+    /// Ctrl/Shift-click selection of several entries (full remote paths).
+    pub selected: std::collections::HashSet<String>,
+    /// Where Shift-click ranges start from.
+    pub sel_anchor: Option<String>,
+    /// Several entries waiting for delete confirmation: (path, is_dir).
+    pub pending_delete_many: Option<Vec<(String, bool)>>,
 }
 
 #[derive(Debug, Clone)]
@@ -274,6 +280,16 @@ pub enum AppAction {
         session_id: SessionId,
         path: String,
         is_dir: bool,
+    },
+    /// Delete several entries: (path, is_dir).
+    SftpDeleteMany {
+        session_id: SessionId,
+        items: Vec<(String, bool)>,
+    },
+    /// Download several files into one chosen folder: (remote path, file name).
+    SftpDownloadMany {
+        session_id: SessionId,
+        items: Vec<(String, String)>,
     },
     SetSftpFollowTerminal(bool),
     SftpSyncToTerminal(SessionId),

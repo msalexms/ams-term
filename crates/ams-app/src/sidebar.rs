@@ -1500,6 +1500,44 @@ fn render_sftp_tab(
         });
     }
 
+    // Several entries selected (Ctrl/Shift-click): quick actions.
+    let sel_n = state.sftp.selected.len();
+    if let Some(items) = state.sftp.pending_delete_many.clone() {
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(
+                theme.status_warn,
+                RichText::new(format!("Delete {} items?", items.len())).size(11.0),
+            );
+            if ui.small_button("Confirm").clicked() {
+                actions.push(AppAction::SftpDeleteMany { session_id: sid.to_string(), items });
+                state.sftp.selected.clear();
+                state.sftp.pending_delete_many = None;
+            } else if ui.small_button("Cancel").clicked() {
+                state.sftp.pending_delete_many = None;
+            }
+        });
+    } else if sel_n > 0 {
+        let picked: Vec<_> = state.sftp.entries.iter().filter(|e| state.sftp.selected.contains(&e.path)).cloned().collect();
+        let files: Vec<(String, String)> = picked.iter().filter(|e| !e.is_dir).map(|e| (e.path.clone(), e.name.clone())).collect();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(format!("{sel_n} selected")).size(11.0).color(theme.accent));
+            if !files.is_empty()
+                && ui
+                    .small_button(if files.len() == sel_n { "Download".to_string() } else { format!("Download {} files", files.len()) })
+                    .on_hover_text("Download the selected files into a folder you choose")
+                    .clicked()
+            {
+                actions.push(AppAction::SftpDownloadMany { session_id: sid.to_string(), items: files });
+            }
+            if ui.small_button("Delete").on_hover_text("Delete everything selected").clicked() {
+                state.sftp.pending_delete_many = Some(picked.iter().map(|e| (e.path.clone(), e.is_dir)).collect());
+            }
+            if ui.small_button("Clear").on_hover_text("Clear the selection (Esc)").clicked() {
+                state.sftp.selected.clear();
+            }
+        });
+    }
+
     ui.separator();
 
     // Table sub-header
@@ -1530,6 +1568,7 @@ fn render_sftp_tab(
 
     let file_filter = state.sftp.filter.trim().to_lowercase();
     let entries = state.sftp.entries.clone();
+    state.sftp.selected.retain(|p| entries.iter().any(|e| &e.path == p));
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .id_salt("sftp_file_list")
@@ -1552,6 +1591,15 @@ fn render_sftp_tab(
                 return;
             }
 
+            let order: Vec<String> = visible.iter().filter(|e| e.name != "..").map(|e| e.path.clone()).collect();
+            if ui.rect_contains_pointer(ui.max_rect()) {
+                let (all, esc) = ui.input(|i| (i.modifiers.command && i.key_pressed(egui::Key::A), i.key_pressed(egui::Key::Escape)));
+                if all {
+                    state.sftp.selected = order.iter().cloned().collect();
+                } else if esc {
+                    state.sftp.selected.clear();
+                }
+            }
             for entry in visible {
                 let (rect, response) = ui.allocate_exact_size(
                     Vec2::new(ui.available_width(), COMPACT_ROW_HEIGHT),
@@ -1569,7 +1617,14 @@ fn render_sftp_tab(
     // making them vanish as soon as the pointer reaches them.
     let row_hovered = response.contains_pointer();
 
-                if row_hovered {
+                let is_selected = state.sftp.selected.contains(&entry.path);
+                if is_selected {
+                    ui.painter().rect_filled(
+                        rect,
+                        CornerRadius::same(8),
+                        Color32::from_rgba_unmultiplied(theme.accent.r(), theme.accent.g(), theme.accent.b(), 48),
+                    );
+                } else if row_hovered {
                     ui.painter()
                         .rect_filled(rect, CornerRadius::same(8), theme.bg_hover);
                 }
@@ -1683,7 +1738,15 @@ fn render_sftp_tab(
                         remote_path: entry.path.clone(),
                         file_name: entry.name.clone(),
                     });
+                } else if response.clicked()
+                    && entry.name != ".."
+                    && let (ctrl, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift))
+                    && (ctrl || shift)
+                {
+                    select_click(&mut state.sftp.selected, &mut state.sftp.sel_anchor, &order, &entry.path, ctrl, shift);
                 } else if response.clicked() || response.double_clicked() {
+                    state.sftp.selected.clear();
+                    state.sftp.sel_anchor = None;
                     if entry.is_dir {
                         actions.push(AppAction::SftpNavigate {
                             session_id: sid.to_string(),
@@ -1699,6 +1762,53 @@ fn render_sftp_tab(
                 }
             }
         });
+}
+
+/// Ctrl-click toggles one entry; Shift-click selects the range from the last clicked entry.
+fn select_click(
+    selected: &mut std::collections::HashSet<String>,
+    anchor: &mut Option<String>,
+    order: &[String],
+    path: &str,
+    ctrl: bool,
+    shift: bool,
+) {
+    if shift && !ctrl {
+        let a = anchor.as_deref().and_then(|a| order.iter().position(|p| p == a)).unwrap_or(0);
+        let b = order.iter().position(|p| p == path).unwrap_or(a);
+        *selected = order[a.min(b)..=a.max(b)].iter().cloned().collect();
+    } else {
+        if !selected.remove(path) {
+            selected.insert(path.to_string());
+        }
+        *anchor = Some(path.to_string());
+    }
+}
+
+#[cfg(test)]
+mod select_tests {
+    use super::select_click;
+    use std::collections::HashSet;
+
+    #[test]
+    fn ctrl_toggles_and_shift_selects_a_range() {
+        let order: Vec<String> = ["a", "b", "c", "d", "e"].iter().map(|s| s.to_string()).collect();
+        let (mut sel, mut anchor): (HashSet<String>, Option<String>) = (HashSet::new(), None);
+        select_click(&mut sel, &mut anchor, &order, "b", true, false);
+        select_click(&mut sel, &mut anchor, &order, "d", true, false);
+        assert_eq!(sel.len(), 2);
+        select_click(&mut sel, &mut anchor, &order, "b", true, false);
+        assert!(!sel.contains("b") && sel.contains("d"));
+        // Shift from the anchor (b) to e, in either direction.
+        select_click(&mut sel, &mut anchor, &order, "e", false, true);
+        let mut got: Vec<_> = sel.iter().cloned().collect();
+        got.sort();
+        assert_eq!(got, ["b", "c", "d", "e"]);
+        select_click(&mut sel, &mut anchor, &order, "a", false, true);
+        let mut got: Vec<_> = sel.iter().cloned().collect();
+        got.sort();
+        assert_eq!(got, ["a", "b"]);
+    }
 }
 
 fn render_snippets_tab(

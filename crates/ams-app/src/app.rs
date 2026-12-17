@@ -2678,6 +2678,80 @@ impl AmsTermApp {
                         ctx2.request_repaint();
                     });
                 }
+                AppAction::SftpDownloadMany { session_id, items } => {
+                    let Some(dir) = rfd::FileDialog::new().set_title("Download to folder").pick_folder() else {
+                        continue;
+                    };
+                    let Some(sess) = self.manager.get_session(&session_id) else {
+                        continue;
+                    };
+                    let Some(sftp) = sess.sftp() else { continue };
+                    let (tid, done, total) = self.begin_transfer(format!("Downloading {} files", items.len()));
+                    let tx = self.bg_tx.clone();
+                    let ctx2 = ctx.clone();
+                    self.runtime.spawn(async move {
+                        let mut sum = 0u64;
+                        for (p, _) in &items {
+                            if let Ok(st) = sftp.stat(p).await {
+                                sum += st.size;
+                            }
+                        }
+                        total.store(sum, std::sync::atomic::Ordering::Relaxed);
+                        let (mut ok, mut failed) = (0usize, Vec::new());
+                        for (remote, name) in &items {
+                            let local = dir.join(name);
+                            match sftp.download_file_progress(remote, &local, Some(done.clone())).await {
+                                Ok(_) => ok += 1,
+                                Err(e) => failed.push(format!("{name}: {e}")),
+                            }
+                        }
+                        let _ = tx.send(BgMessage::TransferFinished(tid));
+                        if failed.is_empty() {
+                            let _ = tx.send(BgMessage::InfoToast(format!("Downloaded {ok} files")));
+                        } else {
+                            let _ = tx.send(BgMessage::SftpError {
+                                session_id,
+                                error: format!("{} failed — {}", failed.len(), failed.join("; ")),
+                                from_follow: false,
+                            });
+                        }
+                        ctx2.request_repaint();
+                    });
+                }
+                AppAction::SftpDeleteMany { session_id, items } => {
+                    let Some(sess) = self.manager.get_session(&session_id) else {
+                        continue;
+                    };
+                    let Some(sftp) = sess.sftp() else { continue };
+                    let cur = self.sidebar.sftp.current_path.clone();
+                    let tx = self.bg_tx.clone();
+                    let ctx2 = ctx.clone();
+                    self.runtime.spawn(async move {
+                        let mut failed = Vec::new();
+                        for (path, is_dir) in &items {
+                            let res = if *is_dir { sftp.remove_dir(path).await } else { sftp.remove_file(path).await };
+                            if let Err(e) = res {
+                                failed.push(format!("{path}: {e}"));
+                            }
+                        }
+                        if let Ok(entries) = sftp.list_dir(&cur).await {
+                            let _ = tx.send(BgMessage::SftpListed {
+                                session_id: session_id.clone(),
+                                path: cur,
+                                entries,
+                                resolved_home: None,
+                            });
+                        }
+                        if !failed.is_empty() {
+                            let _ = tx.send(BgMessage::SftpError {
+                                session_id,
+                                error: format!("{} not deleted — {}", failed.len(), failed.join("; ")),
+                                from_follow: false,
+                            });
+                        }
+                        ctx2.request_repaint();
+                    });
+                }
                 AppAction::SftpDelete {
                     session_id,
                     path,
