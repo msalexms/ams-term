@@ -1431,7 +1431,9 @@ mod tests {
         eprintln!("syntect {} bytes in {ms} ms", src.len());
         assert!(!job.sections.is_empty());
         // Debug builds are ~10x slower than release, so this is a generous ceiling.
-        assert!(ms < 6000, "took {ms} ms");
+        // Debug builds are ~15x slower and share the CPU with parallel tests.
+        let budget = if cfg!(debug_assertions) { 20_000 } else { 1_500 };
+        assert!(ms < budget, "took {ms} ms");
     }
 
     #[test]
