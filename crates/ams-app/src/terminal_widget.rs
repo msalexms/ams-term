@@ -44,6 +44,8 @@ pub struct TerminalViewState {
     cursor_target: Pos2,
     last_cursor_move: Option<Instant>,
     last_cursor_anim: Option<Instant>,
+    /// Keyboard selection in progress (Shift/Ctrl+Shift+arrows): fixed end and moving end.
+    kb_sel: Option<(Point, Point)>,
 }
 
 pub struct TerminalPaneOpts<'a> {
@@ -462,6 +464,7 @@ pub fn render_terminal_pane(
             };
             term.selection = Some(Selection::new(sel_ty, pt, side));
             view_state.selecting = true;
+            view_state.kb_sel = None;
         }
 
         if view_state.selecting && response.dragged_by(egui::PointerButton::Primary)
@@ -1139,6 +1142,7 @@ pub fn render_terminal_pane(
 
         let mods = ui.input(|i| i.modifiers);
         let events = ui.input(|i| i.events.clone());
+        keyboard_select(session, term_mode, view_state, &events);
         process_terminal_events(session, term_mode, rows, mods, &events, &mut result);
 
         if !result.bytes_to_send.is_empty() && display_offset > 0 {
@@ -1628,6 +1632,110 @@ fn is_alt_ascii_echo(text: &str, events: &[egui::Event]) -> bool {
     })
 }
 
+/// Shift(+Ctrl) with arrows/Home/End select text on screen instead of being sent to the shell
+/// (shells print `D`/`C`... for the sequences). Full-screen apps and mouse-mode apps still get them.
+fn is_kb_select_key(key: Key, mods: Modifiers, mode: TermMode) -> bool {
+    mods.shift
+        && !mods.alt
+        && !mode.intersects(TermMode::ALT_SCREEN | TermMode::MOUSE_MODE)
+        && matches!(
+            key,
+            Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown | Key::Home | Key::End
+        )
+}
+
+/// Where a keyboard-selection key moves the moving end of the selection.
+fn kb_target<T>(term: &alacritty_terminal::term::Term<T>, head: Point, key: Key, ctrl: bool) -> Point {
+    let cols = term.columns() as i32;
+    let top = term.topmost_line();
+    let bottom = term.bottommost_line();
+    let ch = |p: Point| term.grid()[p.line][p.column].c;
+    let blank = |p: Point| ch(p) == ' ' || ch(p) == '\0';
+    let at = |line: Line, col: i32| Point::new(line, Column(col.clamp(0, cols - 1) as usize));
+    let (mut line, mut col) = (head.line, head.column.0 as i32);
+    match key {
+        Key::ArrowLeft if !ctrl => {
+            if col > 0 {
+                col -= 1;
+            } else if line > top {
+                line = Line(line.0 - 1);
+                col = cols - 1;
+            }
+        }
+        Key::ArrowRight if !ctrl => {
+            if col < cols {
+                col += 1;
+            }
+        }
+        Key::ArrowLeft => {
+            while col > 0 && blank(at(line, col - 1)) {
+                col -= 1;
+            }
+            while col > 0 && !blank(at(line, col - 1)) {
+                col -= 1;
+            }
+        }
+        Key::ArrowRight => {
+            while col < cols && !blank(at(line, col)) {
+                col += 1;
+            }
+            while col < cols && blank(at(line, col)) {
+                col += 1;
+            }
+        }
+        Key::ArrowUp => line = Line(line.0 - 1).max(top),
+        Key::ArrowDown => line = Line(line.0 + 1).min(bottom),
+        Key::Home => col = 0,
+        Key::End => {
+            col = 0;
+            for c in (0..cols).rev() {
+                if !blank(at(line, c)) {
+                    col = c + 1;
+                    break;
+                }
+            }
+        }
+        _ => {}
+    }
+    Point::new(line, Column(col.clamp(0, cols) as usize))
+}
+
+/// Extend (or start) a selection from the cursor with the keyboard.
+fn keyboard_select(
+    session: &Arc<SessionHandle>,
+    mode: TermMode,
+    view: &mut TerminalViewState,
+    events: &[egui::Event],
+) {
+    for ev in events {
+        let egui::Event::Key { key, pressed: true, modifiers, .. } = ev else {
+            continue;
+        };
+        if !is_kb_select_key(*key, *modifiers, mode) {
+            continue;
+        }
+        let mut term = session.terminal.term.lock();
+        let (anchor, head) = match (view.kb_sel, term.selection.is_some()) {
+            (Some(s), true) => s,
+            _ => {
+                let c = term.grid().cursor.point;
+                (c, c)
+            }
+        };
+        let head = kb_target(&term, head, *key, modifiers.ctrl);
+        let cols = term.columns();
+        let (end, side) = if head.column.0 >= cols {
+            (Point::new(head.line, Column(cols - 1)), Side::Right)
+        } else {
+            (head, Side::Left)
+        };
+        let mut sel = Selection::new(SelectionType::Simple, anchor, Side::Left);
+        sel.update(end, side);
+        term.selection = Some(sel);
+        view.kb_sel = Some((anchor, head));
+    }
+}
+
 fn process_terminal_events(
     session: &Arc<SessionHandle>,
     term_mode: TermMode,
@@ -1710,6 +1818,11 @@ fn process_terminal_events(
                     } else if modifiers.ctrl && modifiers.shift && *key == Key::V {
                         result.paste_requested = true;
                     }
+                    continue;
+                }
+
+                if is_kb_select_key(*key, *modifiers, term_mode) {
+                    // Handled by `keyboard_select`: extends the on-screen selection.
                     continue;
                 }
 
@@ -2086,6 +2199,46 @@ mod tests {
         assert_eq!(res_with_sel.copied_text.as_deref(), Some("hello"));
         assert!(res_with_sel.bytes_to_send.is_empty());
         assert!(session.terminal.term.lock().selection.is_none());
+    }
+
+    fn press(key: Key, mods: Modifiers) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: mods }
+    }
+
+    #[test]
+    fn shift_arrows_select_on_screen_and_send_nothing_to_the_shell() {
+        let session = test_session();
+        session.terminal.feed_bytes(b"echo one two three");
+        let mut view = TerminalViewState::default();
+        let ctrl_shift = Modifiers { ctrl: true, shift: true, ..Default::default() };
+        let shift = Modifiers { shift: true, ..Default::default() };
+        let ev = [press(Key::ArrowLeft, ctrl_shift)];
+        keyboard_select(&session, TermMode::empty(), &mut view, &ev);
+        assert_eq!(session.terminal.term.lock().selection_to_string().as_deref(), Some("three"));
+        keyboard_select(&session, TermMode::empty(), &mut view, &ev);
+        assert_eq!(session.terminal.term.lock().selection_to_string().as_deref(), Some("two three"));
+        keyboard_select(&session, TermMode::empty(), &mut view, &[press(Key::ArrowRight, ctrl_shift)]);
+        assert_eq!(session.terminal.term.lock().selection_to_string().as_deref(), Some("three"));
+        keyboard_select(&session, TermMode::empty(), &mut view, &[press(Key::Home, shift)]);
+        assert_eq!(session.terminal.term.lock().selection_to_string().as_deref(), Some("echo one two three"));
+        keyboard_select(&session, TermMode::empty(), &mut view, &[press(Key::End, shift)]);
+        assert_eq!(session.terminal.term.lock().selection_to_string().as_deref(), None);
+
+        // The shell must not receive anything (it would print "D").
+        let mut res = TerminalWidgetResult {
+            clicked: false, resized_to: None, bytes_to_send: Vec::new(),
+            copied_text: None, paste_requested: false, open_url: None,
+        };
+        process_terminal_events(
+            &session, TermMode::empty(), 24, ctrl_shift,
+            &[press(Key::ArrowLeft, ctrl_shift), press(Key::ArrowLeft, shift)], &mut res,
+        );
+        assert!(res.bytes_to_send.is_empty());
+        // Full-screen apps still get the sequences.
+        process_terminal_events(
+            &session, TermMode::ALT_SCREEN, 24, shift, &[press(Key::ArrowLeft, shift)], &mut res,
+        );
+        assert_eq!(res.bytes_to_send, b"\x1b[1;2D");
     }
 
     #[test]
