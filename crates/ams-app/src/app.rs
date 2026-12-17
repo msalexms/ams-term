@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+mod sftp_ops;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -898,6 +899,9 @@ impl AmsTermApp {
                         self.sidebar.sftp.error = None;
                         self.sidebar.sftp.current_path = path.clone();
                         self.sidebar.sftp.path_input = path.clone();
+                        self.sidebar.sftp.history.visit(&path);
+                        let mut entries = entries;
+                        crate::sftp_view::sort_entries(&mut entries, self.sidebar.sftp.sort, self.sidebar.sftp.sort_desc);
                         self.sidebar.sftp.entries = entries;
                         if let Some(next) = self.sidebar.sftp.pending_follow_path.take()
                             && next != path
@@ -2372,164 +2376,7 @@ impl AmsTermApp {
                     session_id,
                     remote_dir,
                     paths,
-                } => {
-                    let Some(sftp) = self.manager.get_session(&session_id).and_then(|s| s.sftp())
-                    else {
-                        continue;
-                    };
-                    let (tid, progress, total) =
-                        self.begin_transfer(format!("Uploading {} file(s)", paths.len()));
-                    total.store(
-                        paths
-                            .iter()
-                            .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
-                            .sum(),
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
-                    let tx = self.bg_tx.clone();
-                    let ctx2 = ctx.clone();
-                    self.runtime.spawn(async move {
-                        let mut done = 0usize;
-                        let mut failed: Option<String> = None;
-                        for p in &paths {
-                            let local = std::path::Path::new(p);
-                            let Some(name) = local.file_name().map(|n| n.to_string_lossy().into_owned())
-                            else {
-                                continue;
-                            };
-                            if local.is_dir() {
-                                failed = Some(format!("{name} is a folder — only files can be uploaded"));
-                                continue;
-                            }
-                            let remote = format!("{}/{name}", remote_dir.trim_end_matches('/'));
-                            match sftp.upload_file_progress(local, &remote, Some(progress.clone())).await {
-                                Ok(_) => done += 1,
-                                Err(e) => failed = Some(format!("{name}: {e}")),
-                            }
-                        }
-                        let _ = tx.send(BgMessage::TransferFinished(tid));
-                        if let Some(err) = failed {
-                            let _ = tx.send(BgMessage::ErrorToast(format!("Upload failed — {err}")));
-                        } else {
-                            let _ = tx.send(BgMessage::InfoToast(format!(
-                                "Uploaded {done} file(s) to {remote_dir}"
-                            )));
-                        }
-                        if let Ok(entries) = sftp.list_dir(&remote_dir).await {
-                            let _ = tx.send(BgMessage::SftpListed {
-                                session_id,
-                                path: remote_dir,
-                                entries,
-                                resolved_home: None,
-                            });
-                        }
-                        ctx2.request_repaint();
-                    });
-                }
-                AppAction::SftpUpload {
-                    session_id,
-                    remote_dir,
-                } => {
-                    if let Some(local_path) = rfd::FileDialog::new().pick_file() {
-                        let Some(sess) = self.manager.get_session(&session_id) else {
-                            continue;
-                        };
-                        let Some(sftp) = sess.sftp() else { continue };
-                        let file_name = local_path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "upload.bin".to_string());
-                        let remote_path = if remote_dir == "/" {
-                            format!("/{file_name}")
-                        } else {
-                            format!("{}/{file_name}", remote_dir.trim_end_matches('/'))
-                        };
-                        self.sidebar.sftp.loading = true;
-                        let (tid, done, total) = self.begin_transfer(format!("Uploading {file_name}"));
-                        total.store(
-                            std::fs::metadata(&local_path).map(|m| m.len()).unwrap_or(0),
-                            std::sync::atomic::Ordering::Relaxed,
-                        );
-                        let tx = self.bg_tx.clone();
-                        let ctx2 = ctx.clone();
-                        self.runtime.spawn(async move {
-                            let res = sftp
-                                .upload_file_progress(&local_path, &remote_path, Some(done))
-                                .await;
-                            let _ = tx.send(BgMessage::TransferFinished(tid));
-                            match res {
-                                Ok(n) => {
-                                    let _ = tx.send(BgMessage::InfoToast(format!(
-                                        "Uploaded {file_name} ({n} B)"
-                                    )));
-                                    if let Ok(entries) = sftp.list_dir(&remote_dir).await {
-                                        let _ = tx.send(BgMessage::SftpListed {
-                                            session_id,
-                                            path: remote_dir,
-                                            entries,
-                                            resolved_home: None,
-                                        });
-                                    }
-                                }
-                                Err(e) => {
-                                    let _ = tx.send(BgMessage::SftpError {
-                                        session_id,
-                                        error: e.to_string(),
-                                        from_follow: false,
-                                    });
-                                }
-                            }
-                            ctx2.request_repaint();
-                        });
-                    }
-                }
-                AppAction::SftpDownload {
-                    session_id,
-                    remote_path,
-                    file_name,
-                } => {
-                    if let Some(local_path) =
-                        rfd::FileDialog::new().set_file_name(&file_name).save_file()
-                    {
-                        let Some(sess) = self.manager.get_session(&session_id) else {
-                            continue;
-                        };
-                        let Some(sftp) = sess.sftp() else { continue };
-                        self.sidebar.sftp.loading = true;
-                        let (tid, done, total) = self.begin_transfer(format!("Downloading {file_name}"));
-                        let tx = self.bg_tx.clone();
-                        let ctx2 = ctx.clone();
-                        self.runtime.spawn(async move {
-                            if let Ok(st) = sftp.stat(&remote_path).await {
-                                total.store(st.size, std::sync::atomic::Ordering::Relaxed);
-                            }
-                            let res = sftp
-                                .download_file_progress(&remote_path, &local_path, Some(done))
-                                .await;
-                            let _ = tx.send(BgMessage::TransferFinished(tid));
-                            match res {
-                                Ok(n) => {
-                                    let _ = tx.send(BgMessage::InfoToast(format!(
-                                        "Downloaded {file_name} ({n} B)"
-                                    )));
-                                    let _ = tx.send(BgMessage::SftpError {
-                                        session_id,
-                                        error: String::new(),
-                                        from_follow: false,
-                                    });
-                                }
-                                Err(e) => {
-                                    let _ = tx.send(BgMessage::SftpError {
-                                        session_id,
-                                        error: e.to_string(),
-                                        from_follow: false,
-                                    });
-                                }
-                            }
-                            ctx2.request_repaint();
-                        });
-                    }
-                }
+                } => self.upload_paths(ctx, session_id, remote_dir, paths),
                 AppAction::SftpOpenPreview {
                     session_id,
                     remote_path,
@@ -2709,118 +2556,15 @@ impl AmsTermApp {
                         ctx2.request_repaint();
                     });
                 }
-                AppAction::SftpDownloadMany { session_id, items } => {
-                    let Some(dir) = rfd::FileDialog::new().set_title("Download to folder").pick_folder() else {
-                        continue;
-                    };
-                    let Some(sess) = self.manager.get_session(&session_id) else {
-                        continue;
-                    };
-                    let Some(sftp) = sess.sftp() else { continue };
-                    let (tid, done, total) = self.begin_transfer(format!("Downloading {} files", items.len()));
-                    let tx = self.bg_tx.clone();
-                    let ctx2 = ctx.clone();
-                    self.runtime.spawn(async move {
-                        let mut sum = 0u64;
-                        for (p, _) in &items {
-                            if let Ok(st) = sftp.stat(p).await {
-                                sum += st.size;
-                            }
-                        }
-                        total.store(sum, std::sync::atomic::Ordering::Relaxed);
-                        let (mut ok, mut failed) = (0usize, Vec::new());
-                        for (remote, name) in &items {
-                            let local = dir.join(name);
-                            match sftp.download_file_progress(remote, &local, Some(done.clone())).await {
-                                Ok(_) => ok += 1,
-                                Err(e) => failed.push(format!("{name}: {e}")),
-                            }
-                        }
-                        let _ = tx.send(BgMessage::TransferFinished(tid));
-                        if failed.is_empty() {
-                            let _ = tx.send(BgMessage::InfoToast(format!("Downloaded {ok} files")));
+                AppAction::SftpOp { session_id, op } => self.run_sftp_op(ctx, session_id, op),
+                AppAction::SftpToggleBookmark { host, path } => {
+                    self.manager.update_settings(|s| {
+                        let list = s.sftp_bookmarks.entry(host).or_default();
+                        if let Some(i) = list.iter().position(|p| *p == path) {
+                            list.remove(i);
                         } else {
-                            let _ = tx.send(BgMessage::SftpError {
-                                session_id,
-                                error: format!("{} failed — {}", failed.len(), failed.join("; ")),
-                                from_follow: false,
-                            });
+                            list.push(path);
                         }
-                        ctx2.request_repaint();
-                    });
-                }
-                AppAction::SftpDeleteMany { session_id, items } => {
-                    let Some(sess) = self.manager.get_session(&session_id) else {
-                        continue;
-                    };
-                    let Some(sftp) = sess.sftp() else { continue };
-                    let cur = self.sidebar.sftp.current_path.clone();
-                    let tx = self.bg_tx.clone();
-                    let ctx2 = ctx.clone();
-                    self.runtime.spawn(async move {
-                        let mut failed = Vec::new();
-                        for (path, is_dir) in &items {
-                            let res = if *is_dir { sftp.remove_dir(path).await } else { sftp.remove_file(path).await };
-                            if let Err(e) = res {
-                                failed.push(format!("{path}: {e}"));
-                            }
-                        }
-                        if let Ok(entries) = sftp.list_dir(&cur).await {
-                            let _ = tx.send(BgMessage::SftpListed {
-                                session_id: session_id.clone(),
-                                path: cur,
-                                entries,
-                                resolved_home: None,
-                            });
-                        }
-                        if !failed.is_empty() {
-                            let _ = tx.send(BgMessage::SftpError {
-                                session_id,
-                                error: format!("{} not deleted — {}", failed.len(), failed.join("; ")),
-                                from_follow: false,
-                            });
-                        }
-                        ctx2.request_repaint();
-                    });
-                }
-                AppAction::SftpDelete {
-                    session_id,
-                    path,
-                    is_dir,
-                } => {
-                    let Some(sess) = self.manager.get_session(&session_id) else {
-                        continue;
-                    };
-                    let Some(sftp) = sess.sftp() else { continue };
-                    let cur = self.sidebar.sftp.current_path.clone();
-                    let tx = self.bg_tx.clone();
-                    let ctx2 = ctx.clone();
-                    self.runtime.spawn(async move {
-                        let res = if is_dir {
-                            sftp.remove_dir(&path).await
-                        } else {
-                            sftp.remove_file(&path).await
-                        };
-                        match res {
-                            Ok(()) => {
-                                if let Ok(entries) = sftp.list_dir(&cur).await {
-                                    let _ = tx.send(BgMessage::SftpListed {
-                                        session_id,
-                                        path: cur,
-                                        entries,
-                                        resolved_home: None,
-                                    });
-                                }
-                            }
-                            Err(e) => {
-                                let _ = tx.send(BgMessage::SftpError {
-                                    session_id,
-                                    error: e.to_string(),
-                                    from_follow: false,
-                                });
-                            }
-                        }
-                        ctx2.request_repaint();
                     });
                 }
                 AppAction::RunSnippet {

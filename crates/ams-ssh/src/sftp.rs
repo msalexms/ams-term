@@ -309,6 +309,49 @@ impl SftpClient for SshSftpClient {
         Ok(total)
     }
 
+    async fn copy_file(&self, src: &str, dst: &str, progress: Option<Progress>) -> anyhow::Result<u64> {
+        let sftp = self.sftp().await?;
+        let mut from = sftp
+            .open(src.to_string())
+            .await
+            .map_err(|err| anyhow::anyhow!("SFTP open '{src}' failed: {err}"))?;
+        let mut to = sftp
+            .create(dst.to_string())
+            .await
+            .map_err(|err| anyhow::anyhow!("SFTP create '{dst}' failed: {err}"))?;
+        let mut buffer = vec![0u8; TRANSFER_BUFFER_SIZE];
+        let mut total = 0u64;
+        let result: anyhow::Result<()> = async {
+            loop {
+                let n = from.read(&mut buffer).await?;
+                if n == 0 {
+                    break;
+                }
+                to.write_all(&buffer[..n]).await?;
+                total += n as u64;
+                if let Some(p) = &progress {
+                    p.fetch_add(n as u64, Ordering::Relaxed);
+                }
+            }
+            to.flush().await?;
+            Ok(())
+        }
+        .await;
+        let _ = to.close().await;
+        let _ = from.close().await;
+        result.map_err(|err| anyhow::anyhow!("SFTP copy '{src}' -> '{dst}' failed: {err}"))?;
+        Ok(total)
+    }
+
+    async fn set_permissions(&self, path: &str, mode: u32) -> anyhow::Result<()> {
+        let sftp = self.sftp().await?;
+        let mut attrs = FileAttributes::empty();
+        attrs.permissions = Some(mode & 0o7777);
+        sftp.set_metadata(path.to_string(), attrs)
+            .await
+            .map_err(|err| anyhow::anyhow!("SFTP chmod '{path}' failed: {err}"))
+    }
+
     async fn mkdir(&self, path: &str) -> anyhow::Result<()> {
         let sftp = self.sftp().await?;
         sftp.create_dir(path.to_string())

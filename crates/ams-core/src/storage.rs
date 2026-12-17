@@ -541,6 +541,9 @@ pub struct AppSettings {
     /// Keyboard shortcut overrides: command id → `Ctrl+Shift+X` (empty = unassigned).
     #[serde(default)]
     pub keybindings: std::collections::BTreeMap<String, String>,
+    /// Bookmarked remote folders per server (`user@host:port` → paths).
+    #[serde(default)]
+    pub sftp_bookmarks: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 fn default_editor_font_size() -> f32 {
@@ -630,6 +633,7 @@ impl Default for AppSettings {
             workspace_active: 0,
             workspace_files: Vec::new(),
             keybindings: Default::default(),
+            sftp_bookmarks: Default::default(),
         }
     }
 }

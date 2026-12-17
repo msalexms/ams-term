@@ -5,6 +5,7 @@ mod app;
 mod columns;
 mod editor;
 mod filesearch;
+mod sftp_view;
 mod fonts;
 mod home;
 mod keymap;

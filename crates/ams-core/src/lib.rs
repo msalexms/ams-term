@@ -3,6 +3,7 @@ pub mod output_ring;
 pub mod runtime_info;
 pub mod session;
 pub mod sftp;
+pub mod sftp_tree;
 pub mod snippets;
 pub mod storage;
 pub mod terminal;

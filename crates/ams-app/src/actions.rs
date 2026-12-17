@@ -23,6 +23,24 @@ pub enum WizardProtocol {
     Wsl,
 }
 
+/// Work on remote files and folders; the whole tree is handled for folders.
+#[derive(Debug, Clone)]
+pub enum SftpOp {
+    NewFile { path: String },
+    /// Move entries into a folder (rename on the server).
+    Move { items: Vec<String>, to_dir: String },
+    /// Copy entries into a folder (a copy of a name already there gets " copy" added).
+    Copy { items: Vec<(String, bool)>, to_dir: String },
+    Delete { items: Vec<(String, bool)> },
+    Chmod { path: String, mode: u32, recursive: bool, is_dir: bool },
+    /// Download into a folder the user picks: (remote path, file name, is_dir).
+    Download { items: Vec<(String, String, bool)> },
+    /// Pick local files (or a folder) and upload them to `remote_dir`.
+    Upload { remote_dir: String, folder: bool },
+    /// Download to a temp folder, open with the default app and upload again on save.
+    OpenLocal { path: String, name: String },
+}
+
 #[derive(Debug, Default)]
 pub struct SftpBrowserState {
     pub bound_session_id: Option<SessionId>,
@@ -36,8 +54,6 @@ pub struct SftpBrowserState {
     pub entries: Vec<SftpEntry>,
     pub loading: bool,
     pub error: Option<String>,
-    pub new_folder_name: String,
-    pub show_new_folder: bool,
     pub pending_delete: Option<(String, bool)>,
     /// Ctrl/Shift-click selection of several entries (full remote paths).
     pub selected: std::collections::HashSet<String>,
@@ -47,6 +63,20 @@ pub struct SftpBrowserState {
     pub pending_delete_many: Option<Vec<(String, bool)>>,
     /// Entry being renamed: (full path, new name being typed).
     pub renaming: Option<(String, String)>,
+    pub sort: crate::sftp_view::SortKey,
+    pub sort_desc: bool,
+    pub hide_hidden: bool,
+    pub history: crate::sftp_view::PathHistory,
+    /// Cut / copied entries waiting to be pasted: ((path, is_dir), is_cut).
+    pub clipboard: Option<(Vec<(String, bool)>, bool)>,
+    /// New file / folder being named: (is_folder, name).
+    pub new_entry: Option<(bool, String)>,
+    /// Permissions dialog: (entry, mode bits being edited, recursive).
+    pub chmod: Option<(SftpEntry, u32, bool)>,
+    /// Properties dialog.
+    pub props: Option<SftpEntry>,
+    /// Drag-selecting rows: the selection that existed when the drag began, and the row it began on.
+    pub sweep: Option<(std::collections::HashSet<String>, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -229,15 +259,6 @@ pub enum AppAction {
         remote_dir: String,
         paths: Vec<String>,
     },
-    SftpUpload {
-        session_id: SessionId,
-        remote_dir: String,
-    },
-    SftpDownload {
-        session_id: SessionId,
-        remote_path: String,
-        file_name: String,
-    },
     SftpOpenPreview {
         session_id: SessionId,
         remote_path: String,
@@ -278,25 +299,19 @@ pub enum AppAction {
         session_id: SessionId,
         path: String,
     },
-    SftpDelete {
+    SftpOp {
         session_id: SessionId,
+        op: SftpOp,
+    },
+    /// Add or remove a bookmarked remote folder for a server.
+    SftpToggleBookmark {
+        host: String,
         path: String,
-        is_dir: bool,
     },
     SftpRename {
         session_id: SessionId,
         from: String,
         to: String,
-    },
-    /// Delete several entries: (path, is_dir).
-    SftpDeleteMany {
-        session_id: SessionId,
-        items: Vec<(String, bool)>,
-    },
-    /// Download several files into one chosen folder: (remote path, file name).
-    SftpDownloadMany {
-        session_id: SessionId,
-        items: Vec<(String, String)>,
     },
     SetSftpFollowTerminal(bool),
     SftpSyncToTerminal(SessionId),

@@ -71,6 +71,21 @@ pub trait SftpClient: Send + Sync {
         let _ = progress;
         self.download_file(remote_path, local_path).await
     }
+    /// Copies a file on the server. The default goes through memory; clients should override it
+    /// with a streaming copy.
+    async fn copy_file(&self, src: &str, dst: &str, progress: Option<Progress>) -> anyhow::Result<u64> {
+        let data = self.read_file(src, usize::MAX).await?;
+        self.write_file(dst, &data).await?;
+        if let Some(p) = progress {
+            p.fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(data.len() as u64)
+    }
+    /// Sets the permission bits (`chmod`) of a file or folder.
+    async fn set_permissions(&self, path: &str, mode: u32) -> anyhow::Result<()> {
+        let _ = (path, mode);
+        anyhow::bail!("This SFTP client cannot change permissions")
+    }
     async fn mkdir(&self, path: &str) -> anyhow::Result<()>;
     async fn remove_file(&self, path: &str) -> anyhow::Result<()>;
     async fn remove_dir(&self, path: &str) -> anyhow::Result<()>;
