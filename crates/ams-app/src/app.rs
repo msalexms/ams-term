@@ -2278,6 +2278,54 @@ impl AmsTermApp {
                     }
                     Err(e) => self.set_error_toast(format!("Failed reading ~/.ssh/config: {e}")),
                 },
+                AppAction::ExportSessionsFile => {
+                    let sessions = self.manager.saved_sessions();
+                    if sessions.is_empty() {
+                        self.set_error_toast("There are no saved sessions to export yet");
+                    } else if let Some(path) = rfd::FileDialog::new()
+                        .set_title("Export sessions")
+                        .set_file_name("ams-term-sessions.json")
+                        .add_filter("AMS Term sessions", &["json"])
+                        .save_file()
+                    {
+                        match ams_core::export_sessions_json(&sessions)
+                            .map_err(|e| e.to_string())
+                            .and_then(|json| std::fs::write(&path, json).map_err(|e| e.to_string()))
+                        {
+                            Ok(()) => self.set_toast(format!(
+                                "Exported {} session(s) to {} (passwords are not included)",
+                                sessions.len(),
+                                path.display()
+                            )),
+                            Err(e) => self.set_error_toast(format!("Export failed: {e}")),
+                        }
+                    }
+                }
+                AppAction::ImportSessionsFile => {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_title("Import sessions")
+                        .add_filter("AMS Term sessions", &["json"])
+                        .pick_file()
+                    {
+                        let parsed = std::fs::read_to_string(&path)
+                            .map_err(|e| format!("Cannot read {}: {e}", path.display()))
+                            .and_then(|t| ams_core::import_sessions_json(&t).map_err(|e| e.to_string()));
+                        match parsed {
+                            Ok(entries) => {
+                                let total = entries.len();
+                                match self.manager.merge_imported_saved(entries) {
+                                    Ok(added) => self.set_toast(if added == 0 {
+                                        format!("Nothing new: all {total} session(s) already exist")
+                                    } else {
+                                        format!("Imported {added} new session(s) ({} already existed)", total - added)
+                                    }),
+                                    Err(e) => self.set_error_toast(format!("Import save failed: {e}")),
+                                }
+                            }
+                            Err(e) => self.set_error_toast(e),
+                        }
+                    }
+                }
                 AppAction::SftpNavigate { session_id, path } => {
                     self.sidebar.sftp.pending_follow_path = None;
                     self.trigger_sftp_list(session_id, path);

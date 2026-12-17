@@ -202,6 +202,12 @@ pub fn render_home_dashboard(
                         if link_action(ui, atlas, PixelIcon::NewSession, "New SSH session", theme) {
                             actions.push(AppAction::OpenSessionEditor(None));
                         }
+                        if link_action(ui, atlas, PixelIcon::Download, "Import sessions", theme) {
+                            actions.push(AppAction::ImportSessionsFile);
+                        }
+                        if link_action(ui, atlas, PixelIcon::Upload, "Export sessions", theme) {
+                            actions.push(AppAction::ExportSessionsFile);
+                        }
                         if link_action(ui, atlas, PixelIcon::Key, "Import ~/.ssh/config", theme) {
                             actions.push(AppAction::ImportSshConfig);
                         }

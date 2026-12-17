@@ -1052,3 +1052,74 @@ mod layout_tests {
         assert_eq!(o[1], LayoutPane::Terminal);
     }
 }
+
+#[derive(Serialize, Deserialize)]
+struct SessionsFile {
+    format: String,
+    version: u32,
+    sessions: Vec<SavedSession>,
+}
+
+const SESSIONS_FORMAT: &str = "ams-term-sessions";
+
+/// Serialises saved sessions for backup / moving to another machine. Passwords live in the
+/// credential vault and are never part of the file; key *paths* are.
+pub fn export_sessions_json(sessions: &[SavedSession]) -> anyhow::Result<String> {
+    Ok(serde_json::to_string_pretty(&SessionsFile {
+        format: SESSIONS_FORMAT.to_string(),
+        version: 1,
+        sessions: sessions.to_vec(),
+    })?)
+}
+
+/// Reads a file produced by [`export_sessions_json`] (or a bare JSON array of sessions). Every
+/// entry gets a fresh id so it can never overwrite an existing session.
+pub fn import_sessions_json(text: &str) -> anyhow::Result<Vec<SavedSession>> {
+    let text = text.trim_start_matches('\u{feff}');
+    let mut sessions: Vec<SavedSession> = match serde_json::from_str::<SessionsFile>(text) {
+        Ok(f) if f.format == SESSIONS_FORMAT => f.sessions,
+        Ok(_) => anyhow::bail!("This file is not an AMS Term sessions export"),
+        Err(_) => serde_json::from_str(text)
+            .map_err(|e| anyhow::anyhow!("This file is not an AMS Term sessions export ({e})"))?,
+    };
+    for s in &mut sessions {
+        s.id = uuid::Uuid::new_v4().to_string();
+    }
+    Ok(sessions)
+}
+
+#[cfg(test)]
+mod sessions_file_tests {
+    use super::*;
+
+    fn sample(name: &str, host: &str) -> SavedSession {
+        let mut s = import_ssh_config_from_str(&format!("Host {name}\n  HostName {host}\n  User root\n"))
+            .pop()
+            .unwrap();
+        s.favorite = true;
+        s
+    }
+
+    #[test]
+    fn export_then_import_round_trips_with_fresh_ids() {
+        let a = sample("alpha", "10.0.0.1");
+        let b = sample("beta", "10.0.0.2");
+        let json = export_sessions_json(&[a.clone(), b.clone()]).unwrap();
+        assert!(json.contains("ams-term-sessions"));
+        let back = import_sessions_json(&json).unwrap();
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[0].host, "10.0.0.1");
+        assert!(back[0].favorite);
+        assert_ne!(back[0].id, a.id, "imported entries must not reuse ids");
+    }
+
+    #[test]
+    fn foreign_files_are_rejected_with_a_clear_message() {
+        let e = import_sessions_json("{\"format\":\"something-else\",\"version\":1,\"sessions\":[]}").unwrap_err();
+        assert!(e.to_string().contains("not an AMS Term sessions export"));
+        assert!(import_sessions_json("hello").is_err());
+        // A bare array is accepted too.
+        let arr = serde_json::to_string(&[sample("g", "1.1.1.1")]).unwrap();
+        assert_eq!(import_sessions_json(&arr).unwrap().len(), 1);
+    }
+}

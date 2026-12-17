@@ -175,6 +175,29 @@ pub fn render_sftp_island(
     render_sftp_tab(ui, atlas, state, manager, active_session_id, theme, actions);
 }
 
+/// A two-line menu entry: what it does, then what to expect.
+fn menu_row(ui: &mut Ui, title: &str, desc: &str, theme: &AppTheme) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(270.0), 44.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, CornerRadius::same(8), theme.bg_hover);
+    }
+    ui.painter().text(
+        Pos2::new(rect.left() + 12.0, rect.top() + 15.0),
+        egui::Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(12.5),
+        theme.fg_primary,
+    );
+    ui.painter().text(
+        Pos2::new(rect.left() + 12.0, rect.top() + 32.0),
+        egui::Align2::LEFT_CENTER,
+        desc,
+        FontId::proportional(10.5),
+        theme.fg_muted,
+    );
+    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
 fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
     Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
@@ -702,9 +725,24 @@ fn render_sessions_tab(
         if icon_button(ui, atlas, PixelIcon::NewSession, 15.0, "New session").clicked() {
             actions.push(AppAction::OpenSessionEditor(None));
         }
-        if icon_button(ui, atlas, PixelIcon::Key, 15.0, "Import ~/.ssh/config").clicked() {
-            actions.push(AppAction::ImportSshConfig);
-        }
+        // One clear entry point for moving sessions in and out.
+        let io = icon_button(ui, atlas, PixelIcon::Download, 15.0, "Import / export sessions");
+        egui::Popup::menu(&io).show(|ui| {
+            ui.set_min_width(270.0);
+            if menu_row(ui, "Import sessions from file…", "Load a .json exported from AMS Term", theme) {
+                actions.push(AppAction::ImportSessionsFile);
+                ui.close();
+            }
+            if menu_row(ui, "Import from ~/.ssh/config", "Add the hosts of your OpenSSH config", theme) {
+                actions.push(AppAction::ImportSshConfig);
+                ui.close();
+            }
+            ui.separator();
+            if menu_row(ui, "Export all sessions…", "Save them to a .json (passwords are not included)", theme) {
+                actions.push(AppAction::ExportSessionsFile);
+                ui.close();
+            }
+        });
     });
 
     ui.add_space(10.0);
