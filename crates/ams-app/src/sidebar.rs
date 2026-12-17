@@ -1847,7 +1847,8 @@ fn render_sftp_tab(
     );
 
     let file_filter = state.sftp.filter.trim().to_lowercase();
-    let entries = state.sftp.entries.clone();
+    // Borrowed out of the state for the frame (put back below) instead of cloned every frame.
+    let entries = std::mem::take(&mut state.sftp.entries);
     state.sftp.selected.retain(|p| entries.iter().any(|e| &e.path == p));
     let hide_hidden = state.sftp.hide_hidden;
     let cur_dir = state.sftp.current_path.clone();
@@ -1872,14 +1873,15 @@ fn render_sftp_tab(
             }
             let mods = ui.input(|i| i.modifiers);
             for entry in visible {
-                let (rect, response) = ui.allocate_exact_size(
-                    Vec2::new(ui.available_width(), COMPACT_ROW_HEIGHT),
-                    Sense::click_and_drag(),
-                );
+                let (row_id, rect) = ui.allocate_space(Vec2::new(ui.available_width(), COMPACT_ROW_HEIGHT));
                 if entry.name != ".." {
                     row_rects.push((entry.path.clone(), rect));
                 }
-                let row_id = response.id;
+                // Rows scrolled out of view cost nothing: big folders stay smooth.
+                if !ui.is_rect_visible(rect) {
+                    continue;
+                }
+                let response = ui.interact(rect, row_id, Sense::click_and_drag());
                 let dragging_any = ui.input(|i| i.pointer.any_down());
                 let response = response.on_hover_cursor(CursorIcon::PointingHand);
                 let response = if dragging_any {
@@ -2066,6 +2068,7 @@ fn render_sftp_tab(
             });
         });
 
+    state.sftp.entries = entries;
     if let Some(p) = ghost {
         let n = egui::DragAndDrop::payload::<Vec<String>>(ui.ctx()).map(|v| v.len()).unwrap_or(0);
         let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::NULL.with("sftp_drag_ghost")));
