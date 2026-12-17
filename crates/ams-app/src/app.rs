@@ -741,6 +741,34 @@ impl AmsTermApp {
         });
     }
 
+    /// Brings the terminal into view: a full-width editor steps aside, a side-by-side one just
+    /// stops owning the keyboard.
+    fn reveal_terminal(&mut self) {
+        if self.editor_split {
+            self.editor_focus = false;
+        } else {
+            self.editor.visible = false;
+        }
+    }
+
+    /// Switches to the tab/pane showing session `sid` and reveals its terminal.
+    fn goto_session_terminal(&mut self, sid: &str, ctx: &egui::Context) -> bool {
+        for (idx, tab) in self.tabs.iter_mut().enumerate() {
+            let mut leaves = Vec::new();
+            tab.root.collect_leaves(&mut leaves);
+            if let Some((pid, _)) = leaves.into_iter().find(|(_, s)| s.as_deref() == Some(sid)) {
+                self.active_tab_idx = idx;
+                self.show_home = false;
+                tab.active_pane = pid;
+                self.manager.set_active_session_id(Some(sid.to_string()));
+                self.reveal_terminal();
+                self.clear_text_edit_focus(ctx);
+                return true;
+            }
+        }
+        false
+    }
+
     fn attach_session_to_ui(
         &mut self,
         session: Arc<SessionHandle>,
@@ -760,6 +788,7 @@ impl AmsTermApp {
             if focus {
                 self.active_tab_idx = existing_idx;
                 self.show_home = false;
+                self.reveal_terminal();
                 self.manager.set_active_session_id(Some(sid));
                 if let Some(ctx) = self.egui_ctx.clone() {
                     self.clear_text_edit_focus(&ctx);
@@ -1976,7 +2005,23 @@ impl AmsTermApp {
                     }
                 }
                 AppAction::LaunchSavedSession(saved_id) => {
-                    self.launch_saved(&saved_id, None);
+                    // Already connected? Go straight to that terminal instead of dialling again.
+                    let open = self.manager.session_ids().into_iter().find(|sid| {
+                        self.manager.get_session(sid).is_some_and(|h| {
+                            matches!(&h.kind, ams_core::SessionKind::Ssh { saved_id: Some(id), .. } if *id == saved_id)
+                                && !matches!(
+                                    h.status(),
+                                    ams_core::SessionStatus::Exited(_) | ams_core::SessionStatus::Error(_)
+                                )
+                        })
+                    });
+                    match open {
+                        Some(sid) if self.goto_session_terminal(&sid, ctx) => {}
+                        _ => {
+                            self.launch_saved(&saved_id, None);
+                            self.reveal_terminal();
+                        }
+                    }
                 }
                 AppAction::LaunchSavedInSplit { saved_id, dir } => {
                     if self.tabs.is_empty() || self.show_home {
@@ -2941,21 +2986,7 @@ impl AmsTermApp {
                     }
                 }
                 AppAction::FocusSession(sid) => {
-                    for (idx, tab) in self.tabs.iter_mut().enumerate() {
-                        let mut leaves = Vec::new();
-                        tab.root.collect_leaves(&mut leaves);
-                        if let Some((pid, _)) = leaves
-                            .into_iter()
-                            .find(|(_, s)| s.as_deref() == Some(&sid))
-                        {
-                            self.active_tab_idx = idx;
-                            self.show_home = false;
-                            tab.active_pane = pid;
-                            self.manager.set_active_session_id(Some(sid));
-                            self.clear_text_edit_focus(ctx);
-                            break;
-                        }
-                    }
+                    self.goto_session_terminal(&sid, ctx);
                 }
                 AppAction::CloseSession(sid) => {
                     if let Some(tab_idx) = self.tabs.iter().position(|t| {
