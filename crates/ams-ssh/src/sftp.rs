@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use ams_core::{Progress, SftpClient, SftpEntry};
+use ams_core::{CANCELLED_MSG, CancelFlag, Progress, SftpClient, SftpEntry, is_cancelled_err};
 use async_trait::async_trait;
 use russh::client::Handle;
 use russh_sftp::client::SftpSession;
@@ -211,6 +211,34 @@ impl SftpClient for SshSftpClient {
         remote_path: &str,
         progress: Option<Progress>,
     ) -> anyhow::Result<u64> {
+        self.upload_file_cancellable(local_path, remote_path, progress, None)
+            .await
+    }
+
+    async fn download_file_progress(
+        &self,
+        remote_path: &str,
+        local_path: &Path,
+        progress: Option<Progress>,
+    ) -> anyhow::Result<u64> {
+        self.download_file_cancellable(remote_path, local_path, progress, None)
+            .await
+    }
+
+    async fn copy_file(&self, src: &str, dst: &str, progress: Option<Progress>) -> anyhow::Result<u64> {
+        self.copy_file_cancellable(src, dst, progress, None).await
+    }
+
+    async fn upload_file_cancellable(
+        &self,
+        local_path: &Path,
+        remote_path: &str,
+        progress: Option<Progress>,
+        cancel: Option<CancelFlag>,
+    ) -> anyhow::Result<u64> {
+        if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+            anyhow::bail!("{CANCELLED_MSG}");
+        }
         let mut local = tokio::fs::File::open(local_path).await.map_err(|err| {
             anyhow::anyhow!(
                 "Failed to open local file '{}' for upload: {err}",
@@ -226,6 +254,9 @@ impl SftpClient for SshSftpClient {
         let mut total = 0u64;
         let result: anyhow::Result<u64> = async {
             loop {
+                if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    anyhow::bail!("{CANCELLED_MSG}");
+                }
                 let read = local.read(&mut buffer).await.map_err(|err| {
                     anyhow::anyhow!(
                         "Failed to read local file '{}' during upload: {err}",
@@ -234,6 +265,9 @@ impl SftpClient for SshSftpClient {
                 })?;
                 if read == 0 {
                     break;
+                }
+                if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    anyhow::bail!("{CANCELLED_MSG}");
                 }
                 remote
                     .write_all(&buffer[..read])
@@ -261,12 +295,16 @@ impl SftpClient for SshSftpClient {
         }
     }
 
-    async fn download_file_progress(
+    async fn download_file_cancellable(
         &self,
         remote_path: &str,
         local_path: &Path,
         progress: Option<Progress>,
+        cancel: Option<CancelFlag>,
     ) -> anyhow::Result<u64> {
+        if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+            anyhow::bail!("{CANCELLED_MSG}");
+        }
         if let Some(parent) = local_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -282,22 +320,30 @@ impl SftpClient for SshSftpClient {
             .open(remote_path.to_string())
             .await
             .map_err(|err| anyhow::anyhow!("SFTP open '{remote_path}' failed: {err}"))?;
-        let mut local = tokio::fs::File::create(local_path).await.map_err(|err| {
-            anyhow::anyhow!(
-                "Failed to create local file '{}': {err}",
-                local_path.display()
-            )
-        })?;
         let mut buffer = vec![0u8; TRANSFER_BUFFER_SIZE];
         let mut total = 0u64;
+        // Keep `local` inside the async block so it is always dropped (and closed on Windows)
+        // before cleanup calls `remove_file` on failure/cancellation.
         let result: anyhow::Result<u64> = async {
+            let mut local = tokio::fs::File::create(local_path).await.map_err(|err| {
+                anyhow::anyhow!(
+                    "Failed to create local file '{}': {err}",
+                    local_path.display()
+                )
+            })?;
             loop {
+                if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    anyhow::bail!("{CANCELLED_MSG}");
+                }
                 let read = remote
                     .read(&mut buffer)
                     .await
                     .map_err(|err| anyhow::anyhow!("SFTP read from '{remote_path}' failed: {err}"))?;
                 if read == 0 {
                     break;
+                }
+                if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    anyhow::bail!("{CANCELLED_MSG}");
                 }
                 local.write_all(&buffer[..read]).await.map_err(|err| {
                     anyhow::anyhow!(
@@ -334,7 +380,16 @@ impl SftpClient for SshSftpClient {
         }
     }
 
-    async fn copy_file(&self, src: &str, dst: &str, progress: Option<Progress>) -> anyhow::Result<u64> {
+    async fn copy_file_cancellable(
+        &self,
+        src: &str,
+        dst: &str,
+        progress: Option<Progress>,
+        cancel: Option<CancelFlag>,
+    ) -> anyhow::Result<u64> {
+        if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+            anyhow::bail!("{CANCELLED_MSG}");
+        }
         let sftp = self.sftp().await?;
         let mut from = sftp
             .open(src.to_string())
@@ -348,9 +403,15 @@ impl SftpClient for SshSftpClient {
         let mut total = 0u64;
         let result: anyhow::Result<u64> = async {
             loop {
+                if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    anyhow::bail!("{CANCELLED_MSG}");
+                }
                 let n = from.read(&mut buffer).await?;
                 if n == 0 {
                     break;
+                }
+                if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    anyhow::bail!("{CANCELLED_MSG}");
                 }
                 to.write_all(&buffer[..n]).await?;
                 total += n as u64;
@@ -369,7 +430,11 @@ impl SftpClient for SshSftpClient {
             Err(err) => {
                 // Clean up the partial destination copy on failure.
                 let _ = sftp.remove_file(dst.to_string()).await;
-                Err(anyhow::anyhow!("SFTP copy '{src}' -> '{dst}' failed: {err}"))
+                if is_cancelled_err(&err) {
+                    Err(err)
+                } else {
+                    Err(anyhow::anyhow!("SFTP copy '{src}' -> '{dst}' failed: {err}"))
+                }
             }
         }
     }

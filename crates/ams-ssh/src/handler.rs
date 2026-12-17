@@ -1,22 +1,29 @@
-use anyhow::Result;
-use russh::client::Handler;
+use russh::Channel;
+use russh::client::{ChannelOpenHandle, Handler, Msg, Session};
 use russh::keys::PublicKeyOrCertificate;
 
-use crate::known_hosts::KnownHostsStore;
+use crate::known_hosts::{HostKeyCheck, KnownHostsStore, host_key_verifier};
 
 pub(crate) struct SshHandler {
     host: String,
     port: u16,
     strict_host_key: bool,
+    agent_forwarding: bool,
     known_hosts: KnownHostsStore,
 }
 
 impl SshHandler {
-    pub(crate) fn new(host: String, port: u16, strict_host_key: bool) -> Self {
+    pub(crate) fn new(
+        host: String,
+        port: u16,
+        strict_host_key: bool,
+        agent_forwarding: bool,
+    ) -> Self {
         Self {
             host,
             port,
             strict_host_key,
+            agent_forwarding,
             known_hosts: KnownHostsStore::load_default(),
         }
     }
@@ -30,8 +37,128 @@ impl Handler for SshHandler {
         server_public_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         let key = server_public_key.public_key();
-        self.known_hosts
-            .verify_host_key(&self.host, self.port, &key, self.strict_host_key)?;
-        Ok(true)
+        if let Some(verifier) = host_key_verifier() {
+            let check = self
+                .known_hosts
+                .check_host_key(&self.host, self.port, &key)?;
+            match check {
+                HostKeyCheck::Trusted => Ok(true),
+                HostKeyCheck::Unknown(prompt) => {
+                    if verifier(prompt).await {
+                        if let Err(err) =
+                            self.known_hosts.trust_host_key(&self.host, self.port, &key)
+                        {
+                            tracing::warn!(
+                                "Failed to persist trusted host key for {}:{}: {err}",
+                                self.host,
+                                self.port
+                            );
+                        }
+                        Ok(true)
+                    } else {
+                        anyhow::bail!(
+                            "SSH host key rejected by user for {}:{}",
+                            self.host,
+                            self.port
+                        );
+                    }
+                }
+                HostKeyCheck::Mismatch(prompt) => {
+                    if !self.strict_host_key {
+                        tracing::warn!(
+                            "SSH host key mismatch for {}:{} ({}); allowing because strict_host_key is disabled.",
+                            self.host,
+                            self.port,
+                            prompt.fingerprint
+                        );
+                        return Ok(true);
+                    }
+                    if verifier(prompt).await {
+                        self.known_hosts
+                            .trust_host_key(&self.host, self.port, &key)?;
+                        Ok(true)
+                    } else {
+                        anyhow::bail!(
+                            "Host key verification failed for {}:{} (possible man-in-the-middle attack)",
+                            self.host,
+                            self.port
+                        );
+                    }
+                }
+            }
+        } else {
+            self.known_hosts
+                .verify_host_key(&self.host, self.port, &key, self.strict_host_key)?;
+            Ok(true)
+        }
+    }
+
+    async fn server_channel_open_agent_forward(
+        &mut self,
+        channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if !self.agent_forwarding {
+            // Dropping `reply` without accepting declines the agent forwarding channel.
+            return Ok(());
+        }
+        reply.accept().await;
+        tokio::spawn(bridge_agent_forward(channel));
+        Ok(())
+    }
+}
+
+async fn bridge_agent_forward(channel: Channel<Msg>) {
+    #[cfg(windows)]
+    {
+        use std::time::Duration;
+        use tokio::net::windows::named_pipe::ClientOptions;
+
+        let pipe_name = r"\\.\pipe\openssh-ssh-agent";
+        let mut pipe = None;
+        for attempt in 0..5 {
+            match ClientOptions::new().open(pipe_name) {
+                Ok(client) => {
+                    pipe = Some(client);
+                    break;
+                }
+                Err(err) if err.raw_os_error() == Some(231) && attempt < 4 => {
+                    // ERROR_PIPE_BUSY: wait briefly and retry.
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(err) => {
+                    tracing::warn!("SSH agent forwarding failed to open {pipe_name}: {err}");
+                    return;
+                }
+            }
+        }
+        let Some(mut pipe) = pipe else {
+            return;
+        };
+        let mut stream = channel.into_stream();
+        if let Err(err) = tokio::io::copy_bidirectional(&mut stream, &mut pipe).await {
+            tracing::debug!("SSH agent forwarding stream ended: {err}");
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        let Ok(sock) = std::env::var("SSH_AUTH_SOCK") else {
+            tracing::warn!("SSH agent forwarding requested, but SSH_AUTH_SOCK is not set");
+            return;
+        };
+        match tokio::net::UnixStream::connect(&sock).await {
+            Ok(mut unix_stream) => {
+                let mut stream = channel.into_stream();
+                if let Err(err) = tokio::io::copy_bidirectional(&mut stream, &mut unix_stream).await
+                {
+                    tracing::debug!("SSH agent forwarding stream ended: {err}");
+                }
+            }
+            Err(err) => {
+                tracing::warn!("SSH agent forwarding failed to connect to {sock}: {err}");
+            }
+        }
     }
 }

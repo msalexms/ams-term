@@ -18,10 +18,105 @@ use crate::syntax::{self, LANGS, Lang, Palette};
 use crate::theme::AppTheme;
 
 pub const MAX_EDIT_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 const HIGHLIGHT_LIMIT: usize = 1_500_000;
 const HEADER_H: f32 = 40.0;
 const STATUS_H: f32 = 28.0;
 const FIND_H: f32 = 40.0;
+
+pub fn is_image_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg")
+}
+
+fn is_json_filename(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(".json")
+}
+
+fn delimited_sep(name: &str) -> Option<char> {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".csv") {
+        Some(',')
+    } else if lower.ends_with(".tsv") {
+        Some('\t')
+    } else {
+        None
+    }
+}
+
+/// Decoded RGBA image attached to an editor tab for Quick Look preview.
+pub struct ImagePreview {
+    pub texture: Option<egui::TextureHandle>,
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub zoom: f32,
+    pub fit: bool,
+}
+
+/// Quote-aware CSV/TSV parser supporting `"quoted, ""escaped"" fields"` and CRLF.
+pub fn parse_delimited_rows(text: &str, sep: char, max_rows: usize) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut cell = String::new();
+    let mut in_quotes = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cell.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cell.push(c);
+            }
+        } else if c == '"' && cell.is_empty() {
+            in_quotes = true;
+        } else if c == sep {
+            row.push(std::mem::take(&mut cell));
+        } else if c == '\r' || c == '\n' {
+            if c == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            row.push(std::mem::take(&mut cell));
+            rows.push(std::mem::take(&mut row));
+            if rows.len() >= max_rows {
+                return rows;
+            }
+        } else {
+            cell.push(c);
+        }
+    }
+    if !cell.is_empty() || !row.is_empty() {
+        row.push(cell);
+        rows.push(row);
+    }
+    rows
+}
+
+/// Paints a soft horizontal fade toward `bg` along the right edge of an overflowing tab strip.
+pub fn paint_right_edge_fade(painter: &egui::Painter, rect: Rect, bg: Color32) {
+    let w = 24.0_f32.min(rect.width() * 0.4);
+    if w <= 1.0 {
+        return;
+    }
+    let fade_rect = Rect::from_min_max(
+        Pos2::new(rect.right() - w, rect.top()),
+        Pos2::new(rect.right(), rect.bottom()),
+    );
+    let clear = Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 0);
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(fade_rect.left_top(), clear);
+    mesh.colored_vertex(fade_rect.right_top(), bg);
+    mesh.colored_vertex(fade_rect.right_bottom(), bg);
+    mesh.colored_vertex(fade_rect.left_bottom(), clear);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(egui::Shape::mesh(mesh));
+}
 
 struct HlCache {
     key: u64,
@@ -88,6 +183,13 @@ pub struct EditorDoc {
     pub last_scroll_y: f32,
     /// Miniature of the loaded text for the big map: (content hash, rows, per-row width/flag).
     mini: Option<(u64, usize, Vec<(f32, u8)>)>,
+    /// Quick Look image preview payload (when non-`None`, renders image viewer instead of text).
+    pub image: Option<ImagePreview>,
+    /// Table view toggle for `.csv` / `.tsv` files.
+    pub csv_table_mode: bool,
+    csv_cache: Option<(u64, Vec<Vec<String>>)>,
+    /// Optional transient notice shown in the status bar (`(msg, is_error)`).
+    pub status_note: Option<(String, bool)>,
 }
 
 impl EditorDoc {
@@ -368,12 +470,113 @@ impl EditorState {
             pending_scroll_y: None,
             last_scroll_y: 0.0,
             mini: None,
+            image: None,
+            csv_table_mode: false,
+            csv_cache: None,
+            status_note: None,
         };
         doc.last_committed = Some(doc.content.clone());
         self.docs.push(doc);
         self.active = self.docs.len() - 1;
         self.visible = true;
         note
+    }
+
+    /// Opens (or focuses) an image tab for Quick Look preview.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_image(
+        &mut self,
+        session_id: String,
+        origin: (String, String),
+        path: String,
+        name: String,
+        size_bytes: usize,
+        rgba: Vec<u8>,
+        width: u32,
+        height: u32,
+    ) {
+        if let Some(idx) = self
+            .docs
+            .iter()
+            .position(|d| d.session_id == session_id && d.path == path)
+        {
+            self.active = idx;
+            self.visible = true;
+            return;
+        }
+        self.next_id += 1;
+        let doc = EditorDoc {
+            id: self.next_id,
+            session_id,
+            origin: origin.0,
+            origin_detail: origin.1,
+            path,
+            name,
+            content: String::new(),
+            saved_hash: 0,
+            content_key: 0,
+            content_len: 0,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            last_committed: None,
+            typing: false,
+            dirty: false,
+            saving: false,
+            read_only: true,
+            crlf: false,
+            size_bytes,
+            stamp: None,
+            conflict: None,
+            follow: false,
+            tail_of: None,
+            win_start: 0,
+            line_base: 1,
+            line_exact: true,
+            line_marks: vec![(0, 1)],
+            poll_inflight: false,
+            last_poll: None,
+            hl: None,
+            cur_cache: None,
+            lines_cache: None,
+            syn: None,
+            pending_sel: None,
+            scroll_to_sel: false,
+            want_focus: false,
+            pending_scroll_y: None,
+            last_scroll_y: 0.0,
+            mini: None,
+            image: Some(ImagePreview {
+                texture: None,
+                rgba,
+                width,
+                height,
+                zoom: 1.0,
+                fit: true,
+            }),
+            csv_table_mode: false,
+            csv_cache: None,
+            status_note: None,
+        };
+        self.docs.push(doc);
+        self.active = self.docs.len() - 1;
+        self.visible = true;
+    }
+
+    /// Jumps to a 1-based line number in document `id` and scrolls it into view.
+    pub fn goto_line(&mut self, id: u64, line: usize) {
+        let Some(d) = self.doc_mut(id) else { return };
+        let rel = line.saturating_sub((d.line_base.max(1) - 1) as usize).max(1);
+        let mut off = 0usize;
+        for (i, l) in d.content.split_inclusive('\n').enumerate() {
+            if i + 1 >= rel {
+                break;
+            }
+            off += l.len();
+        }
+        let off = off.min(d.content.len());
+        d.pending_sel = Some((off, off));
+        d.scroll_to_sel = true;
+        d.want_focus = true;
     }
 
     /// Selects the first line at or after `target` in a document held whole in memory.
@@ -1048,11 +1251,18 @@ pub fn render_editor(
     );
 
     let ctx = ui.ctx().clone();
-    // Ctrl + wheel / pinch zooms the editor text (a gentle step per wheel notch).
+    let is_image_doc = ed.docs[ed.active].image.is_some();
+    // Ctrl + wheel / pinch zooms the editor text or the active Quick Look image.
     if ctx.rect_contains_pointer(ui.layer_id(), rect) {
         let steps = crate::terminal_widget::zoom_steps(&ctx);
         if steps != 0 {
-            actions.push(AppAction::AdjustEditorFontSize(steps as f32));
+            if let Some(img) = ed.docs[ed.active].image.as_mut() {
+                img.fit = false;
+                let factor = if steps > 0 { 1.15f32 } else { 1.0 / 1.15 };
+                img.zoom = (img.zoom * factor.powi(steps.abs())).clamp(0.1, 8.0);
+            } else {
+                actions.push(AppAction::AdjustEditorFontSize(steps as f32));
+            }
         }
     }
     let active_id = ed.docs[ed.active].id;
@@ -1067,21 +1277,24 @@ pub fn render_editor(
     let mut do_undo = false;
     let mut do_redo = false;
     if allow_keys {
-    let doc_focused = ctx.memory(|m| m.has_focus(te_id)) && !ed.docs[ed.active].read_only;
+    let doc_focused = !is_image_doc
+        && !ed.docs[ed.active].csv_table_mode
+        && ctx.memory(|m| m.has_focus(te_id))
+        && !ed.docs[ed.active].read_only;
     ctx.input_mut(|i| {
-        if i.consume_key(Modifiers::COMMAND, Key::S) {
+        if !is_image_doc && i.consume_key(Modifiers::COMMAND, Key::S) {
             do_save = true;
         }
-        if i.consume_key(Modifiers::COMMAND, Key::F) {
+        if !is_image_doc && i.consume_key(Modifiers::COMMAND, Key::F) {
             ed.find.open = true;
             ed.find.focus = true;
         }
-        if i.consume_key(Modifiers::COMMAND, Key::H) {
+        if !is_image_doc && i.consume_key(Modifiers::COMMAND, Key::H) {
             ed.find.open = true;
             ed.find.replace_open = true;
             ed.find.focus = true;
         }
-        if i.consume_key(Modifiers::COMMAND, Key::G) {
+        if !is_image_doc && i.consume_key(Modifiers::COMMAND, Key::G) {
             ed.find.goto_open = true;
             ed.find.focus = true;
         }
@@ -1172,49 +1385,113 @@ pub fn render_editor(
                 if text_button(ui, "Terminal  Esc", false, true, theme) {
                     actions.push(AppAction::EditorHide);
                 }
-                let d = &ed.docs[ed.active];
-                let label = if d.saving { "Saving…" } else { "Save  Ctrl+S" };
-                if text_button(ui, label, true, d.dirty && !d.saving && !d.read_only, theme) {
-                    actions.push(AppAction::EditorSave(d.id));
-                }
-                if text_button(ui, "Find", false, true, theme) {
-                    ed.find.open = true;
-                    ed.find.focus = true;
-                }
-                if let Some(total) = ed.docs[ed.active].tail_of {
-                    let d = &ed.docs[ed.active];
-                    let (did, start, len) = (d.id, d.win_start, d.size_bytes as u64);
-                    let at_start = start == 0;
-                    let at_end = start + len + 1 >= total;
-                    let busy = d.poll_inflight || d.dirty;
-                    if text_button(ui, "End ⏭", false, !at_end && !busy, theme) {
-                        actions.push(AppAction::EditorWindow(did, WindowMove::End));
+                if ed.docs[ed.active].image.is_some() {
+                    let img = ed.docs[ed.active].image.as_mut().unwrap();
+                    if text_button(ui, "+", false, true, theme) {
+                        img.fit = false;
+                        img.zoom = (img.zoom * 1.25).clamp(0.1, 8.0);
                     }
-                    if text_button(ui, "Later ▶", false, !at_end && !busy, theme) {
-                        actions.push(AppAction::EditorWindow(did, WindowMove::Later));
+                    let z_label = if img.fit {
+                        "Fit".to_string()
+                    } else {
+                        format!("{:.0}%", img.zoom * 100.0)
+                    };
+                    if text_button(ui, &z_label, !img.fit, true, theme) {
+                        img.fit = !img.fit;
+                        if !img.fit {
+                            img.zoom = 1.0;
+                        }
                     }
-                    if text_button(ui, "◀ Earlier", false, !at_start && !busy, theme) {
-                        actions.push(AppAction::EditorWindow(did, WindowMove::Earlier));
+                    if text_button(ui, "−", false, true, theme) {
+                        img.fit = false;
+                        img.zoom = (img.zoom / 1.25).clamp(0.1, 8.0);
                     }
-                    if text_button(ui, "⏮ Start", false, !at_start && !busy, theme) {
-                        actions.push(AppAction::EditorWindow(did, WindowMove::Start));
+                    if text_button(ui, "Fit", img.fit, true, theme) {
+                        img.fit = true;
                     }
                 } else {
                     let d = &ed.docs[ed.active];
-                    let (did, following, dirty) = (d.id, d.follow, d.dirty);
-                    if text_button(ui, if following { "Following" } else { "Follow" }, following, !dirty || following, theme) {
-                        actions.push(AppAction::EditorToggleFollow(did));
+                    let label = if d.saving { "Saving…" } else { "Save  Ctrl+S" };
+                    if text_button(ui, label, true, d.dirty && !d.saving && !d.read_only, theme) {
+                        actions.push(AppAction::EditorSave(d.id));
                     }
-                    if text_button(ui, "Reload", false, !dirty, theme) {
-                        actions.push(AppAction::EditorReload(did));
+                    if is_json_filename(&d.name) && !d.read_only && d.tail_of.is_none()
+                        && text_button(ui, "Format", false, true, theme)
+                    {
+                        let d = &mut ed.docs[ed.active];
+                        match serde_json::from_str::<serde_json::Value>(&d.content) {
+                            Ok(val) => {
+                                if let Ok(pretty) = serde_json::to_string_pretty(&val) {
+                                    let cursor = cursor_byte(&ctx, key_id(d.id), &d.content);
+                                    d.push_undo(cursor);
+                                    d.content = pretty;
+                                    d.refresh_key();
+                                    d.commit();
+                                    d.dirty = d.content_key != d.saved_hash;
+                                    d.hl = None;
+                                    d.syn = None;
+                                    d.cur_cache = None;
+                                    d.lines_cache = None;
+                                    d.mini = None;
+                                    d.status_note = Some(("Formatted JSON".to_string(), false));
+                                }
+                            }
+                            Err(err) => {
+                                d.status_note = Some((format!("Invalid JSON: {err}"), true));
+                            }
+                        }
                     }
-                }
-                if ed.docs[ed.active].tail_of.is_some() {
-                    let d = &ed.docs[ed.active];
-                    let (did, following) = (d.id, d.follow);
-                    let at_end = d.win_start + d.size_bytes as u64 + 1 >= d.tail_of.unwrap_or(0);
-                    if text_button(ui, if following { "Following" } else { "Follow" }, following, at_end || following, theme) {
-                        actions.push(AppAction::EditorToggleFollow(did));
+                    if delimited_sep(&ed.docs[ed.active].name).is_some() {
+                        let table_on = ed.docs[ed.active].csv_table_mode;
+                        if text_button(
+                            ui,
+                            if table_on { "Raw" } else { "Table" },
+                            table_on,
+                            true,
+                            theme,
+                        ) {
+                            ed.docs[ed.active].csv_table_mode = !table_on;
+                        }
+                    }
+                    if text_button(ui, "Find", false, true, theme) {
+                        ed.find.open = true;
+                        ed.find.focus = true;
+                    }
+                    if let Some(total) = ed.docs[ed.active].tail_of {
+                        let d = &ed.docs[ed.active];
+                        let (did, start, len) = (d.id, d.win_start, d.size_bytes as u64);
+                        let at_start = start == 0;
+                        let at_end = start + len + 1 >= total;
+                        let busy = d.poll_inflight || d.dirty;
+                        if text_button(ui, "End ⏭", false, !at_end && !busy, theme) {
+                            actions.push(AppAction::EditorWindow(did, WindowMove::End));
+                        }
+                        if text_button(ui, "Later ▶", false, !at_end && !busy, theme) {
+                            actions.push(AppAction::EditorWindow(did, WindowMove::Later));
+                        }
+                        if text_button(ui, "◀ Earlier", false, !at_start && !busy, theme) {
+                            actions.push(AppAction::EditorWindow(did, WindowMove::Earlier));
+                        }
+                        if text_button(ui, "⏮ Start", false, !at_start && !busy, theme) {
+                            actions.push(AppAction::EditorWindow(did, WindowMove::Start));
+                        }
+                    } else {
+                        let d = &ed.docs[ed.active];
+                        let (did, following, dirty) = (d.id, d.follow, d.dirty);
+                        if text_button(ui, if following { "Following" } else { "Follow" }, following, !dirty || following, theme) {
+                            actions.push(AppAction::EditorToggleFollow(did));
+                        }
+                        if text_button(ui, "Reload", false, !dirty, theme) {
+                            actions.push(AppAction::EditorReload(did));
+                        }
+                    }
+                    if ed.docs[ed.active].tail_of.is_some() {
+                        let d = &ed.docs[ed.active];
+                        let (did, following) = (d.id, d.follow);
+                        let at_end = d.win_start + d.size_bytes as u64 + 1 >= d.tail_of.unwrap_or(0);
+                        if text_button(ui, if following { "Following" } else { "Follow" }, following, at_end || following, theme) {
+                            actions.push(AppAction::EditorToggleFollow(did));
+                        }
                     }
                 }
                 if ed.can_split
@@ -1261,7 +1538,7 @@ pub fn render_editor(
                 }
                 let tabs_w = ui.available_width().max(0.0);
                 if tabs_w > 0.0 {
-                    egui::ScrollArea::horizontal()
+                    let tab_scroll = egui::ScrollArea::horizontal()
                         .id_salt("ams_editor_tabs")
                         .max_width(tabs_w)
                         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -1424,6 +1701,16 @@ pub fn render_editor(
                                 }
                             });
                         });
+                    if tab_scroll.content_size.x > tab_scroll.inner_rect.width() + 1.0
+                        && tab_scroll.state.clamped_offset().x + tab_scroll.inner_rect.width()
+                            < tab_scroll.content_size.x - 1.0
+                    {
+                        paint_right_edge_fade(
+                            ui.painter(),
+                            tab_scroll.inner_rect,
+                            theme.bg_terminal,
+                        );
+                    }
                 }
             });
         });
@@ -1677,7 +1964,18 @@ pub fn render_editor(
     let gutter_w = if settings.editor_line_numbers { digits as f32 * cell_w + 26.0 } else { 10.0 };
 
     let (focused_edit, dirty_now);
-    {
+    if is_image_doc {
+        let doc = &mut ed.docs[ed.active];
+        render_image_preview_body(ui, doc, body, &ctx, theme);
+        focused_edit = (1, 1, 0);
+        dirty_now = false;
+    } else if ed.docs[ed.active].csv_table_mode && delimited_sep(&file_name).is_some() {
+        let doc = &mut ed.docs[ed.active];
+        let sep = delimited_sep(&file_name).unwrap_or(',');
+        render_csv_table_body(ui, doc, sep, body, theme);
+        focused_edit = (1, 1, 0);
+        dirty_now = doc.dirty;
+    } else {
         let doc = &mut ed.docs[ed.active];
 
         // Key operations (Tab, Enter, comment, duplicate, …) while the text widget has focus.
@@ -2070,6 +2368,8 @@ pub fn render_editor(
             doc.cur_cache = None;
             doc.lines_cache = None;
             doc.mini = None;
+            doc.csv_cache = None;
+            doc.status_note = None;
         } else if doc.typing && !ctx.memory(|m| m.has_focus(te_id)) {
             doc.typing = false;
             doc.commit();
@@ -2095,6 +2395,19 @@ pub fn render_editor(
             |ui| {
                 let d = &ed.docs[ed.active];
                 ui.spacing_mut().item_spacing.x = 2.0;
+                if let Some(img) = &d.image {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} × {} px  ·  {}",
+                            img.width,
+                            img.height,
+                            fmt_size(d.size_bytes)
+                        ))
+                        .size(11.0)
+                        .monospace()
+                        .color(theme.fg_muted),
+                    );
+                } else {
                 let key = rule_key(&file_name);
                 let mut new_rule: Option<EditorRule> = None;
                 let base = {
@@ -2176,6 +2489,7 @@ pub fn render_editor(
                 if let Some(r) = new_rule {
                     actions.push(AppAction::EditorSetRule(r));
                 }
+                }
             },
         )
         .response
@@ -2188,14 +2502,18 @@ pub fn render_editor(
     ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            let (ln, col, sel) = focused_edit;
-            let (off, exact) = { let d = &ed.docs[ed.active]; (d.line_base.max(1) as usize - 1, d.line_exact) };
-            let mut t = format!("Ln {}{}, Col {col}", if exact { "" } else { "~" }, ln + off);
-            if sel > 0 {
-                t.push_str(&format!("  ·  {sel} selected"));
-            }
-            ui.label(RichText::new(t).font(FontId::monospace(11.0)).color(theme.fg_muted));
             let d = &ed.docs[ed.active];
+            if d.image.is_some() {
+                ui.label(RichText::new("Quick Look").size(10.5).color(theme.accent));
+            } else {
+                let (ln, col, sel) = focused_edit;
+                let (off, exact) = (d.line_base.max(1) as usize - 1, d.line_exact);
+                let mut t = format!("Ln {}{}, Col {col}", if exact { "" } else { "~" }, ln + off);
+                if sel > 0 {
+                    t.push_str(&format!("  ·  {sel} selected"));
+                }
+                ui.label(RichText::new(t).font(FontId::monospace(11.0)).color(theme.fg_muted));
+            }
             if let Some(total) = d.tail_of {
                 let mb = |b: u64| b as f64 / 1048576.0;
                 let (win_start, win_len) = (d.win_start, d.size_bytes as u64);
@@ -2232,13 +2550,24 @@ pub fn render_editor(
                 if chip.clicked() {
                     map_toggle = true;
                 }
-            } else if d.read_only {
+            } else if d.read_only && d.image.is_none() {
                 ui.label(RichText::new("READ-ONLY").size(10.5).color(theme.status_warn));
             }
             if d.saving {
                 ui.label(RichText::new("◌ Saving…").size(11.0).color(theme.accent));
             } else if d.dirty {
                 ui.label(RichText::new("● modified").size(11.0).color(theme.status_warn));
+            }
+            if let Some((note, is_err)) = &d.status_note {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(note)
+                            .size(10.5)
+                            .color(if *is_err { theme.status_err } else { theme.status_ok }),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(note);
             }
             {
                 let col = origin_color(theme, d);
@@ -2270,6 +2599,162 @@ pub fn render_editor(
     if map_toggle {
         ed.map_big = !ed.map_big;
     }
+}
+
+fn render_image_preview_body(
+    ui: &mut Ui,
+    doc: &mut EditorDoc,
+    body: Rect,
+    ctx: &egui::Context,
+    theme: &AppTheme,
+) {
+    let Some(img) = doc.image.as_mut() else {
+        return;
+    };
+    if img.texture.is_none() && !img.rgba.is_empty() && img.width > 0 && img.height > 0 {
+        let color_image = egui::ColorImage::from_rgba_unmultiplied(
+            [img.width as usize, img.height as usize],
+            &img.rgba,
+        );
+        let tex = ctx.load_texture(
+            format!("ams_img_{}", doc.id),
+            color_image,
+            egui::TextureOptions::LINEAR,
+        );
+        img.texture = Some(tex);
+        img.rgba.clear();
+        img.rgba.shrink_to_fit();
+    }
+    let Some(tex) = &img.texture else {
+        return;
+    };
+    let (w, h) = (img.width.max(1) as f32, img.height.max(1) as f32);
+    let draw_size = if img.fit {
+        let avail = (body.size() - Vec2::splat(32.0)).max(Vec2::splat(40.0));
+        let scale = (avail.x / w).min(avail.y / h).min(1.0).max(0.05);
+        Vec2::new((w * scale).round(), (h * scale).round())
+    } else {
+        Vec2::new((w * img.zoom).round(), (h * img.zoom).round())
+    };
+    ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
+        egui::ScrollArea::both()
+            .id_salt(("ams_editor_img", doc.id))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let avail = ui.available_size();
+                let pad_x = ((avail.x - draw_size.x) * 0.5).max(16.0);
+                let pad_y = ((avail.y - draw_size.y) * 0.5).max(16.0);
+                ui.add_space(pad_y);
+                ui.horizontal(|ui| {
+                    ui.add_space(pad_x);
+                    let (r, _) = ui.allocate_exact_size(draw_size, Sense::hover());
+                    ui.painter().rect_filled(r, CornerRadius::same(4), theme.bg_panel);
+                    ui.painter().image(
+                        tex.id(),
+                        r,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                });
+            });
+    });
+}
+
+fn render_csv_table_body(
+    ui: &mut Ui,
+    doc: &mut EditorDoc,
+    sep: char,
+    body: Rect,
+    theme: &AppTheme,
+) {
+    const MAX_TABLE_ROWS: usize = 2000;
+    let needs_reparse = !matches!(&doc.csv_cache, Some((k, _)) if *k == doc.content_key);
+    if needs_reparse {
+        let rows = parse_delimited_rows(&doc.content, sep, MAX_TABLE_ROWS);
+        doc.csv_cache = Some((doc.content_key, rows));
+    }
+    let rows = match &doc.csv_cache {
+        Some((_, r)) => r.as_slice(),
+        None => &[],
+    };
+    if rows.is_empty() {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(body.shrink(16.0)), |ui| {
+            ui.label(RichText::new("Empty table").size(12.5).color(theme.fg_muted));
+        });
+        return;
+    }
+    let num_cols = rows.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
+    let mut col_widths = vec![80.0f32; num_cols];
+    for r in rows.iter().take(120) {
+        for (c, cell) in r.iter().enumerate() {
+            let w = (cell.chars().count().min(36) as f32 * 7.6 + 20.0).clamp(70.0, 260.0);
+            col_widths[c] = col_widths[c].max(w);
+        }
+    }
+    let row_h = 24.0;
+    let total_w: f32 = col_widths.iter().sum();
+
+    ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
+        egui::ScrollArea::both()
+            .id_salt(("ams_editor_csv", doc.id))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                for (row_idx, row) in rows.iter().enumerate() {
+                    let (row_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(total_w.max(body.width()), row_h), Sense::hover());
+                    if !ui.is_rect_visible(row_rect) {
+                        continue;
+                    }
+                    let is_hdr = row_idx == 0;
+                    if is_hdr {
+                        ui.painter().rect_filled(row_rect, CornerRadius::ZERO, theme.bg_panel);
+                    } else if row_idx % 2 == 1 {
+                        ui.painter().rect_filled(row_rect, CornerRadius::ZERO, alpha(theme.fg_primary, 0.025));
+                    }
+                    ui.painter().line_segment(
+                        [Pos2::new(row_rect.left(), row_rect.bottom()), Pos2::new(row_rect.right(), row_rect.bottom())],
+                        Stroke::new(1.0, alpha(theme.border, if is_hdr { 0.9 } else { 0.45 })),
+                    );
+                    let mut x = row_rect.left();
+                    for (c_idx, cw) in col_widths.iter().enumerate() {
+                        let cell_rect = Rect::from_min_size(Pos2::new(x, row_rect.top()), Vec2::new(*cw, row_h));
+                        if c_idx > 0 {
+                            ui.painter().line_segment(
+                                [Pos2::new(x, row_rect.top()), Pos2::new(x, row_rect.bottom())],
+                                Stroke::new(1.0, alpha(theme.border, 0.45)),
+                            );
+                        }
+                        if let Some(val) = row.get(c_idx)
+                            && !val.is_empty()
+                        {
+                            let mut cell_ui = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(cell_rect.shrink2(Vec2::new(8.0, 2.0)))
+                                    .layout(egui::Layout::left_to_right(Align::Center)),
+                            );
+                            let rt = if is_hdr {
+                                RichText::new(val).size(11.5).strong().color(theme.fg_primary)
+                            } else {
+                                RichText::new(val).size(11.5).monospace().color(theme.fg_primary)
+                            };
+                            if cell_ui.add(egui::Label::new(rt).truncate().sense(Sense::click())).clicked() {
+                                ui.ctx().copy_text(val.clone());
+                            }
+                        }
+                        x += *cw;
+                    }
+                }
+                if rows.len() >= MAX_TABLE_ROWS {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!("  Showing first {MAX_TABLE_ROWS} rows — switch to Raw to inspect the rest."))
+                            .size(11.0)
+                            .color(theme.fg_muted),
+                    );
+                }
+            });
+    });
 }
 
 const BIG_MAP_W: f32 = 132.0;
@@ -2893,5 +3378,32 @@ mod tests {
         // Trailing first-byte match shorter than needle must not panic out of bounds.
         assert_eq!(find_in_wrap("xyz a", "alpha", 0, false, true, true), None);
         assert_eq!(count_matches("xyz a", "alpha", false), 0);
+    }
+
+    #[test]
+    fn parses_csv_and_tsv_with_quotes_and_escapes() {
+        let csv = "name,role,note\r\n\"Doe, Jane\",admin,\"says \"\"hi\"\"\"\nBob,user,plain\n";
+        let rows = parse_delimited_rows(csv, ',', 100);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0], vec!["name", "role", "note"]);
+        assert_eq!(rows[1], vec!["Doe, Jane", "admin", "says \"hi\""]);
+        assert_eq!(rows[2], vec!["Bob", "user", "plain"]);
+
+        let tsv = "a\tb\nc\td";
+        assert_eq!(parse_delimited_rows(tsv, '\t', 10), vec![vec!["a", "b"], vec!["c", "d"]]);
+    }
+
+    #[test]
+    fn detects_images_and_jumps_to_line() {
+        assert!(is_image_filename("shot.PNG"));
+        assert!(is_image_filename("photo.jpeg"));
+        assert!(!is_image_filename("code.rs"));
+
+        let mut ed = EditorState::default();
+        ed.open_remote("s".into(), ("srv".into(), String::new()), "/f.txt".into(), "f.txt".into(), b"one\ntwo\nthree\n".to_vec(), None);
+        let id = ed.docs[0].id;
+        ed.goto_line(id, 3);
+        assert_eq!(ed.docs[0].pending_sel, Some((8, 8)));
+        assert!(ed.docs[0].scroll_to_sel);
     }
 }

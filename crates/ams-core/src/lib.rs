@@ -19,10 +19,10 @@ pub use session::{
     OpenSshRequest, SessionHandle, SessionId, SessionKind, SessionManager, SessionSpawner,
     SessionStatus, SessionSummary, SessionTransport, ShellType, WaitResult, encode_keys,
 };
-pub use sftp::{Progress, SftpClient, SftpEntry, splice_in_place};
-pub use snippets::{SavedSnippet, SnippetStore};
+pub use sftp::{CANCELLED_MSG, CancelFlag, Progress, SftpClient, SftpEntry, is_cancelled_err, splice_in_place};
+pub use snippets::{SavedSnippet, SnippetParam, SnippetStore, extract_snippet_params, render_snippet_template};
 pub use storage::{
-    AppSettings, AuthMethod, CredentialVault, EditorRule, IconPack, SavedProtocol, SavedSession, SessionStore,
+    AppSettings, AuthMethod, CredentialVault, EditorRule, ExplorerDensity, IconPack, SavedProtocol, SavedSession, SessionStore,
     CursorStyle, IslandSide, LayoutPane, ThemeName, WorkspaceEntry, default_editor_rules, export_sessions_json, import_sessions_json, import_ssh_config,
 };
 pub use terminal::{ScreenSnapshot, SearchMatch, TerminalState};

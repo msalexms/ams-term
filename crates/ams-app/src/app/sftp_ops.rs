@@ -16,7 +16,8 @@ impl AmsTermApp {
         let Some(sftp) = self.manager.get_session(&session_id).and_then(|s| s.sftp()) else {
             return;
         };
-        let (tid, progress, total) = self.begin_transfer(format!("Uploading {} item(s)", paths.len()));
+        let (tid, progress, total, cancel) =
+            self.begin_transfer(format!("Uploading {} item(s)", paths.len()));
         total.store(
             paths.iter().map(|p| sftp_tree::local_size(std::path::Path::new(p))).sum(),
             Ordering::Relaxed,
@@ -24,8 +25,12 @@ impl AmsTermApp {
         let tx = self.bg_tx.clone();
         let ctx2 = ctx.clone();
         self.runtime.spawn(async move {
-            let (mut done, mut failed) = (0usize, None::<String>);
+            let (mut done, mut failed, mut cancelled) = (0usize, None::<String>, false);
             for p in &paths {
+                if cancel.load(Ordering::Relaxed) {
+                    cancelled = true;
+                    break;
+                }
                 let local = std::path::Path::new(p);
                 let Some(name) = local.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                     continue;
@@ -35,15 +40,31 @@ impl AmsTermApp {
                     continue;
                 }
                 let remote = sftp_tree::join(&remote_dir, &name);
-                match sftp_tree::upload_tree(sftp.as_ref(), local, &remote, Some(progress.clone())).await {
+                match sftp_tree::upload_tree_cancellable(
+                    sftp.as_ref(),
+                    local,
+                    &remote,
+                    Some(progress.clone()),
+                    Some(cancel.clone()),
+                )
+                .await
+                {
                     Ok(_) => done += 1,
+                    Err(e) if ams_core::is_cancelled_err(&e) => {
+                        cancelled = true;
+                        break;
+                    }
                     Err(e) => failed = Some(format!("{name}: {e}")),
                 }
             }
             let _ = tx.send(BgMessage::TransferFinished(tid));
-            let _ = tx.send(match failed {
-                Some(err) => BgMessage::ErrorToast(format!("Upload failed — {err}")),
-                None => BgMessage::InfoToast(format!("Uploaded {done} item(s) to {remote_dir}")),
+            let _ = tx.send(if cancelled {
+                BgMessage::InfoToast("Upload cancelled".to_string())
+            } else {
+                match failed {
+                    Some(err) => BgMessage::ErrorToast(format!("Upload failed — {err}")),
+                    None => BgMessage::InfoToast(format!("Uploaded {done} item(s) to {remote_dir}")),
+                }
             });
             if let Ok(entries) = sftp.list_dir(&remote_dir).await {
                 let _ = tx.send(BgMessage::SftpListed { session_id, path: remote_dir, entries, resolved_home: None });
@@ -119,10 +140,14 @@ impl AmsTermApp {
                 });
             }
             SftpOp::Copy { items, to_dir } => {
-                let (tid, progress, total) = self.begin_transfer(format!("Copying {} item(s)", items.len()));
+                let (tid, progress, total, cancel) =
+                    self.begin_transfer(format!("Copying {} item(s)", items.len()));
                 self.runtime.spawn(async move {
                     let mut sum = 0u64;
                     for (p, d) in &items {
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
                         sum += sftp_tree::tree_size(sftp.as_ref(), p, *d).await.unwrap_or(0);
                     }
                     total.store(sum, Ordering::Relaxed);
@@ -131,8 +156,12 @@ impl AmsTermApp {
                         .await
                         .map(|v| v.into_iter().map(|e| e.name).collect())
                         .unwrap_or_default();
-                    let (mut copied, mut failed) = (0usize, Vec::new());
+                    let (mut copied, mut failed, mut cancelled) = (0usize, Vec::new(), false);
                     for (from, is_dir) in &items {
+                        if cancel.load(Ordering::Relaxed) {
+                            cancelled = true;
+                            break;
+                        }
                         let name = from.rsplit('/').next().unwrap_or("").to_string();
                         if let Err(e) = sftp_tree::validate_entry_name(&name) {
                             failed.push(format!("{name}: {e}"));
@@ -144,17 +173,32 @@ impl AmsTermApp {
                         }
                         let unique = sftp_tree::unique_name(&taken, &name);
                         let to = sftp_tree::join(&to_dir, &unique);
-                        match sftp_tree::copy_tree(sftp.as_ref(), from, &to, *is_dir, Some(progress.clone())).await {
+                        match sftp_tree::copy_tree_cancellable(
+                            sftp.as_ref(),
+                            from,
+                            &to,
+                            *is_dir,
+                            Some(progress.clone()),
+                            Some(cancel.clone()),
+                        )
+                        .await
+                        {
                             Ok(()) => {
                                 copied += 1;
                                 taken.push(unique);
+                            }
+                            Err(e) if ams_core::is_cancelled_err(&e) => {
+                                cancelled = true;
+                                break;
                             }
                             Err(e) => failed.push(format!("{name}: {e}")),
                         }
                     }
                     let _ = tx.send(BgMessage::TransferFinished(tid));
                     relist().await;
-                    let _ = tx.send(if failed.is_empty() {
+                    let _ = tx.send(if cancelled {
+                        BgMessage::InfoToast("Copy cancelled".to_string())
+                    } else if failed.is_empty() {
                         BgMessage::InfoToast(format!("Copied {copied} item(s)"))
                     } else {
                         BgMessage::ErrorToast(format!("Copy failed — {}", failed.join("; ")))
@@ -209,27 +253,50 @@ impl AmsTermApp {
                 let Some(dir) = rfd::FileDialog::new().set_title("Download to folder").pick_folder() else {
                     return;
                 };
-                let (tid, progress, total) = self.begin_transfer(format!("Downloading {} item(s)", items.len()));
+                let (tid, progress, total, cancel) =
+                    self.begin_transfer(format!("Downloading {} item(s)", items.len()));
                 self.runtime.spawn(async move {
                     let mut sum = 0u64;
                     for (p, _, d) in &items {
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
                         sum += sftp_tree::tree_size(sftp.as_ref(), p, *d).await.unwrap_or(0);
                     }
                     total.store(sum, Ordering::Relaxed);
-                    let (mut ok, mut failed) = (0usize, Vec::new());
+                    let (mut ok, mut failed, mut cancelled) = (0usize, Vec::new(), false);
                     for (remote, name, is_dir) in &items {
+                        if cancel.load(Ordering::Relaxed) {
+                            cancelled = true;
+                            break;
+                        }
                         if let Err(e) = sftp_tree::validate_entry_name(name) {
                             failed.push(format!("{name}: {e}"));
                             continue;
                         }
                         let local = dir.join(name);
-                        match sftp_tree::download_tree(sftp.as_ref(), remote, *is_dir, &local, Some(progress.clone())).await {
+                        match sftp_tree::download_tree_cancellable(
+                            sftp.as_ref(),
+                            remote,
+                            *is_dir,
+                            &local,
+                            Some(progress.clone()),
+                            Some(cancel.clone()),
+                        )
+                        .await
+                        {
                             Ok(_) => ok += 1,
+                            Err(e) if ams_core::is_cancelled_err(&e) => {
+                                cancelled = true;
+                                break;
+                            }
                             Err(e) => failed.push(format!("{name}: {e}")),
                         }
                     }
                     let _ = tx.send(BgMessage::TransferFinished(tid));
-                    let _ = tx.send(if failed.is_empty() {
+                    let _ = tx.send(if cancelled {
+                        BgMessage::InfoToast("Download cancelled".to_string())
+                    } else if failed.is_empty() {
                         BgMessage::InfoToast(format!("Downloaded {ok} item(s) to {}", dir.display()))
                     } else {
                         BgMessage::ErrorToast(format!("Download failed — {}", failed.join("; ")))

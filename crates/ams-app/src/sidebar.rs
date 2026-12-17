@@ -11,7 +11,9 @@ use egui::{
 };
 
 use crate::sftp_view::SortKey;
-use crate::actions::{SftpOp, AppAction, SftpBrowserState, SidebarTab};
+use crate::actions::{
+    AppAction, RemoteSearchMode, SftpBrowserState, SftpOp, SidebarTab,
+};
 use crate::home::icon_for_shell_type;
 use crate::pixel_icons::{PixelIcon, PixelIconAtlas, icon_button};
 use crate::split_pane::SplitDir;
@@ -19,7 +21,6 @@ use crate::theme::AppTheme;
 
 const TREE_ROW_HEIGHT: f32 = 32.0;
 const COMPACT_ROW_HEIGHT: f32 = 30.0;
-const FILE_ROW_HEIGHT: f32 = 34.0;
 const ROW_TRIGGER_SIZE: f32 = 20.0;
 
 #[derive(Debug, Clone)]
@@ -75,31 +76,24 @@ pub fn render_sidebar_drawer(
     theme: &AppTheme,
     actions: &mut Vec<AppAction>,
 ) {
-    let (header_icon, header_title, header_subtitle) = match state.active_tab {
-        SidebarTab::Sessions => (PixelIcon::SshServer, "Sessions", "Local shells & SSH hosts"),
-        SidebarTab::Sftp => (PixelIcon::Sftp, "Files", "Remote SFTP browser"),
-        SidebarTab::Snippets => (PixelIcon::Snippets, "Snippets", "Saved commands & macros"),
-        SidebarTab::Tunnels => (PixelIcon::Tunnel, "Tunnels", "SSH port forwarding"),
-        SidebarTab::AiHub => (PixelIcon::AiRobot, "AI Hub", "MCP server & agent activity"),
+    let (header_icon, header_title) = match state.active_tab {
+        SidebarTab::Sessions => (PixelIcon::SshServer, "Sessions"),
+        SidebarTab::Sftp => (PixelIcon::Sftp, "Files"),
+        SidebarTab::Snippets => (PixelIcon::Snippets, "Snippets"),
+        SidebarTab::Tunnels => (PixelIcon::Tunnel, "Tunnels"),
+        SidebarTab::AiHub => (PixelIcon::AiRobot, "AI Hub"),
     };
 
     ui.horizontal(|ui| {
-        let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+        let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
         atlas.paint_colored(ui.painter(), header_icon, icon_rect, theme.accent);
-        ui.add_space(2.0);
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            ui.label(
-                RichText::new(header_title)
-                    .size(15.0)
-                    .color(theme.fg_primary),
-            );
-            ui.label(
-                RichText::new(header_subtitle)
-                    .size(10.5)
-                    .color(theme.fg_muted),
-            );
-        });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(header_title)
+                .size(14.0)
+                .strong()
+                .color(theme.fg_primary),
+        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if icon_button(
                 ui,
@@ -114,7 +108,7 @@ pub fn render_sidebar_drawer(
             }
         });
     });
-    ui.add_space(10.0);
+    ui.add_space(6.0);
 
     match state.active_tab {
         SidebarTab::Sessions => {
@@ -155,25 +149,22 @@ pub fn render_sftp_island(
     actions: &mut Vec<AppAction>,
 ) {
     ui.horizontal(|ui| {
-        let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+        let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
         atlas.paint_colored(ui.painter(), PixelIcon::Sftp, icon_rect, theme.fg_muted);
-        ui.add_space(2.0);
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            ui.label(RichText::new("Files").size(15.0).color(theme.fg_primary));
-            ui.label(
-                RichText::new("Remote SFTP browser")
-                    .size(10.5)
-                    .color(theme.fg_muted),
-            );
-        });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Files")
+                .size(14.0)
+                .strong()
+                .color(theme.fg_primary),
+        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if icon_button(ui, atlas, PixelIcon::Close, 12.0, "Close files").clicked() {
                 actions.push(AppAction::ToggleSftpPanel);
             }
         });
     });
-    ui.add_space(10.0);
+    ui.add_space(6.0);
     render_sftp_tab(ui, atlas, state, manager, active_session_id, theme, actions);
 }
 
@@ -1805,8 +1796,8 @@ fn render_sftp_tab(
                 }
             }
         });
-        // New: folder, file, or upload.
-        let new_btn = tool_button(ui, atlas, Glyph::Plus, Some("New"), true, BtnKind::Primary, true, "New folder or file, or upload here", theme);
+        // New: folder, file, or upload (subtle bordered button).
+        let new_btn = tool_button(ui, atlas, Glyph::Plus, Some("New"), true, BtnKind::Normal, true, "New folder or file, or upload here", theme);
         egui::Popup::menu(&new_btn).show(|ui| {
             ui.set_min_width(190.0);
             if ui.button("New folder…").clicked() {
@@ -1834,9 +1825,10 @@ fn render_sftp_tab(
             }
             ui.label(RichText::new("You can also drop files here from Explorer").size(10.5).color(theme.fg_muted));
         });
-        // Filter + view options.
-        let reserve = 28.0 + 4.0 + if state.sftp.loading { 22.0 } else { 0.0 };
-        let w = (ui.available_width() - reserve).max(60.0);
+        // Filter + remote folder search toggle + view options.
+        let search_btn_w = 28.0 + 4.0;
+        let reserve = search_btn_w + 28.0 + 4.0 + if state.sftp.loading || state.sftp.remote_search.searching { 22.0 } else { 0.0 };
+        let w = (ui.available_width() - reserve).max(48.0);
         ui.add(
             egui::TextEdit::singleline(&mut state.sftp.filter)
                 .hint_text("Filter…")
@@ -1845,12 +1837,20 @@ fn render_sftp_tab(
                 .align(egui::Align2::LEFT_CENTER)
                 .margin(egui::Margin::symmetric(8, 0)),
         );
+        let search_kind = if state.sftp.remote_search.open { BtnKind::Primary } else { BtnKind::Normal };
+        if tool_button(ui, atlas, Glyph::Icon(PixelIcon::Search), None, false, search_kind, true, "Search files & content inside folder (grep / find)", theme).clicked() {
+            state.sftp.remote_search.open = !state.sftp.remote_search.open;
+            if state.sftp.remote_search.open {
+                state.sftp.remote_search.focus_input = true;
+            }
+        }
         let gear = tool_button(ui, atlas, Glyph::Icon(PixelIcon::Settings), None, false, normal, true, "View options", theme);
+        let cur_settings = manager.settings();
         egui::Popup::menu(&gear)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
-                ui.set_min_width(230.0);
-                let mut follow = manager.settings().sftp_follow_terminal;
+                ui.set_min_width(245.0);
+                let mut follow = cur_settings.sftp_follow_terminal;
                 if ui.checkbox(&mut follow, "Follow the terminal's folder").changed() {
                     actions.push(AppAction::SetSftpFollowTerminal(follow));
                 }
@@ -1866,6 +1866,30 @@ fn render_sftp_tab(
                         state.sftp.sel_anchor = None;
                     }
                 }
+                ui.separator();
+                ui.label(RichText::new("Explorer appearance").size(10.5).color(theme.fg_muted));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Density:").size(11.5).color(theme.fg_primary));
+                    for d in [ams_core::ExplorerDensity::Compact, ams_core::ExplorerDensity::Comfortable] {
+                        if ui.selectable_label(cur_settings.explorer_density == d, d.label()).clicked() {
+                            actions.push(AppAction::SetExplorerDensity(d));
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Font size:").size(11.5).color(theme.fg_primary));
+                    if ui.small_button("−").clicked() {
+                        actions.push(AppAction::AdjustExplorerFontSize(-0.5));
+                    }
+                    ui.label(RichText::new(format!("{:.1} px", cur_settings.explorer_font_size)).size(11.5).monospace());
+                    if ui.small_button("+").clicked() {
+                        actions.push(AppAction::AdjustExplorerFontSize(0.5));
+                    }
+                });
+                let mut mono_names = cur_settings.explorer_mono_names;
+                if ui.checkbox(&mut mono_names, "Monospace filenames").changed() {
+                    actions.push(AppAction::SetExplorerMonoNames(mono_names));
+                }
                 if let Some(cwd) = session.detected_cwd() {
                     ui.separator();
                     if ui.button("Go to the terminal's folder now").on_hover_text(cwd).clicked() {
@@ -1874,11 +1898,88 @@ fn render_sftp_tab(
                     }
                 }
             });
-        if state.sftp.loading {
+        if state.sftp.loading || state.sftp.remote_search.searching {
             ui.spinner();
         }
     });
     ui.add_space(4.0);
+
+    // Remote folder search strip (grep / find inside current_path).
+    if state.sftp.remote_search.open {
+        let mut run_search = false;
+        let mut close_search = false;
+        bar(ui, neutral(theme), |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (mode, lbl) in [
+                    (RemoteSearchMode::Content, "Content"),
+                    (RemoteSearchMode::Files, "Files"),
+                ] {
+                    if ui.selectable_label(state.sftp.remote_search.mode == mode, lbl).clicked()
+                        && state.sftp.remote_search.mode != mode
+                    {
+                        state.sftp.remote_search.mode = mode;
+                        if !state.sftp.remote_search.query.trim().is_empty() {
+                            run_search = true;
+                        }
+                    }
+                }
+                let rs_w = (ui.available_width() - 62.0).max(50.0);
+                let hint = match state.sftp.remote_search.mode {
+                    RemoteSearchMode::Content => "grep text in folder…",
+                    RemoteSearchMode::Files => "find filename (*glob*)…",
+                };
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut state.sftp.remote_search.query)
+                        .hint_text(hint)
+                        .desired_width(rs_w)
+                        .min_size(Vec2::new(rs_w, 26.0))
+                        .align(egui::Align2::LEFT_CENTER),
+                );
+                if state.sftp.remote_search.focus_input {
+                    r.request_focus();
+                    state.sftp.remote_search.focus_input = false;
+                }
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    run_search = true;
+                }
+                if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    close_search = true;
+                }
+                if tool_button(
+                    ui,
+                    atlas,
+                    Glyph::None,
+                    Some("Go"),
+                    false,
+                    BtnKind::Normal,
+                    !state.sftp.remote_search.query.trim().is_empty(),
+                    "Run search (Enter)",
+                    theme,
+                )
+                .clicked()
+                {
+                    run_search = true;
+                }
+                if tool_button(ui, atlas, Glyph::Icon(PixelIcon::Close), None, false, BtnKind::Normal, true, "Close search", theme).clicked() {
+                    close_search = true;
+                }
+            });
+            if let Some(ref err) = state.sftp.remote_search.error {
+                ui.colored_label(theme.status_err, RichText::new(err).size(11.0));
+            }
+        });
+        if close_search {
+            state.sftp.remote_search.open = false;
+        } else if run_search && !state.sftp.remote_search.query.trim().is_empty() {
+            actions.push(AppAction::SftpRemoteSearch {
+                session_id: sid.to_string(),
+                dir: state.sftp.current_path.clone(),
+                query: state.sftp.remote_search.query.trim().to_string(),
+                mode: state.sftp.remote_search.mode,
+            });
+        }
+    }
 
     // New file / folder: name it right here.
     if let Some((is_folder, name)) = state.sftp.new_entry.as_mut() {
@@ -1999,10 +2100,107 @@ fn render_sftp_tab(
         state.sftp.sel_anchor = None;
     }
 
+    let show_search_results = state.sftp.remote_search.open
+        && (state.sftp.remote_search.searching
+            || !state.sftp.remote_search.results.is_empty());
+    if show_search_results {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(if state.sftp.remote_search.searching {
+                    "Searching folder…".to_string()
+                } else {
+                    format!("{} result(s)", state.sftp.remote_search.results.len())
+                })
+                .size(11.0)
+                .color(theme.fg_muted),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("Folder view").clicked() {
+                    state.sftp.remote_search.results.clear();
+                    state.sftp.remote_search.open = false;
+                }
+            });
+        });
+        ui.separator();
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .id_salt("sftp_remote_search_results")
+            .show(ui, |ui| {
+                if state.sftp.remote_search.results.is_empty() && state.sftp.remote_search.searching {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Running search on remote host…").size(11.5).color(theme.fg_muted));
+                }
+                for hit in &state.sftp.remote_search.results {
+                    let fname = hit.path.rsplit('/').next().unwrap_or(&hit.path).to_string();
+                    let row_h = if hit.preview.is_empty() { 26.0 } else { 38.0 };
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::click());
+                    if !ui.is_rect_visible(rect) {
+                        continue;
+                    }
+                    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                    if resp.hovered() {
+                        ui.painter().rect_filled(rect, CornerRadius::same(7), theme.bg_hover);
+                    }
+                    let top_y = if hit.preview.is_empty() { rect.center().y } else { rect.top() + 11.0 };
+                    let title = if let Some(ln) = hit.line {
+                        format!("{} :{}", hit.rel_path, ln)
+                    } else {
+                        hit.rel_path.clone()
+                    };
+                    paint_text_left(
+                        ui.painter(),
+                        rect.left() + 8.0,
+                        top_y,
+                        (rect.width() - 16.0).max(40.0),
+                        &title,
+                        FontId::proportional(12.0),
+                        theme.fg_primary,
+                    );
+                    if !hit.preview.is_empty() {
+                        paint_text_left(
+                            ui.painter(),
+                            rect.left() + 12.0,
+                            rect.top() + 26.0,
+                            (rect.width() - 20.0).max(40.0),
+                            &hit.preview,
+                            FontId::monospace(10.5),
+                            theme.fg_muted,
+                        );
+                    }
+                    if resp.clicked() {
+                        if let Some(line) = hit.line {
+                            actions.push(AppAction::SftpOpenAtLine {
+                                session_id: sid.to_string(),
+                                remote_path: hit.path.clone(),
+                                file_name: fname,
+                                line,
+                            });
+                        } else {
+                            actions.push(AppAction::SftpOpenPreview {
+                                session_id: sid.to_string(),
+                                remote_path: hit.path.clone(),
+                                file_name: fname,
+                            });
+                        }
+                    }
+                }
+            });
+        sftp_dialogs(ui.ctx(), state, sid, theme, actions);
+        return;
+    }
+
     // Borrowed out of the state for the frame (put back below) instead of cloned every frame.
     let mut entries = std::mem::take(&mut state.sftp.entries);
     state.sftp.selected.retain(|p| entries.iter().any(|e| &e.path == p));
     let in_select_mode = state.sftp.select_mode || !state.sftp.selected.is_empty();
+    let cur_settings = manager.settings();
+    let row_height = cur_settings.explorer_density.row_height();
+    let name_font_size = cur_settings.explorer_font_size.clamp(10.5, 16.0);
+    let name_font = if cur_settings.explorer_mono_names {
+        FontId::monospace(name_font_size)
+    } else {
+        FontId::proportional(name_font_size)
+    };
 
     // Table sub-header: click a column to sort by it.
     let (header_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), Sense::hover());
@@ -2059,15 +2257,179 @@ fn render_sftp_tab(
     let cur_dir = state.sftp.current_path.clone();
     let mut row_rects: Vec<(String, Rect)> = Vec::new();
     let mut ghost: Option<Pos2> = None;
+    let mut hovered_entry: Option<ams_core::SftpEntry> = None;
 
-    // Dock action bars (selection, clipboard, delete confirmation) at the BOTTOM so the
-    // file list stays anchored at the top and never jumps under the pointer.
+    // Keyboard navigation when the Files panel holds focus (and no inline editor/modal is active).
+    let modal_open = state.sftp.new_entry.is_some()
+        || state.sftp.renaming.is_some()
+        || state.sftp.chmod.is_some()
+        || state.sftp.props.is_some()
+        || state.sftp_editing_path
+        || state.sftp.remote_search.open;
+    let visible_indices: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            entry.name == ".."
+                || ((file_filter.is_empty() || entry.name.to_lowercase().contains(&file_filter))
+                    && !(hide_hidden && crate::sftp_view::is_hidden(entry)))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let nav_indices: Vec<usize> = visible_indices
+        .iter()
+        .copied()
+        .filter(|&i| entries[i].name != "..")
+        .collect();
+    if state.sftp.has_focus && !modal_open && !ui.ctx().egui_wants_keyboard_input() {
+        let cur_nav_pos = state
+            .sftp
+            .focused_entry
+            .as_deref()
+            .and_then(|name| nav_indices.iter().position(|&i| entries[i].name == name));
+        let (down, up, enter, backspace, f2, del, ctrl_c, ctrl_x, ctrl_v, esc) =
+            ui.input_mut(|i| {
+                let m = i.modifiers;
+                (
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::F2),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Delete),
+                    m.command && i.consume_key(egui::Modifiers::COMMAND, egui::Key::C),
+                    m.command && i.consume_key(egui::Modifiers::COMMAND, egui::Key::X),
+                    m.command && i.consume_key(egui::Modifiers::COMMAND, egui::Key::V),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+                )
+            });
+        if down && !nav_indices.is_empty() {
+            let next_pos = match cur_nav_pos {
+                Some(p) => (p + 1).min(nav_indices.len() - 1),
+                None => 0,
+            };
+            state.sftp.focused_entry = Some(entries[nav_indices[next_pos]].name.clone());
+            state.sftp.scroll_to_focused = true;
+        } else if up && !nav_indices.is_empty() {
+            let next_pos = match cur_nav_pos {
+                Some(p) => p.saturating_sub(1),
+                None => nav_indices.len() - 1,
+            };
+            state.sftp.focused_entry = Some(entries[nav_indices[next_pos]].name.clone());
+            state.sftp.scroll_to_focused = true;
+        } else if enter && let Some(pos) = cur_nav_pos {
+            let e = &entries[nav_indices[pos]];
+            if e.is_dir {
+                actions.push(AppAction::SftpNavigate {
+                    session_id: sid.to_string(),
+                    path: e.path.clone(),
+                });
+            } else {
+                actions.push(AppAction::SftpOpenPreview {
+                    session_id: sid.to_string(),
+                    remote_path: e.path.clone(),
+                    file_name: e.name.clone(),
+                });
+            }
+        } else if backspace {
+            actions.push(AppAction::SftpNavigate {
+                session_id: sid.to_string(),
+                path: parent_posix_path(&cur_dir),
+            });
+        } else if f2 && let Some(pos) = cur_nav_pos {
+            let e = &entries[nav_indices[pos]];
+            state.sftp.renaming = Some((e.path.clone(), e.name.clone()));
+        } else if del {
+            if !state.sftp.selected.is_empty() {
+                let items: Vec<(String, bool)> = entries
+                    .iter()
+                    .filter(|e| state.sftp.selected.contains(&e.path))
+                    .map(|e| (e.path.clone(), e.is_dir))
+                    .collect();
+                if !items.is_empty() {
+                    state.sftp.pending_delete_many = Some(items);
+                }
+            } else if let Some(pos) = cur_nav_pos {
+                let e = &entries[nav_indices[pos]];
+                state.sftp.pending_delete = Some((e.path.clone(), e.is_dir));
+            }
+        } else if ctrl_c || ctrl_x {
+            let items: Vec<(String, bool)> = if !state.sftp.selected.is_empty() {
+                entries
+                    .iter()
+                    .filter(|e| state.sftp.selected.contains(&e.path))
+                    .map(|e| (e.path.clone(), e.is_dir))
+                    .collect()
+            } else if let Some(pos) = cur_nav_pos {
+                let e = &entries[nav_indices[pos]];
+                vec![(e.path.clone(), e.is_dir)]
+            } else {
+                Vec::new()
+            };
+            if !items.is_empty() {
+                state.sftp.clipboard = Some((items, ctrl_x));
+            }
+        } else if ctrl_v && let Some((items, cut)) = state.sftp.clipboard.take() {
+            actions.push(AppAction::SftpOp {
+                session_id: sid.to_string(),
+                op: if cut {
+                    SftpOp::Move {
+                        items: items.into_iter().map(|(p, _)| p).collect(),
+                        to_dir: cur_dir.clone(),
+                    }
+                } else {
+                    SftpOp::Copy {
+                        items,
+                        to_dir: cur_dir.clone(),
+                    }
+                },
+            });
+        } else if esc {
+            if in_select_mode {
+                state.sftp.select_mode = false;
+                state.sftp.selected.clear();
+                state.sftp.sel_anchor = None;
+            } else {
+                state.sftp.has_focus = false;
+            }
+        }
+    }
+
+    // Reserve footer space synchronously via bottom-up layout so the file list never shifts.
     let area_rect = ui.available_rect_before_wrap();
+    let focused_entry_fallback = state
+        .sftp
+        .focused_entry
+        .as_deref()
+        .and_then(|name| entries.iter().find(|e| e.name != ".." && e.name == name))
+        .cloned();
     ui.scope_builder(
         egui::UiBuilder::new()
             .max_rect(area_rect)
             .layout(egui::Layout::bottom_up(egui::Align::LEFT)),
         |ui| {
+            // Non-invasive 1-line details footer (will reflect the last frame's hovered entry or focused entry).
+            let footer_target_id = egui::Id::NULL.with(("sftp_footer_hover", sid));
+            let prev_hover: Option<ams_core::SftpEntry> =
+                ui.data(|d| d.get_temp::<Option<ams_core::SftpEntry>>(footer_target_id)).flatten();
+            let detail_entry = prev_hover.or(focused_entry_fallback);
+            let footer_text = detail_entry
+                .as_ref()
+                .map(format_entry_footer)
+                .unwrap_or_else(|| "↑↓ navigate · Enter open · F2 rename · Del delete".to_string());
+            let (footer_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
+            ui.painter().rect_filled(footer_rect, CornerRadius::same(6), theme.bg_panel);
+            ui.painter().rect_stroke(footer_rect, CornerRadius::same(6), Stroke::new(1.0, theme.border), StrokeKind::Inside);
+            paint_text_left(
+                ui.painter(),
+                footer_rect.left() + 8.0,
+                footer_rect.center().y,
+                (footer_rect.width() - 16.0).max(20.0),
+                &footer_text,
+                FontId::monospace(10.5),
+                theme.fg_muted,
+            );
+            ui.add_space(3.0);
             if let Some((items, cut)) = state.sftp.clipboard.clone() {
                 bar(ui, neutral(theme), |ui| {
                     ui.horizontal_wrapped(|ui| {
@@ -2209,10 +2571,18 @@ fn render_sftp_tab(
                                     ui.label(RichText::new("No files match this filter.").size(11.5).color(theme.fg_muted));
                                 }
                                 let mods = ui.input(|i| i.modifiers);
+                                let scroll_to_focused = state.sftp.scroll_to_focused;
                                 for entry in visible {
-                                    let (row_id, rect) = ui.allocate_space(Vec2::new(ui.available_width(), FILE_ROW_HEIGHT));
+                                    let (row_id, rect) = ui.allocate_space(Vec2::new(ui.available_width(), row_height));
                                     if entry.name != ".." {
                                         row_rects.push((entry.path.clone(), rect));
+                                    }
+                                    let is_focused_row = state.sftp.has_focus
+                                        && entry.name != ".."
+                                        && state.sftp.focused_entry.as_deref() == Some(entry.name.as_str());
+                                    if is_focused_row && scroll_to_focused {
+                                        ui.scroll_to_rect(rect, Some(egui::Align::Center));
+                                        state.sftp.scroll_to_focused = false;
                                     }
                                     // Rows scrolled out of view cost nothing: big folders stay smooth.
                                     if !ui.is_rect_visible(rect) {
@@ -2221,14 +2591,12 @@ fn render_sftp_tab(
                                     let response = ui.interact(rect, row_id, Sense::click_and_drag());
                                     let dragging_any = ui.input(|i| i.pointer.any_down());
                                     let response = response.on_hover_cursor(CursorIcon::PointingHand);
-                                    let response = if dragging_any {
-                                        response
-                                    } else {
-                                        response.on_hover_ui(|ui| entry_card(ui, entry, theme))
-                                    };
                                     // `contains_pointer`, not `hovered`: the row's own buttons sit on top and would steal
                                     // hover, making them vanish as soon as the pointer reaches them.
                                     let row_hovered = response.contains_pointer();
+                                    if row_hovered && entry.name != ".." {
+                                        hovered_entry = Some(entry.clone());
+                                    }
                                     let is_selected = state.sftp.selected.contains(&entry.path);
                                     let rr = CornerRadius::same(8);
                                     let drop_target = entry.is_dir
@@ -2245,6 +2613,14 @@ fn render_sftp_tab(
                                         );
                                     } else if row_hovered {
                                         ui.painter().rect_filled(rect, rr, theme.bg_hover);
+                                    }
+                                    if is_focused_row {
+                                        ui.painter().rect_stroke(
+                                            rect,
+                                            rr,
+                                            Stroke::new(1.0, theme.accent.gamma_multiply(0.65)),
+                                            StrokeKind::Inside,
+                                        );
                                     }
                                     let (icon, tint) = file_style(&entry.name, entry.is_dir, theme);
                                     let icon_left = if in_select_mode { 28.0 } else { 8.0 };
@@ -2289,12 +2665,12 @@ fn render_sftp_tab(
                                     let reserved_right = ROW_TRIGGER_SIZE * 2.0 + 6.0;
                                     let size_right = rect.right() - reserved_right;
                                     if !entry.is_dir {
-                                        paint_text_right(ui.painter(), size_right, rect.center().y, 52.0, &format_bytes(entry.size), FontId::monospace(10.0), theme.fg_muted);
+                                        paint_text_right(ui.painter(), size_right, rect.center().y, 58.0, &format_bytes(entry.size), FontId::monospace(11.0), theme.fg_muted);
                                     }
-                                    let mut name_right = size_right - 56.0;
+                                    let mut name_right = size_right - 60.0;
                                     if show_date && let Some(m) = entry.modified_unix {
-                                        paint_text_right(ui.painter(), size_right - 66.0, rect.center().y, 100.0, &fmt_modified(m), FontId::monospace(10.0), theme.fg_muted);
-                                        name_right = size_right - 66.0 - 104.0;
+                                        paint_text_right(ui.painter(), size_right - 66.0, rect.center().y, 110.0, &fmt_modified(m), FontId::monospace(11.0), theme.fg_muted);
+                                        name_right = size_right - 66.0 - 114.0;
                                     }
                                     let name_x = icon_rect.right() + 5.0;
                                     let name_color = if entry.is_dir {
@@ -2304,7 +2680,7 @@ fn render_sftp_tab(
                                         let base = mix(theme.fg_primary, tint, 0.3);
                                         if hidden { base.gamma_multiply(0.8) } else { base }
                                     };
-                                    paint_text_left(ui.painter(), name_x, rect.center().y, (name_right - name_x).max(20.0), &entry.name, FontId::proportional(12.0), name_color);
+                                    paint_text_left(ui.painter(), name_x, rect.center().y, (name_right - name_x).max(20.0), &entry.name, name_font.clone(), name_color);
 
                                     if row_hovered && !is_parent && !dragging_any {
                                         paint_compact_trigger(ui, atlas, dl_rect, PixelIcon::Download, 12.0, dl_hovered, theme);
@@ -2350,9 +2726,13 @@ fn render_sftp_tab(
                                             op: SftpOp::Download { items: vec![(entry.path.clone(), entry.name.clone(), entry.is_dir)] },
                                         });
                                     } else if cb_clicked {
+                                        state.sftp.has_focus = true;
+                                        state.sftp.focused_entry = Some(entry.name.clone());
                                         let shift = ui.input(|i| i.modifiers.shift);
                                         select_click(&mut state.sftp.selected, &mut state.sftp.sel_anchor, &order, &entry.path, !shift, shift);
                                     } else if response.double_clicked() {
+                                        state.sftp.has_focus = true;
+                                        state.sftp.focused_entry = Some(entry.name.clone());
                                         state.sftp.selected.clear();
                                         state.sftp.sel_anchor = None;
                                         state.sftp.select_mode = false;
@@ -2370,9 +2750,15 @@ fn render_sftp_tab(
                                         && let (ctrl, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift))
                                         && (ctrl || shift || in_select_mode)
                                     {
+                                        state.sftp.has_focus = true;
+                                        state.sftp.focused_entry = Some(entry.name.clone());
                                         state.sftp.select_mode = true;
                                         select_click(&mut state.sftp.selected, &mut state.sftp.sel_anchor, &order, &entry.path, !shift, shift);
                                     } else if response.clicked() {
+                                        state.sftp.has_focus = true;
+                                        if !is_parent {
+                                            state.sftp.focused_entry = Some(entry.name.clone());
+                                        }
                                         state.sftp.selected.clear();
                                         state.sftp.sel_anchor = None;
                                         state.sftp.select_mode = false;
@@ -2432,6 +2818,7 @@ fn render_sftp_tab(
                                 // Empty space under the rows: click to exit selection, right-click for folder actions.
                                 let rest = ui.allocate_exact_size(Vec2::new(ui.available_width(), ui.available_height().max(24.0)), Sense::click());
                                 if rest.1.clicked() {
+                                    state.sftp.has_focus = true;
                                     state.sftp.selected.clear();
                                     state.sftp.sel_anchor = None;
                                     state.sftp.select_mode = false;
@@ -2446,6 +2833,10 @@ fn render_sftp_tab(
         },
     );
 
+    ui.data_mut(|d| {
+        let key = egui::Id::NULL.with(("sftp_footer_hover", sid));
+        d.insert_temp(key, hovered_entry);
+    });
     state.sftp.entries = entries;
     if let Some(p) = ghost {
         let n = egui::DragAndDrop::payload::<Vec<String>>(ui.ctx()).map(|v| v.len()).unwrap_or(0);
@@ -2542,13 +2933,26 @@ fn alpha_c(c: Color32, a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
 }
 
-/// Hover card: name and path on top, then one bordered row per fact.
-fn entry_card(ui: &mut Ui, e: &ams_core::SftpEntry, theme: &AppTheme) {
-    ui.set_max_width(340.0);
-    ui.label(RichText::new(&e.name).strong().size(12.5).color(theme.fg_primary));
-    ui.label(RichText::new(&e.path).size(10.5).color(theme.fg_muted));
-    ui.add_space(5.0);
-    facts_table(ui, &entry_facts(e), 22.0, theme);
+fn format_entry_footer(e: &ams_core::SftpEntry) -> String {
+    let mut parts = Vec::new();
+    let kind = if e.is_symlink {
+        "Link".to_string()
+    } else if e.is_dir {
+        "Folder".to_string()
+    } else {
+        format_bytes(e.size)
+    };
+    parts.push(kind);
+    if let Some(p) = e.permissions {
+        parts.push(format!("{} ({:04o})", perm_string(p, e.is_dir, e.is_symlink), p & 0o7777));
+    }
+    if let Some(m) = e.modified_unix {
+        let s = fmt_modified(m);
+        if !s.is_empty() {
+            parts.push(s);
+        }
+    }
+    parts.join("  ·  ")
 }
 
 /// `label | value` rows, each with its own divider and the whole table inside a border.

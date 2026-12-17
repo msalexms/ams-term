@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 mod sftp_ops;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,17 +12,19 @@ use egui::{Color32, CornerRadius, FontId, Pos2, Rect, RichText, Stroke, Vec2};
 use tokio::sync::mpsc;
 
 use crate::actions::{
-    WindowMove,
-    AppAction, SessionEditorState, SidebarTab, SnippetEditorState,
-    WizardProtocol,
+    AppAction, PendingHostKey, RemoteSearchHit, RemoteSearchMode, SessionEditorState, SidebarTab,
+    SnippetEditorState, SnippetPromptState, WindowMove, WizardProtocol,
 };
-use crate::editor::{EditorState, prepare_save, render_editor, MAX_EDIT_BYTES};
+use crate::editor::{
+    EditorState, MAX_EDIT_BYTES, MAX_IMAGE_BYTES, is_image_filename, paint_right_edge_fade,
+    prepare_save, render_editor,
+};
 use crate::fonts::install_fonts;
 use crate::home::{icon_for_shell_type, render_home_dashboard};
 use crate::modals::{
     CommandPaletteState, SearchOverlayState, SettingsModalState, render_command_palette,
-    render_search_overlay, render_session_editor_modal, render_settings_modal,
-    render_snippet_editor_modal,
+    render_host_key_modal, render_search_overlay, render_session_editor_modal,
+    render_settings_modal, render_snippet_editor_modal, render_snippet_prompt_modal,
 };
 use crate::pixel_icons::{PixelIcon, PixelIconAtlas};
 use crate::sidebar::{SidebarState, render_sftp_island, render_sidebar_drawer};
@@ -66,6 +68,7 @@ pub enum BgMessage {
         stamp: Option<(u64, u64)>,
         tail_of: Option<u64>,
         win_start: u64,
+        goto_line: Option<usize>,
     },
     /// A local file was read off-thread and is ready to open in the editor.
     EditorLocalLoaded {
@@ -73,6 +76,17 @@ pub enum BgMessage {
         file_name: String,
         bytes: Vec<u8>,
         stamp: Option<(u64, u64)>,
+        goto_line: Option<usize>,
+    },
+    /// A local or remote image was decoded off-thread and is ready for Quick Look.
+    EditorImageLoaded {
+        session_id: SessionId,
+        path: String,
+        file_name: String,
+        size_bytes: usize,
+        rgba: Vec<u8>,
+        width: u32,
+        height: u32,
     },
     TransferFinished(u64),
     EditorSaved {
@@ -132,6 +146,36 @@ pub enum BgMessage {
         error: String,
     },
     TunnelStarted(TunnelInfo),
+    HostKeyPrompt(PendingHostKey),
+    RemoteSearchFinished {
+        session_id: SessionId,
+        request_id: u64,
+        query: String,
+        results: Result<Vec<RemoteSearchHit>, String>,
+    },
+    TelemetrySample {
+        session_id: SessionId,
+        sample: Result<Option<ServerTelemetry>, String>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct ServerTelemetry {
+    pub load_1m: f32,
+    pub mem_pct: u8,
+    pub mem_used_mb: u64,
+    pub mem_total_mb: u64,
+    pub disk_pct: u8,
+    pub uptime_secs: u64,
+    pub updated: Instant,
+}
+
+#[derive(Default)]
+struct TelemetryState {
+    samples: HashMap<SessionId, ServerTelemetry>,
+    in_flight: HashSet<SessionId>,
+    last_poll: HashMap<SessionId, Instant>,
+    unsupported: HashSet<SessionId>,
 }
 
 /// Progress of one background file operation; the worker updates the atomics.
@@ -140,6 +184,7 @@ struct Transfer {
     label: String,
     done: ams_core::Progress,
     total: ams_core::Progress,
+    cancel: ams_core::CancelFlag,
     started: Instant,
 }
 
@@ -281,7 +326,7 @@ struct IslandDrag {
 
 /// Height of the title row (icon, title, subtitle) that doubles as a drag handle. Everything
 /// below it — path bars, filters, lists — must never start a drag.
-const ISLAND_HEADER_H: f32 = 34.0;
+const ISLAND_HEADER_H: f32 = 26.0;
 /// Width reserved on the right side of an island's title row for its collapse/close button,
 /// kept completely outside the drag handle so clicking it never starts a panel drag.
 const ISLAND_HEADER_ACTION_W: f32 = 44.0;
@@ -399,6 +444,9 @@ pub struct AmsTermApp {
     multi_exec: bool,
     session_editor: Option<SessionEditorState>,
     snippet_editor: Option<SnippetEditorState>,
+    snippet_prompt: Option<SnippetPromptState>,
+    host_key_queue: VecDeque<PendingHostKey>,
+    telemetry: TelemetryState,
     command_palette: CommandPaletteState,
     settings_modal: SettingsModalState,
     guide: Option<crate::welcome::GuideState>,
@@ -463,6 +511,27 @@ impl AmsTermApp {
         let shells = manager.detect_shells();
         let (bg_tx, bg_rx) = mpsc::unbounded_channel();
 
+        let hk_tx = bg_tx.clone();
+        let hk_ctx = cc.egui_ctx.clone();
+        ams_ssh::set_host_key_verifier(Arc::new(move |prompt: ams_ssh::HostKeyPrompt| {
+            let tx = hk_tx.clone();
+            let ctx = hk_ctx.clone();
+            Box::pin(async move {
+                let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                if tx
+                    .send(BgMessage::HostKeyPrompt(PendingHostKey {
+                        prompt,
+                        reply: reply_tx,
+                    }))
+                    .is_err()
+                {
+                    return false;
+                }
+                ctx.request_repaint();
+                reply_rx.await.unwrap_or(false)
+            })
+        }));
+
         let mut app = Self {
             manager,
             runtime,
@@ -496,6 +565,9 @@ impl AmsTermApp {
             multi_exec: false,
             session_editor: None,
             snippet_editor: None,
+            snippet_prompt: None,
+            host_key_queue: VecDeque::new(),
+            telemetry: TelemetryState::default(),
             command_palette: CommandPaletteState::default(),
             settings_modal: SettingsModalState::default(),
             guide: None,
@@ -1042,6 +1114,7 @@ impl AmsTermApp {
                     stamp,
                     tail_of,
                     win_start,
+                    goto_line,
                 } => {
                     self.sidebar.sftp.loading = false;
                     let origin = self.session_origin(&session_id);
@@ -1064,10 +1137,18 @@ impl AmsTermApp {
                             self.editor_ensure_line_base(id, &c);
                         }
                     }
-                    if self.editor.docs.len() > before
-                        && let Some(id) = self.editor.docs.last().map(|d| d.id)
+                    if let Some(id) = self
+                        .editor
+                        .docs
+                        .iter()
+                        .find(|d| d.session_id == sid && d.path == path)
+                        .map(|d| d.id)
                     {
-                        self.restore_position(id);
+                        if let Some(line) = goto_line {
+                            self.editor.goto_line(id, line);
+                        } else if self.editor.docs.len() > before {
+                            self.restore_position(id);
+                        }
                     }
                 }
                 BgMessage::EditorLocalLoaded {
@@ -1075,9 +1156,11 @@ impl AmsTermApp {
                     file_name,
                     bytes,
                     stamp,
+                    goto_line,
                 } => {
                     self.show_home = false;
                     let before = self.editor.docs.len();
+                    let path_cmp = path.clone();
                     if let Some(note) = self.editor.open_remote(
                         String::new(),
                         ("This PC".to_string(), String::new()),
@@ -1088,11 +1171,49 @@ impl AmsTermApp {
                     ) {
                         self.set_toast(note);
                     }
-                    if self.editor.docs.len() > before
-                        && let Some(id) = self.editor.docs.last().map(|d| d.id)
+                    if let Some(id) = self
+                        .editor
+                        .docs
+                        .iter()
+                        .find(|d| d.session_id.is_empty() && d.path == path_cmp)
+                        .map(|d| d.id)
                     {
-                        self.restore_position(id);
+                        if let Some(line) = goto_line {
+                            self.editor.goto_line(id, line);
+                        } else if self.editor.docs.len() > before {
+                            self.restore_position(id);
+                        }
                     }
+                    if let Some(c) = self.egui_ctx.clone() {
+                        c.request_repaint();
+                    }
+                }
+                BgMessage::EditorImageLoaded {
+                    session_id,
+                    path,
+                    file_name,
+                    size_bytes,
+                    rgba,
+                    width,
+                    height,
+                } => {
+                    self.sidebar.sftp.loading = false;
+                    self.show_home = false;
+                    let origin = if session_id.is_empty() {
+                        ("This PC".to_string(), String::new())
+                    } else {
+                        self.session_origin(&session_id)
+                    };
+                    self.editor.open_image(
+                        session_id,
+                        origin,
+                        path,
+                        file_name,
+                        size_bytes,
+                        rgba,
+                        width,
+                        height,
+                    );
                     if let Some(c) = self.egui_ctx.clone() {
                         c.request_repaint();
                     }
@@ -1187,6 +1308,45 @@ impl AmsTermApp {
                         info.local_bind, info.local_port, info.remote_host, info.remote_port
                     ));
                 }
+                BgMessage::HostKeyPrompt(pending) => {
+                    self.sidebar.sftp.has_focus = false;
+                    self.host_key_queue.push_back(pending);
+                }
+                BgMessage::RemoteSearchFinished {
+                    session_id,
+                    request_id,
+                    query,
+                    results,
+                } => {
+                    if self.sidebar.sftp.bound_session_id.as_deref() == Some(session_id.as_str())
+                        && self.sidebar.sftp.remote_search.request_id == request_id
+                        && self.sidebar.sftp.remote_search.query.trim() == query.trim()
+                    {
+                        self.sidebar.sftp.remote_search.searching = false;
+                        match results {
+                            Ok(hits) => {
+                                self.sidebar.sftp.remote_search.error = None;
+                                self.sidebar.sftp.remote_search.results = hits;
+                            }
+                            Err(e) => {
+                                self.sidebar.sftp.remote_search.results.clear();
+                                self.sidebar.sftp.remote_search.error = Some(e);
+                            }
+                        }
+                    }
+                }
+                BgMessage::TelemetrySample { session_id, sample } => {
+                    self.telemetry.in_flight.remove(&session_id);
+                    match sample {
+                        Ok(Some(s)) => {
+                            self.telemetry.samples.insert(session_id, s);
+                        }
+                        Ok(None) => {
+                            self.telemetry.unsupported.insert(session_id);
+                        }
+                        Err(_) => {}
+                    }
+                }
             }
         }
     }
@@ -1279,7 +1439,6 @@ impl AmsTermApp {
         egui::Area::new(egui::Id::NULL.with("ams_transfers"))
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-20.0, -72.0))
-            .interactable(false)
             .show(ctx, |ui| {
                 egui::Frame::new()
                     .fill(theme.bg_surface)
@@ -1300,21 +1459,98 @@ impl AmsTermApp {
                             }
                             let done = t.done.load(Ordering::Relaxed);
                             let total = t.total.load(Ordering::Relaxed);
-                            ui.label(
-                                egui::RichText::new(&t.label)
-                                    .size(12.0)
-                                    .color(theme.fg_primary),
-                            );
+                            let cancelling = t.cancel.load(Ordering::Relaxed);
+                            ui.horizontal(|ui| {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let (x_rect, x_resp) = ui.allocate_exact_size(
+                                            Vec2::splat(16.0),
+                                            if cancelling {
+                                                egui::Sense::hover()
+                                            } else {
+                                                egui::Sense::click()
+                                            },
+                                        );
+                                        if x_resp.hovered() && !cancelling {
+                                            ui.ctx()
+                                                .set_cursor_icon(egui::CursorIcon::PointingHand);
+                                            ui.painter().rect_filled(
+                                                x_rect,
+                                                CornerRadius::same(4),
+                                                theme.bg_hover,
+                                            );
+                                        }
+                                        self.atlas.paint_colored(
+                                            ui.painter(),
+                                            PixelIcon::Close,
+                                            x_rect.shrink(3.0),
+                                            if cancelling {
+                                                theme.fg_muted
+                                            } else if x_resp.hovered() {
+                                                theme.status_err
+                                            } else {
+                                                theme.fg_muted
+                                            },
+                                        );
+                                        if x_resp
+                                            .on_hover_text(if cancelling {
+                                                "Cancelling…"
+                                            } else {
+                                                "Cancel transfer"
+                                            })
+                                            .clicked()
+                                            && !cancelling
+                                        {
+                                            t.cancel.store(true, Ordering::Relaxed);
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&t.label)
+                                                            .size(12.0)
+                                                            .color(theme.fg_primary),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                            });
                             ui.add_space(4.0);
-                            let (frac, detail) = if total > 0 {
+                            let (frac, detail) = if cancelling {
+                                (
+                                    if total > 0 {
+                                        (done as f32 / total as f32).clamp(0.0, 1.0)
+                                    } else {
+                                        0.0
+                                    },
+                                    "Cancelling…".to_string(),
+                                )
+                            } else if total > 0 {
                                 let secs = t.started.elapsed().as_secs_f64().max(0.001);
+                                let speed = mb(done) / secs;
+                                let eta = if done > 0 && done < total && secs >= 0.3 {
+                                    let rate = done as f64 / secs;
+                                    if rate > 1.0 {
+                                        let rem_secs = ((total - done) as f64 / rate).round() as u64;
+                                        format!("  ·  ETA {}", format_eta(rem_secs))
+                                    } else {
+                                        String::new()
+                                    }
+                                } else {
+                                    String::new()
+                                };
                                 (
                                     (done as f32 / total as f32).clamp(0.0, 1.0),
                                     format!(
-                                        "{:.1} / {:.1} MB  ·  {:.1} MB/s",
+                                        "{:.1} / {:.1} MB  ·  {:.1} MB/s{eta}",
                                         mb(done),
                                         mb(total),
-                                        mb(done) / secs
+                                        speed
                                     ),
                                 )
                             } else {
@@ -1357,19 +1593,24 @@ impl AmsTermApp {
             });
     }
 
-    fn begin_transfer(&mut self, label: String) -> (u64, ams_core::Progress, ams_core::Progress) {
+    fn begin_transfer(
+        &mut self,
+        label: String,
+    ) -> (u64, ams_core::Progress, ams_core::Progress, ams_core::CancelFlag) {
         let id = self.next_transfer_id;
         self.next_transfer_id += 1;
         let done: ams_core::Progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let total: ams_core::Progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let cancel: ams_core::CancelFlag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.transfers.push(Transfer {
             id,
             label,
             done: done.clone(),
             total: total.clone(),
+            cancel: cancel.clone(),
             started: Instant::now(),
         });
-        (id, done, total)
+        (id, done, total, cancel)
     }
 
     /// Saves a document; unless `force`, refuses (with a banner) if the file changed since we read it.
@@ -1709,7 +1950,7 @@ impl AmsTermApp {
             d.saving = true;
         }
         // Slow saves (big files, slow links) show a "Saving…" card with a moving bar.
-        let (tid, _, _) = self.begin_transfer(format!("Saving {path}"));
+        let (tid, _, _, _) = self.begin_transfer(format!("Saving {path}"));
         let tx = self.bg_tx.clone();
         let ctx2 = ctx.clone();
         self.runtime.spawn(async move {
@@ -1839,7 +2080,7 @@ impl AmsTermApp {
                 }
             }
         };
-        let (tid, done, total) = self.begin_transfer(format!("Filtering {path}"));
+        let (tid, done, total, cancel) = self.begin_transfer(format!("Filtering {path}"));
         let tx = self.bg_tx.clone();
         let ctx2 = ctx.clone();
         self.runtime.spawn(async move {
@@ -1853,6 +2094,9 @@ impl AmsTermApp {
                 let mut filter = crate::filesearch::LineFilter::new(&query, !case_sensitive, CAP);
                 let mut off = 0u64;
                 while off < size && !filter.capped {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(ams_core::CANCELLED_MSG.to_string());
+                    }
                     let len = crate::filesearch::CHUNK.min(size - off) as usize;
                     let chunk = match &sftp {
                         Some(f) => f.read_range(&path, off, len, None).await.map_err(|e| e.to_string())?,
@@ -1880,6 +2124,7 @@ impl AmsTermApp {
             let _ = tx.send(match result {
                 Ok((_, 0, _)) => BgMessage::InfoToast(format!("No lines contain “{query}”")),
                 Ok((text, n, capped)) => BgMessage::EditorFiltered { name: format!("{name} ({n}{})", if capped { "+" } else { "" }), text, capped },
+                Err(e) if e == ams_core::CANCELLED_MSG => BgMessage::InfoToast("Filter cancelled".to_string()),
                 Err(e) => BgMessage::ErrorToast(format!("Filter failed: {e}")),
             });
             ctx2.request_repaint();
@@ -1974,7 +2219,7 @@ impl AmsTermApp {
                 }
             }
         };
-        let (tid, done, total) = self.begin_transfer(format!("Searching {path}"));
+        let (tid, done, total, cancel) = self.begin_transfer(format!("Searching {path}"));
         let tx = self.bg_tx.clone();
         let ctx2 = ctx.clone();
         self.runtime.spawn(async move {
@@ -1989,6 +2234,9 @@ impl AmsTermApp {
                 let n = needle.len() as u64;
                 let mut scanned = 0u64;
                 for (a, b) in crate::filesearch::plan(size, from, n, forward, crate::filesearch::CHUNK) {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(ams_core::CANCELLED_MSG.to_string());
+                    }
                     let len = (b - a) as usize;
                     let chunk = match &sftp {
                         Some(f) => f.read_range(&path, a, len, None).await.map_err(|e| e.to_string())?,
@@ -2033,6 +2281,9 @@ impl AmsTermApp {
                 }
                 Ok(None) => {
                     let _ = tx.send(BgMessage::InfoToast(format!("\"{query}\" is not in the file")));
+                }
+                Err(e) if e == ams_core::CANCELLED_MSG => {
+                    let _ = tx.send(BgMessage::InfoToast("Search cancelled".to_string()));
                 }
                 Err(e) => {
                     let _ = tx.send(BgMessage::ErrorToast(format!("Search failed: {e}")));
@@ -2106,7 +2357,7 @@ impl AmsTermApp {
         let ctx2 = ctx.clone();
         let progress = user.then(|| self.begin_transfer(format!("Reloading {path}")));
         let (tid, done, total) = match progress {
-            Some((id, d, t)) => (Some(id), Some(d), Some(t)),
+            Some((id, d, t, _)) => (Some(id), Some(d), Some(t)),
             None => (None, None, None),
         };
         self.runtime.spawn(async move {
@@ -2225,6 +2476,10 @@ impl AmsTermApp {
         self.known_sessions.retain(|k| live_ids.contains(k));
         self.seen_seq.retain(|k, _| live_ids.contains(k));
         self.pane_views.retain(|k, _| live_ids.contains(k));
+        self.telemetry.samples.retain(|k, _| live_ids.contains(k));
+        self.telemetry.last_poll.retain(|k, _| live_ids.contains(k));
+        self.telemetry.in_flight.retain(|k| live_ids.contains(k));
+        self.telemetry.unsupported.retain(|k| live_ids.contains(k));
     }
 
     /// Watches every session for two things: a long command finishing while you are elsewhere,
@@ -2371,15 +2626,48 @@ impl AmsTermApp {
         let path = path.to_string();
         let tx = self.bg_tx.clone();
         let ctx = self.egui_ctx.clone();
+        let is_img = is_image_filename(&name);
         self.runtime.spawn(async move {
             // Metadata is read once, off the UI thread; the size/binary checks run here too.
+            let limit = if is_img { MAX_IMAGE_BYTES } else { MAX_EDIT_BYTES };
             match tokio::fs::metadata(&path).await {
-                Ok(m) if m.len() as usize > MAX_EDIT_BYTES => {
-                    let _ = tx.send(BgMessage::ErrorToast(format!("{name} is too large to edit")));
+                Ok(m) if m.len() as usize > limit => {
+                    let _ = tx.send(BgMessage::ErrorToast(format!("{name} is too large to open")));
                 }
                 Ok(m) => {
                     let local_stamp = meta_stamp(&m);
                     match tokio::fs::read(&path).await {
+                        Ok(bytes) if is_img => {
+                            let size_bytes = bytes.len();
+                            let decoded =
+                                tokio::task::spawn_blocking(move || decode_image_rgba(&bytes)).await;
+                            match decoded {
+                                Ok(Ok((rgba, width, height))) => {
+                                    let _ = tx.send(BgMessage::EditorImageLoaded {
+                                        session_id: String::new(),
+                                        path,
+                                        file_name: name,
+                                        size_bytes,
+                                        rgba,
+                                        width,
+                                        height,
+                                    });
+                                    if let Some(c) = ctx {
+                                        c.request_repaint();
+                                    }
+                                }
+                                Ok(Err(e)) => {
+                                    let _ = tx.send(BgMessage::ErrorToast(format!(
+                                        "Cannot decode {name}: {e}"
+                                    )));
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(BgMessage::ErrorToast(format!(
+                                        "Cannot decode {name}: {e}"
+                                    )));
+                                }
+                            }
+                        }
                         Ok(bytes) if bytes.iter().take(8192).any(|b| *b == 0) => {
                             let _ = tx.send(BgMessage::ErrorToast(format!("{name} looks binary")));
                         }
@@ -2389,6 +2677,7 @@ impl AmsTermApp {
                                 file_name: name,
                                 bytes,
                                 stamp: local_stamp,
+                                goto_line: None,
                             });
                             if let Some(c) = ctx {
                                 c.request_repaint();
@@ -2403,6 +2692,188 @@ impl AmsTermApp {
                     let _ = tx.send(BgMessage::ErrorToast(format!("Cannot open {name}: {e}")));
                 }
             }
+        });
+    }
+
+    fn spawn_open_remote_file(
+        &mut self,
+        ctx: &egui::Context,
+        session_id: SessionId,
+        remote_path: String,
+        file_name: String,
+        goto_line: Option<usize>,
+    ) {
+        self.sidebar.sftp.has_focus = false;
+        if let Some(idx) = self
+            .editor
+            .docs
+            .iter()
+            .position(|d| d.session_id == session_id && d.path == remote_path)
+        {
+            self.editor.active = idx;
+            self.editor.visible = true;
+            self.show_home = false;
+            if let Some(line) = goto_line {
+                let doc_id = self.editor.docs[idx].id;
+                self.editor.goto_line(doc_id, line);
+            }
+            return;
+        }
+        let Some(sess) = self.manager.get_session(&session_id) else {
+            return;
+        };
+        let Some(sftp) = sess.sftp() else { return };
+        let (tid, done, total, cancel) = self.begin_transfer(format!("Opening {file_name}"));
+        let tx = self.bg_tx.clone();
+        let ctx2 = ctx.clone();
+        let is_img = is_image_filename(&file_name);
+        self.runtime.spawn(async move {
+            use std::sync::atomic::Ordering;
+            if is_img {
+                let outcome: Result<(usize, Vec<u8>, u32, u32), String> = async {
+                    let st = sftp.stat(&remote_path).await.map_err(|e| e.to_string())?;
+                    if st.size as usize > MAX_IMAGE_BYTES {
+                        return Err(format!("{file_name} is too large to preview"));
+                    }
+                    total.store(st.size, Ordering::Relaxed);
+                    let bytes = sftp
+                        .read_range(&remote_path, 0, st.size as usize, Some(done))
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(ams_core::CANCELLED_MSG.to_string());
+                    }
+                    let size_bytes = bytes.len();
+                    let (rgba, width, height) =
+                        tokio::task::spawn_blocking(move || decode_image_rgba(&bytes))
+                            .await
+                            .map_err(|e| e.to_string())??;
+                    Ok((size_bytes, rgba, width, height))
+                }
+                .await;
+                match outcome {
+                    Ok((size_bytes, rgba, width, height)) => {
+                        let _ = tx.send(BgMessage::EditorImageLoaded {
+                            session_id,
+                            path: remote_path,
+                            file_name,
+                            size_bytes,
+                            rgba,
+                            width,
+                            height,
+                        });
+                    }
+                    Err(e) if e == ams_core::CANCELLED_MSG => {
+                        let _ = tx.send(BgMessage::InfoToast("Open cancelled".to_string()));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(BgMessage::ErrorToast(e));
+                    }
+                }
+            } else {
+                let outcome =
+                    fetch_for_editor(Some(&sftp), &remote_path, Some(done), Some(total), None)
+                        .await
+                        .and_then(|f| {
+                            if cancel.load(Ordering::Relaxed) {
+                                Err(ams_core::CANCELLED_MSG.to_string())
+                            } else if f.bytes.iter().take(8192).any(|b| *b == 0) {
+                                Err(format!("{file_name} looks binary — download it instead"))
+                            } else {
+                                Ok(f)
+                            }
+                        });
+                match outcome {
+                    Ok(f) => {
+                        let _ = tx.send(BgMessage::EditorLoaded {
+                            session_id,
+                            remote_path,
+                            file_name,
+                            bytes: f.bytes,
+                            stamp: f.stamp,
+                            tail_of: f.tail_of,
+                            win_start: f.win_start,
+                            goto_line,
+                        });
+                    }
+                    Err(e) if e == ams_core::CANCELLED_MSG => {
+                        let _ = tx.send(BgMessage::InfoToast("Open cancelled".to_string()));
+                    }
+                    Err(error) => {
+                        let _ = tx.send(BgMessage::ErrorToast(error));
+                    }
+                }
+            }
+            let _ = tx.send(BgMessage::TransferFinished(tid));
+            ctx2.request_repaint();
+        });
+    }
+
+    fn send_snippet_bytes(&mut self, command: String, send_enter: bool, broadcast: bool) {
+        if self.tabs.is_empty() || self.show_home {
+            self.set_error_toast("Open a terminal tab first");
+            return;
+        }
+        let mut targets = Vec::new();
+        let tab_idx = self.active_tab_idx.min(self.tabs.len() - 1);
+        if broadcast || self.multi_exec {
+            self.tabs[tab_idx].root.collect_session_ids(&mut targets);
+        } else if let Some(sid) = self.tabs[tab_idx].active_session_id() {
+            targets.push(sid);
+        }
+        let payload = if send_enter {
+            format!("{command}\r")
+        } else {
+            command
+        };
+        for sid in targets {
+            if let Some(sess) = self.manager.get_session(&sid) {
+                let bytes = payload.as_bytes().to_vec();
+                self.runtime.spawn(async move {
+                    let _ = sess.send_bytes(&bytes).await;
+                });
+            }
+        }
+    }
+
+    fn poll_active_telemetry(&mut self, ctx: &egui::Context) {
+        let settings = self.manager.settings();
+        if !settings.ssh_telemetry || self.show_home {
+            return;
+        }
+        let Some(sid) = self.active_session_id() else {
+            return;
+        };
+        if self.telemetry.in_flight.contains(&sid) || self.telemetry.unsupported.contains(&sid) {
+            return;
+        }
+        if let Some(last) = self.telemetry.last_poll.get(&sid)
+            && last.elapsed() < Duration::from_secs(5)
+        {
+            return;
+        }
+        let Some(sess) = self.manager.get_session(&sid) else {
+            return;
+        };
+        if !matches!(sess.kind, ams_core::SessionKind::Ssh { .. })
+            || !matches!(sess.status(), ams_core::SessionStatus::Connected)
+        {
+            return;
+        }
+        self.telemetry.in_flight.insert(sid.clone());
+        self.telemetry.last_poll.insert(sid.clone(), Instant::now());
+        let tx = self.bg_tx.clone();
+        let ctx2 = ctx.clone();
+        self.runtime.spawn(async move {
+            let sample = match sess.exec_background(TELEMETRY_CMD, Duration::from_secs(4)).await {
+                Ok(out) => Ok(parse_telemetry(&out)),
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = tx.send(BgMessage::TelemetrySample {
+                session_id: sid,
+                sample,
+            });
+            ctx2.request_repaint();
         });
     }
 
@@ -2453,6 +2924,9 @@ impl AmsTermApp {
                 rows: None,
                 title: None,
                 strict_host_key: None,
+                jump_host: saved.jump_host,
+                jump_resolved: None,
+                agent_forwarding: saved.agent_forwarding,
             };
             self.set_toast(format!("Connecting to {}…", saved.name));
             self.spawn_ssh_request(req, target_pane, true);
@@ -2545,6 +3019,7 @@ impl AmsTermApp {
                     }
                 }
                 AppAction::OpenSessionEditor(existing) => {
+                    self.sidebar.sftp.has_focus = false;
                     self.session_editor = Some(match existing {
                         Some(s) => SessionEditorState::from_saved(&s),
                         None => SessionEditorState::new_ssh(),
@@ -2583,6 +3058,10 @@ impl AmsTermApp {
                         rows: None,
                         title: None,
                         strict_host_key: None,
+                        jump_host: (!ed.jump_host.trim().is_empty())
+                            .then(|| ed.jump_host.trim().to_string()),
+                        jump_resolved: None,
+                        agent_forwarding: ed.agent_forwarding,
                     };
                     let manager = self.manager.clone();
                     let tx = self.bg_tx.clone();
@@ -2707,6 +3186,9 @@ impl AmsTermApp {
                             } else {
                                 Some(ed.key_path.trim().to_string())
                             },
+                            jump_host: (!ed.jump_host.trim().is_empty())
+                                .then(|| ed.jump_host.trim().to_string()),
+                            agent_forwarding: ed.agent_forwarding,
                             shell: shell_opt,
                             cwd: if ed.cwd.trim().is_empty() {
                                 None
@@ -2862,52 +3344,78 @@ impl AmsTermApp {
                     remote_path,
                     file_name,
                 } => {
-                    if let Some(idx) = self
-                        .editor
-                        .docs
-                        .iter()
-                        .position(|d| d.session_id == session_id && d.path == remote_path)
-                    {
-                        self.editor.active = idx;
-                        self.editor.visible = true;
+                    self.spawn_open_remote_file(ctx, session_id, remote_path, file_name, None);
+                }
+                AppAction::SftpOpenAtLine {
+                    session_id,
+                    remote_path,
+                    file_name,
+                    line,
+                } => {
+                    self.spawn_open_remote_file(
+                        ctx,
+                        session_id,
+                        remote_path,
+                        file_name,
+                        Some(line),
+                    );
+                }
+                AppAction::SftpRemoteSearch {
+                    session_id,
+                    dir,
+                    query,
+                    mode,
+                } => {
+                    let rid = self.sidebar.sftp.remote_search.request_id.wrapping_add(1);
+                    self.sidebar.sftp.remote_search.request_id = rid;
+                    let q = query.trim().to_string();
+                    if q.is_empty() {
+                        self.sidebar.sftp.remote_search.searching = false;
+                        self.sidebar.sftp.remote_search.error = None;
+                        self.sidebar.sftp.remote_search.results.clear();
                         continue;
                     }
                     let Some(sess) = self.manager.get_session(&session_id) else {
+                        self.sidebar.sftp.remote_search.searching = false;
+                        self.sidebar.sftp.remote_search.error =
+                            Some("SSH session is not available".to_string());
                         continue;
                     };
-                    let Some(sftp) = sess.sftp() else { continue };
-                    let (tid, done, total) = self.begin_transfer(format!("Opening {file_name}"));
+                    self.sidebar.sftp.remote_search.searching = true;
+                    self.sidebar.sftp.remote_search.error = None;
+                    let cmd = build_remote_search_cmd(&dir, &q, mode);
                     let tx = self.bg_tx.clone();
                     let ctx2 = ctx.clone();
                     self.runtime.spawn(async move {
-                        let outcome = fetch_for_editor(Some(&sftp), &remote_path, Some(done), Some(total), None)
-                            .await
-                            .and_then(|f| {
-                                if f.bytes.iter().take(8192).any(|b| *b == 0) {
-                                    Err(format!("{file_name} looks binary — download it instead"))
-                                } else {
-                                    Ok(f)
-                                }
-                            });
-                        match outcome {
-                            Ok(f) => {
-                                let _ = tx.send(BgMessage::EditorLoaded {
-                                    session_id,
-                                    remote_path,
-                                    file_name,
-                                    bytes: f.bytes,
-                                    stamp: f.stamp,
-                                    tail_of: f.tail_of,
-                                    win_start: f.win_start,
-                                });
-                            }
-                            Err(error) => {
-                                let _ = tx.send(BgMessage::ErrorToast(error));
-                            }
-                        }
-                        let _ = tx.send(BgMessage::TransferFinished(tid));
+                        let res = match sess.exec_background(&cmd, Duration::from_secs(12)).await {
+                            Ok(out) => Ok(parse_remote_search_output(&out, &dir, mode)),
+                            Err(e) => Err(e.to_string()),
+                        };
+                        let _ = tx.send(BgMessage::RemoteSearchFinished {
+                            session_id,
+                            request_id: rid,
+                            query: q,
+                            results: res,
+                        });
                         ctx2.request_repaint();
                     });
+                }
+                AppAction::SetExplorerDensity(d) => {
+                    self.manager.update_settings(|s| s.explorer_density = d);
+                }
+                AppAction::AdjustExplorerFontSize(delta) => {
+                    self.manager.update_settings(|s| {
+                        s.explorer_font_size = (s.explorer_font_size + delta).clamp(10.5, 16.0);
+                    });
+                }
+                AppAction::SetExplorerMonoNames(v) => {
+                    self.manager.update_settings(|s| s.explorer_mono_names = v);
+                }
+                AppAction::SetSshTelemetry(v) => {
+                    self.manager.update_settings(|s| s.ssh_telemetry = v);
+                    if !v {
+                        self.telemetry.samples.clear();
+                    }
                 }
                 AppAction::EditorSave(doc_id) => self.editor_save(doc_id, false, ctx),
                 AppAction::EditorSaveForce(doc_id) => {
@@ -2965,6 +3473,7 @@ impl AmsTermApp {
                     }
                 }
                 AppAction::EditorActivate(doc_id) => {
+                    self.sidebar.sftp.has_focus = false;
                     if let Some(idx) = self.editor.docs.iter().position(|d| d.id == doc_id) {
                         self.editor.active = idx;
                         self.editor.visible = true;
@@ -2991,6 +3500,7 @@ impl AmsTermApp {
                     self.editor.visible = false;
                 }
                 AppAction::EditorShow => {
+                    self.sidebar.sftp.has_focus = false;
                     if !self.editor.docs.is_empty() {
                         self.editor.visible = true;
                         self.show_home = false;
@@ -3087,28 +3597,65 @@ impl AmsTermApp {
                         self.set_error_toast("Open a terminal tab first");
                         continue;
                     }
-                    let mut targets = Vec::new();
-                    let tab_idx = self.active_tab_idx.min(self.tabs.len() - 1);
-                    if broadcast || self.multi_exec {
-                        self.tabs[tab_idx].root.collect_session_ids(&mut targets);
-                    } else if let Some(sid) = self.tabs[tab_idx].active_session_id() {
-                        targets.push(sid);
+                    let params = ams_core::extract_snippet_params(&command);
+                    if params.is_empty() {
+                        self.send_snippet_bytes(command, send_enter, broadcast);
+                        continue;
                     }
-                    let payload = if send_enter {
-                        format!("{command}\r")
+                    let active_sid = self.active_session_id();
+                    let active_sess = active_sid
+                        .as_deref()
+                        .and_then(|sid| self.manager.get_session(sid));
+                    let mut values = std::collections::BTreeMap::new();
+                    for p in &params {
+                        let builtin = match p.name.as_str() {
+                            "host" => active_sess
+                                .as_ref()
+                                .and_then(|s| s.ssh_target().map(|(h, _, _)| h.to_string())),
+                            "user" => active_sess
+                                .as_ref()
+                                .and_then(|s| s.ssh_target().map(|(_, _, u)| u.to_string())),
+                            "cwd" => (self.sidebar.sftp.bound_session_id == active_sid
+                                && !self.sidebar.sftp.current_path.is_empty())
+                            .then(|| self.sidebar.sftp.current_path.clone()),
+                            _ => None,
+                        };
+                        let v = builtin
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| p.default_value.clone())
+                            .unwrap_or_default();
+                        values.insert(p.name.clone(), v);
+                    }
+                    let all_builtin_resolved = params.iter().all(|p| {
+                        matches!(p.name.as_str(), "host" | "user" | "cwd")
+                            && values.get(&p.name).is_some_and(|v| !v.is_empty())
+                    });
+                    if all_builtin_resolved {
+                        let rendered = ams_core::render_snippet_template(&command, &values);
+                        self.send_snippet_bytes(rendered, send_enter, broadcast);
                     } else {
-                        command
-                    };
-                    for sid in targets {
-                        if let Some(sess) = self.manager.get_session(&sid) {
-                            let bytes = payload.as_bytes().to_vec();
-                            self.runtime.spawn(async move {
-                                let _ = sess.send_bytes(&bytes).await;
-                            });
-                        }
+                        self.sidebar.sftp.has_focus = false;
+                        self.snippet_prompt = Some(SnippetPromptState {
+                            title: "Run Snippet".to_string(),
+                            template: command,
+                            send_enter,
+                            broadcast,
+                            params,
+                            values,
+                            focus_first: true,
+                        });
                     }
                 }
+                AppAction::RunSnippetResolved {
+                    command,
+                    send_enter,
+                    broadcast,
+                } => {
+                    self.snippet_prompt = None;
+                    self.send_snippet_bytes(command, send_enter, broadcast);
+                }
                 AppAction::OpenSnippetEditor(existing) => {
+                    self.sidebar.sftp.has_focus = false;
                     self.snippet_editor = Some(match existing {
                         Some(s) => SnippetEditorState::from_saved(&s),
                         None => SnippetEditorState::new_empty(),
@@ -3317,6 +3864,9 @@ impl AmsTermApp {
                             rows: None,
                             title: None,
                             strict_host_key: None,
+                            jump_host: None,
+                            jump_resolved: None,
+                            agent_forwarding: false,
                         };
                         self.spawn_ssh_request(req, target, true);
                     }
@@ -3362,6 +3912,9 @@ impl AmsTermApp {
                                     rows: None,
                                     title: None,
                                     strict_host_key: None,
+                                    jump_host: None,
+                                    jump_resolved: None,
+                                    agent_forwarding: false,
                                 };
                                 self.spawn_ssh_request(req, None, true);
                             }
@@ -3629,6 +4182,7 @@ impl AmsTermApp {
                     self.set_toast("Font size 14 pt".to_string());
                 }
                 AppAction::OpenSearchOverlay => {
+                    self.sidebar.sftp.has_focus = false;
                     self.search_overlay.open = true;
                     self.search_overlay.just_opened = true;
                 }
@@ -3650,9 +4204,11 @@ impl AmsTermApp {
                     let _ = std::process::Command::new("explorer.exe").arg(&path).spawn();
                 }
                 AppAction::OpenSettingsModal => {
+                    self.sidebar.sftp.has_focus = false;
                     self.settings_modal.open = true;
                 }
                 AppAction::OpenCommandPalette => {
+                    self.sidebar.sftp.has_focus = false;
                     self.command_palette.open = !self.command_palette.open;
                     self.command_palette.just_opened = self.command_palette.open;
                     self.command_palette.query.clear();
@@ -3660,6 +4216,7 @@ impl AmsTermApp {
                 AppAction::CloseModals => {
                     self.session_editor = None;
                     self.snippet_editor = None;
+                    self.snippet_prompt = None;
                     self.command_palette.open = false;
                     self.settings_modal.open = false;
                     self.search_overlay.open = false;
@@ -3767,8 +4324,11 @@ impl AmsTermApp {
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context, actions: &mut Vec<AppAction>) {
-        // While Settings is waiting for a new shortcut, every key belongs to it.
-        if self.settings_modal.capturing.is_some() {
+        // While Settings is waiting for a new shortcut, or a blocking modal is open, skip globals.
+        if self.settings_modal.capturing.is_some()
+            || !self.host_key_queue.is_empty()
+            || self.snippet_prompt.is_some()
+        {
             return;
         }
         let escape_closes = ctx.input(|i| i.key_pressed(egui::Key::Escape))
@@ -4757,6 +5317,12 @@ impl eframe::App for AmsTermApp {
                                     }
                                 });
                             });
+                        if scroll_out.content_size.x > scroll_rect.width() + 2.0
+                            && scroll_out.state.clamped_offset().x + scroll_rect.width()
+                                < scroll_out.content_size.x - 2.0
+                        {
+                            paint_right_edge_fade(&strip_painter, scroll_rect, theme.bg_rail);
+                        }
                         tabs_end_x = scroll_rect.left()
                             + scroll_out.content_size.x.min(scroll_rect.width());
                     }
@@ -4964,14 +5530,89 @@ impl eframe::App for AmsTermApp {
 
                     if self.multi_exec {
                         status_separator(ui, &theme);
-                        let (rect, _) =
-                            ui.allocate_exact_size(Vec2::new(8.0, 8.0), egui::Sense::hover());
-                        ui.painter().circle_filled(rect.center(), 3.0, theme.status_warn);
-                        ui.label(
-                            RichText::new("Broadcast on")
-                                .size(11.0)
-                                .color(theme.status_warn),
+                        let pill = egui::Frame::new()
+                            .fill(theme.status_warn.gamma_multiply(0.14))
+                            .stroke(Stroke::new(1.0, theme.status_warn.gamma_multiply(0.45)))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(6, 2))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(7.0, 7.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().circle_filled(
+                                        rect.center(),
+                                        3.0,
+                                        theme.status_warn,
+                                    );
+                                    ui.label(
+                                        RichText::new("Broadcast ON")
+                                            .size(11.0)
+                                            .strong()
+                                            .color(theme.status_warn),
+                                    );
+                                });
+                            });
+                        let resp = ui
+                            .interact(
+                                pill.response.rect,
+                                ui.scope_id().with("ams_status_broadcast_on"),
+                                egui::Sense::click(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Typing is sent to every split pane — click to turn off");
+                        if resp.clicked() {
+                            actions.push(AppAction::ToggleMultiExec);
+                        }
+                    } else if split_leaf_count > 1 {
+                        status_separator(ui, &theme);
+                        let resp = ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new("Broadcast")
+                                        .size(11.0)
+                                        .color(theme.fg_muted),
+                                )
+                                .sense(egui::Sense::click()),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Click to broadcast typing to all split panes");
+                        if resp.clicked() {
+                            actions.push(AppAction::ToggleMultiExec);
+                        }
+                    }
+
+                    if settings.ssh_telemetry
+                        && !self.show_home
+                        && let Some(sid) = self.active_session_id()
+                        && let Some(sample) = self.telemetry.samples.get(&sid)
+                    {
+                        status_separator(ui, &theme);
+                        let col = if sample.mem_pct >= 85 || sample.disk_pct >= 90 {
+                            theme.status_warn
+                        } else {
+                            theme.fg_muted
+                        };
+                        let summary = format!(
+                            "load {:.2} · RAM {}% · / {}% · up {}",
+                            sample.load_1m,
+                            sample.mem_pct,
+                            sample.disk_pct,
+                            format_uptime(sample.uptime_secs)
                         );
+                        ui.label(RichText::new(summary).size(11.0).color(col))
+                            .on_hover_text(format!(
+                                "CPU 1m load: {:.2}\nMemory: {} / {} MB ({}%)\nRoot /: {}% used\nUptime: {}\nUpdated {}s ago",
+                                sample.load_1m,
+                                sample.mem_used_mb,
+                                sample.mem_total_mb,
+                                sample.mem_pct,
+                                sample.disk_pct,
+                                format_uptime(sample.uptime_secs),
+                                sample.updated.elapsed().as_secs()
+                            ));
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -5109,6 +5750,8 @@ impl eframe::App for AmsTermApp {
         // ====================================================================
         let modal_open = self.session_editor.is_some()
             || self.snippet_editor.is_some()
+            || self.snippet_prompt.is_some()
+            || !self.host_key_queue.is_empty()
             || self.command_palette.open
             || self.settings_modal.open;
 
@@ -5139,6 +5782,12 @@ impl eframe::App for AmsTermApp {
                     self.layout_columns(ui, body, &theme, &settings, split_mode, &mut actions);
                 let mut content_rect = main_rect;
                 if editor_shown && !split_mode {
+                    if ui.input(|i| {
+                        i.pointer.primary_pressed()
+                            && i.pointer.interact_pos().is_some_and(|p| content_rect.contains(p))
+                    }) {
+                        self.sidebar.sftp.has_focus = false;
+                    }
                     let settings_snapshot = self.manager.settings();
                     ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
                         render_editor(
@@ -5161,6 +5810,7 @@ impl eframe::App for AmsTermApp {
                     if let Some(pos) = pressed {
                         if editor_rect.contains(pos) {
                             self.editor_focus = true;
+                            self.sidebar.sftp.has_focus = false;
                         } else if content_rect.contains(pos) && self.editor_focus {
                             self.editor_focus = false;
                             self.clear_text_edit_focus(ui.ctx());
@@ -5264,7 +5914,7 @@ impl eframe::App for AmsTermApp {
                         active_search_idx: active_match,
                         copy_on_select: settings.copy_on_select,
                         right_click_paste: settings.right_click_paste,
-                        allow_keyboard_capture: allow_kbd,
+                        allow_keyboard_capture: allow_kbd && !self.sidebar.sftp.has_focus,
                         cursor_style: settings.cursor_style,
                         cursor_smooth: settings.cursor_smooth,
                         recording: self.recordings.contains_key(&sid),
@@ -5282,6 +5932,7 @@ impl eframe::App for AmsTermApp {
                     );
 
                     if wres.clicked {
+                        self.sidebar.sftp.has_focus = false;
                         newly_focused_pane = Some((pid, sid.clone()));
                     }
                     if let Some(txt) = wres.copied_text {
@@ -5415,11 +6066,24 @@ impl eframe::App for AmsTermApp {
         // ====================================================================
         // 6. Floating Modals
         // ====================================================================
+        let jump_candidates: Vec<String> = self
+            .session_editor
+            .as_ref()
+            .map(|ed| {
+                self.manager
+                    .saved_sessions()
+                    .into_iter()
+                    .filter(|s| s.protocol == SavedProtocol::Ssh && s.id != ed.id)
+                    .map(|s| s.name)
+                    .collect()
+            })
+            .unwrap_or_default();
         render_session_editor_modal(
             &ctx,
             &self.atlas,
             &mut self.session_editor,
             &self.shells,
+            &jump_candidates,
             &theme,
             &mut actions,
         );
@@ -5430,6 +6094,14 @@ impl eframe::App for AmsTermApp {
             &theme,
             &mut actions,
         );
+        render_snippet_prompt_modal(
+            &ctx,
+            &self.atlas,
+            &mut self.snippet_prompt,
+            &theme,
+            &mut actions,
+        );
+        render_host_key_modal(&ctx, &self.atlas, &mut self.host_key_queue, &theme);
         let open_files: Vec<(u64, String, String)> = if self.command_palette.open {
             self.editor
                 .docs
@@ -5624,6 +6296,7 @@ impl eframe::App for AmsTermApp {
         self.process_actions(actions, &ctx);
         self.sync_sftp_follow(&ctx);
         self.editor_poll_follow(&ctx);
+        self.poll_active_telemetry(&ctx);
 
         let mut next_repaint: Option<Duration> = None;
         if self.toast.is_some() || self.manager.any_ai_active() {
@@ -5648,6 +6321,17 @@ impl eframe::App for AmsTermApp {
         }
         if !self.transfers.is_empty() {
             let tick = Duration::from_millis(100);
+            next_repaint = Some(next_repaint.map_or(tick, |w| w.min(tick)));
+        }
+        if settings.ssh_telemetry
+            && !self.show_home
+            && let Some(sid) = self.active_session_id()
+            && !self.telemetry.unsupported.contains(&sid)
+            && let Some(sess) = self.manager.get_session(&sid)
+            && matches!(sess.kind, ams_core::SessionKind::Ssh { .. })
+            && matches!(sess.status(), ams_core::SessionStatus::Connected)
+        {
+            let tick = Duration::from_secs(5);
             next_repaint = Some(next_repaint.map_or(tick, |w| w.min(tick)));
         }
         if let Some(wait) = next_repaint {
@@ -5778,6 +6462,9 @@ fn parse_quick_connect(spec: &str) -> Option<OpenSshRequest> {
         rows: None,
         title: None,
         strict_host_key: None,
+        jump_host: None,
+        jump_resolved: None,
+        agent_forwarding: false,
     })
 }
 
@@ -6697,9 +7384,216 @@ fn normalize_abs_posix(path: &str) -> String {
     out
 }
 
+fn decode_image_rgba(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
+    let img = image::load_from_memory(bytes).map_err(|e| format!("Invalid image: {e}"))?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Ok((rgba.into_raw(), w, h))
+}
+
+const TELEMETRY_CMD: &str = "awk 'NR==1{print \"L\",$1}' /proc/loadavg 2>/dev/null; awk '/^(MemTotal|MemAvailable|MemFree):/{print $1,$2}' /proc/meminfo 2>/dev/null; awk '{print \"U\",$1}' /proc/uptime 2>/dev/null; df -P / 2>/dev/null | awk 'NR==2{print \"D\",$5}'";
+
+fn parse_telemetry(out: &str) -> Option<ServerTelemetry> {
+    let mut load_1m: Option<f32> = None;
+    let mut mem_total_kb: Option<u64> = None;
+    let mut mem_avail_kb: Option<u64> = None;
+    let mut mem_free_kb: Option<u64> = None;
+    let mut uptime_secs: u64 = 0;
+    let mut disk_pct: u8 = 0;
+
+    for raw in out.lines() {
+        let line = raw.trim();
+        let mut parts = line.split_whitespace();
+        let Some(tag) = parts.next() else { continue };
+        let Some(val) = parts.next() else { continue };
+        match tag {
+            "L" => {
+                if let Ok(v) = val.parse::<f32>() {
+                    load_1m = Some(v);
+                }
+            }
+            "MemTotal:" => mem_total_kb = val.parse::<u64>().ok(),
+            "MemAvailable:" => mem_avail_kb = val.parse::<u64>().ok(),
+            "MemFree:" => mem_free_kb = val.parse::<u64>().ok(),
+            "U" => {
+                if let Ok(v) = val.parse::<f64>() {
+                    uptime_secs = v.max(0.0).floor() as u64;
+                }
+            }
+            "D" => {
+                if let Ok(v) = val.trim_end_matches('%').parse::<u8>() {
+                    disk_pct = v.min(100);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let load = load_1m?;
+    let total_kb = mem_total_kb?;
+    if total_kb == 0 {
+        return None;
+    }
+    let avail_kb = mem_avail_kb.or(mem_free_kb).unwrap_or(total_kb).min(total_kb);
+    let used_kb = total_kb.saturating_sub(avail_kb);
+    let mem_pct = ((used_kb * 100) / total_kb).min(100) as u8;
+    Some(ServerTelemetry {
+        load_1m: load,
+        mem_pct,
+        mem_used_mb: used_kb / 1024,
+        mem_total_mb: total_kb / 1024,
+        disk_pct,
+        uptime_secs,
+        updated: Instant::now(),
+    })
+}
+
+fn format_uptime(secs: u64) -> String {
+    let days = secs / 86400;
+    let hours = (secs % 86400) / 3600;
+    let mins = (secs % 3600) / 60;
+    if days > 0 {
+        format!("{days}d {hours}h")
+    } else if hours > 0 {
+        format!("{hours}h {mins}m")
+    } else if mins > 0 {
+        format!("{mins}m")
+    } else {
+        format!("{secs}s")
+    }
+}
+
+fn format_eta(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h}h {m:02}m")
+    } else if m > 0 {
+        format!("{m}m {s:02}s")
+    } else {
+        format!("{s}s")
+    }
+}
+
+fn shell_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn build_remote_search_cmd(dir: &str, query: &str, mode: RemoteSearchMode) -> String {
+    let base = if dir.trim().is_empty() { "." } else { dir.trim() };
+    let q_dir = shell_quote(base);
+    match mode {
+        RemoteSearchMode::Content => {
+            let q_pat = shell_quote(query);
+            format!(
+                "find {q_dir} \\( -name .git -o -name node_modules \\) -prune -o -type f -size -2M -exec grep -nIF -e {q_pat} /dev/null {{}} + 2>/dev/null | head -n 100"
+            )
+        }
+        RemoteSearchMode::Files => {
+            let q_glob = shell_quote(&format!("*{query}*"));
+            format!(
+                "find {q_dir} \\( -name .git -o -name node_modules \\) -prune -o -iname {q_glob} -print 2>/dev/null | head -n 100"
+            )
+        }
+    }
+}
+
+fn make_rel_path(path: &str, base_dir: &str) -> String {
+    let base = base_dir.trim_end_matches(['/', '\\']);
+    if base.is_empty() || base == "/" {
+        return path.trim_start_matches(['/', '\\']).to_string();
+    }
+    if let Some(rest) = path.strip_prefix(base) {
+        let trimmed = rest.trim_start_matches(['/', '\\']);
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    path.to_string()
+}
+
+fn parse_remote_search_output(
+    out: &str,
+    base_dir: &str,
+    mode: RemoteSearchMode,
+) -> Vec<RemoteSearchHit> {
+    let mut hits = Vec::new();
+    for raw in out.lines() {
+        let line = raw.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        match mode {
+            RemoteSearchMode::Files => {
+                hits.push(RemoteSearchHit {
+                    rel_path: make_rel_path(line, base_dir),
+                    path: line.to_string(),
+                    line: None,
+                    preview: String::new(),
+                });
+            }
+            RemoteSearchMode::Content => {
+                let bytes = line.as_bytes();
+                let scan_from = if bytes.len() >= 2
+                    && bytes[0].is_ascii_alphabetic()
+                    && bytes[1] == b':'
+                {
+                    2
+                } else {
+                    0
+                };
+                let mut pos = scan_from;
+                let mut parsed: Option<(String, usize, String)> = None;
+                while let Some(rel_c1) = line[pos..].find(':') {
+                    let c1 = pos + rel_c1;
+                    let after_c1 = c1 + 1;
+                    if let Some(rel_c2) = line[after_c1..].find(':') {
+                        let c2 = after_c1 + rel_c2;
+                        if let Ok(ln) = line[after_c1..c2].parse::<usize>()
+                            && ln > 0
+                        {
+                            let path = line[..c1].to_string();
+                            let preview: String = line[c2 + 1..].trim_start().chars().take(180).collect();
+                            parsed = Some((path, ln, preview));
+                            break;
+                        }
+                    }
+                    pos = after_c1;
+                }
+                if let Some((path, ln, preview)) = parsed {
+                    hits.push(RemoteSearchHit {
+                        rel_path: make_rel_path(&path, base_dir),
+                        path,
+                        line: Some(ln),
+                        preview,
+                    });
+                }
+            }
+        }
+        if hits.len() >= 100 {
+            break;
+        }
+    }
+    hits
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{friendly_ssh_error, resolve_remote_cwd};
+    use super::{
+        RemoteSearchMode, build_remote_search_cmd, format_eta, format_uptime, friendly_ssh_error,
+        parse_remote_search_output, parse_telemetry, resolve_remote_cwd, shell_quote,
+    };
 
     #[test]
     fn dropped_handshake_gets_a_plain_explanation() {
@@ -6868,5 +7762,78 @@ mod tests {
         );
         assert_eq!(resolve_remote_cwd("/", None), Some("/".to_string()));
         assert_eq!(resolve_remote_cwd("relative/dir", Some("/home/dev")), None);
+    }
+
+    #[test]
+    fn telemetry_parses_linux_metrics_and_rejects_empty() {
+        assert!(parse_telemetry("").is_none());
+        assert!(parse_telemetry("random non-linux output\n").is_none());
+
+        let sample = "\
+L 1.25
+MemTotal: 16000000
+MemAvailable: 4000000
+MemFree: 1000000
+U 93780.42
+D 62%
+";
+        let t = parse_telemetry(sample).expect("valid telemetry");
+        assert!((t.load_1m - 1.25).abs() < 0.001);
+        assert_eq!(t.mem_pct, 75);
+        assert_eq!(t.mem_total_mb, 15625);
+        assert_eq!(t.mem_used_mb, 11718);
+        assert_eq!(t.disk_pct, 62);
+        assert_eq!(t.uptime_secs, 93780);
+    }
+
+    #[test]
+    fn formats_uptime_and_eta() {
+        assert_eq!(format_uptime(45), "45s");
+        assert_eq!(format_uptime(300), "5m");
+        assert_eq!(format_uptime(3 * 3600 + 12 * 60), "3h 12m");
+        assert_eq!(format_uptime(2 * 86400 + 4 * 3600), "2d 4h");
+
+        assert_eq!(format_eta(9), "9s");
+        assert_eq!(format_eta(125), "2m 05s");
+        assert_eq!(format_eta(3661), "1h 01m");
+    }
+
+    #[test]
+    fn quotes_and_builds_remote_search_commands() {
+        assert_eq!(shell_quote("a'b"), "'a'\\''b'");
+        let content_cmd =
+            build_remote_search_cmd("/var/log", "it's failing", RemoteSearchMode::Content);
+        assert!(content_cmd.contains("grep -nIF -e 'it'\\''s failing'"), "{content_cmd}");
+        assert!(content_cmd.contains("'/var/log'"), "{content_cmd}");
+
+        let files_cmd = build_remote_search_cmd("/srv/app", "nginx", RemoteSearchMode::Files);
+        assert!(files_cmd.contains("-iname '*nginx*'"), "{files_cmd}");
+    }
+
+    #[test]
+    fn parses_remote_search_results_for_content_and_files() {
+        let content_out = "\
+/var/log/app/server.log:42:  ERROR connection reset at 12:34:56
+C:\\logs\\win.log:7:warn: retry
+Binary file /var/log/bin.dat matches
+invalid_line_without_number:abc:def
+";
+        let hits = parse_remote_search_output(content_out, "/var/log", RemoteSearchMode::Content);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].path, "/var/log/app/server.log");
+        assert_eq!(hits[0].rel_path, "app/server.log");
+        assert_eq!(hits[0].line, Some(42));
+        assert_eq!(hits[0].preview, "ERROR connection reset at 12:34:56");
+        assert_eq!(hits[1].path, "C:\\logs\\win.log");
+        assert_eq!(hits[1].line, Some(7));
+        assert_eq!(hits[1].preview, "warn: retry");
+
+        let files_out = "/srv/app/conf/nginx.conf\nC:\\srv\\app\\site.conf\n";
+        let file_hits = parse_remote_search_output(files_out, "/srv/app/", RemoteSearchMode::Files);
+        assert_eq!(file_hits.len(), 2);
+        assert_eq!(file_hits[0].rel_path, "conf/nginx.conf");
+        assert_eq!(file_hits[0].line, None);
+        let win_hits = parse_remote_search_output(files_out, "C:\\srv\\", RemoteSearchMode::Files);
+        assert_eq!(win_hits[1].rel_path, "app\\site.conf");
     }
 }

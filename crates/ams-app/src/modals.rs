@@ -1,9 +1,10 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use ams_core::{
-    AuthMethod, DetectedShell, IconPack, SavedProtocol, SearchMatch, SessionHandle, SessionManager,
-    ShellType, ThemeName,
+    AuthMethod, DetectedShell, ExplorerDensity, IconPack, SavedProtocol, SearchMatch, SessionHandle,
+    SessionManager, ShellType, ThemeName,
 };
 use egui::{
     Align, Align2, Color32, Context, CornerRadius, CursorIcon, FontId, Pos2, Rect, Response,
@@ -11,7 +12,8 @@ use egui::{
 };
 
 use crate::actions::{
-    AppAction, SessionEditorState, SnippetEditorState, WizardProtocol,
+    AppAction, PendingHostKey, SessionEditorState, SnippetEditorState, SnippetPromptState,
+    WizardProtocol,
 };
 use crate::home::icon_for_shell_type;
 use crate::pixel_icons::{PixelIcon, PixelIconAtlas, icon_button};
@@ -408,6 +410,7 @@ pub fn render_session_editor_modal(
     atlas: &PixelIconAtlas,
     editor_opt: &mut Option<SessionEditorState>,
     shells: &[DetectedShell],
+    jump_candidates: &[String],
     theme: &AppTheme,
     actions: &mut Vec<AppAction>,
 ) {
@@ -740,6 +743,52 @@ pub fn render_session_editor_modal(
                                     );
                                 }
                                 ui.add_space(6.0);
+                                form_field(
+                                    ui,
+                                    "JUMP HOST / BASTION (optional)",
+                                    &mut ed.jump_host,
+                                    "Saved SSH host name, or user@bastion[:22]",
+                                    false,
+                                    theme,
+                                );
+                                let other_jumps: Vec<&String> = jump_candidates
+                                    .iter()
+                                    .filter(|n| !n.eq_ignore_ascii_case(ed.name.trim()))
+                                    .collect();
+                                if !other_jumps.is_empty() {
+                                    ui.add_space(3.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new("Bastion:")
+                                                .size(11.0)
+                                                .color(theme.fg_muted),
+                                        );
+                                        if choice_chip(ui, "Direct", ed.jump_host.trim().is_empty(), theme).clicked() {
+                                            ed.jump_host.clear();
+                                        }
+                                        for cand in other_jumps {
+                                            let selected = ed.jump_host.trim().eq_ignore_ascii_case(cand);
+                                            if choice_chip(ui, cand, selected, theme).clicked() {
+                                                if selected {
+                                                    ed.jump_host.clear();
+                                                } else {
+                                                    ed.jump_host = cand.clone();
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
+                                ui.add_space(4.0);
+                                if let Some(v) = settings_toggle_row(
+                                    ui,
+                                    "Forward SSH agent (-A)",
+                                    Some("Allow the remote host to authenticate using your local OpenSSH agent."),
+                                    ed.agent_forwarding,
+                                    theme,
+                                ) {
+                                    ed.agent_forwarding = v;
+                                }
+                                ui.add_space(6.0);
                             }
                             WizardProtocol::LocalShell => {
                                 form_label(ui, "SHELL", theme);
@@ -969,6 +1018,13 @@ pub fn render_snippet_editor_modal(
                                 5,
                                 theme,
                             );
+                            ui.label(
+                                RichText::new(
+                                    "Tip: use {{var}} or {{var:default}} for prompts. Built-ins: {{host}}, {{user}}, {{cwd}}.",
+                                )
+                                .size(10.5)
+                                .color(theme.fg_muted),
+                            );
                             ui.add_space(6.0);
                             form_field(
                                 ui,
@@ -1022,6 +1078,407 @@ pub fn render_snippet_editor_modal(
     if close_clicked {
         actions.push(AppAction::CloseSnippetEditor);
     }
+}
+
+pub fn render_snippet_prompt_modal(
+    ctx: &Context,
+    atlas: &PixelIconAtlas,
+    prompt_opt: &mut Option<SnippetPromptState>,
+    theme: &AppTheme,
+    actions: &mut Vec<AppAction>,
+) {
+    let Some(prompt) = prompt_opt.as_mut() else {
+        return;
+    };
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        *prompt_opt = None;
+        return;
+    }
+
+    let mut close_now = false;
+    let mut submit_now = ctx.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.any());
+
+    egui::Window::new("Snippet Parameters")
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .fixed_size(Vec2::new(480.0, 420.0))
+        .frame(editor_modal_frame(theme))
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(22, 14))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                        atlas.paint_colored(
+                            ui.painter(),
+                            PixelIcon::Snippets,
+                            icon_rect,
+                            theme.accent,
+                        );
+                        ui.add_space(4.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.label(
+                                RichText::new(format!("Run snippet — {}", prompt.title))
+                                    .size(16.0)
+                                    .color(theme.fg_primary),
+                            );
+                            ui.label(
+                                RichText::new("Fill in the parameters before sending to the terminal")
+                                    .size(11.0)
+                                    .color(theme.fg_muted),
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if icon_button(ui, atlas, PixelIcon::Close, 13.0, "Close").clicked() {
+                                close_now = true;
+                            }
+                        });
+                    });
+                });
+            ui.separator();
+
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(22, 14))
+                .show(ui, |ui| {
+                    style_modal_scrollbars(ui, theme);
+                    egui::ScrollArea::vertical()
+                        .id_salt("ams_snippet_prompt_scroll")
+                        .max_height(240.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            let focus_target = prompt.focus_first.then(|| {
+                                prompt
+                                    .params
+                                    .iter()
+                                    .find(|p| {
+                                        prompt
+                                            .values
+                                            .get(&p.name)
+                                            .is_none_or(|v| v.trim().is_empty())
+                                    })
+                                    .or_else(|| prompt.params.first())
+                                    .map(|p| p.name.clone())
+                            }).flatten();
+                            for param in &prompt.params {
+                                form_label(ui, &param.name.to_ascii_uppercase(), theme);
+                                let val = prompt.values.entry(param.name.clone()).or_default();
+                                let hint = param
+                                    .default_value
+                                    .as_deref()
+                                    .unwrap_or("Enter value…");
+                                let w = ui.available_width();
+                                let resp = styled_input_sized(ui, val, hint, false, w, theme);
+                                if focus_target.as_deref() == Some(param.name.as_str()) {
+                                    resp.request_focus();
+                                    prompt.focus_first = false;
+                                }
+                            }
+                            ui.add_space(6.0);
+                            form_label(ui, "PREVIEW", theme);
+                            let rendered =
+                                ams_core::render_snippet_template(&prompt.template, &prompt.values);
+                            egui::Frame::new()
+                                .fill(theme.bg_panel)
+                                .stroke(Stroke::new(1.0, theme.border))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(egui::Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.label(
+                                        RichText::new(&rendered)
+                                            .size(11.5)
+                                            .monospace()
+                                            .color(theme.fg_primary),
+                                    );
+                                });
+                        });
+                });
+            ui.separator();
+
+            egui::Frame::new()
+                .fill(theme.bg_panel)
+                .inner_margin(egui::Margin::symmetric(22, 12))
+                .corner_radius(CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    sw: 16,
+                    se: 16,
+                })
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        if editor_button(ui, "Cancel", false, theme) {
+                            close_now = true;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            let label = if prompt.send_enter {
+                                "Run  Enter"
+                            } else {
+                                "Insert  Enter"
+                            };
+                            if editor_button(ui, label, true, theme) {
+                                submit_now = true;
+                            }
+                        });
+                    });
+                });
+        });
+
+    if close_now {
+        *prompt_opt = None;
+    } else if submit_now {
+        let rendered = ams_core::render_snippet_template(&prompt.template, &prompt.values);
+        actions.push(AppAction::RunSnippetResolved {
+            command: rendered,
+            send_enter: prompt.send_enter,
+            broadcast: prompt.broadcast,
+        });
+        *prompt_opt = None;
+    }
+}
+
+pub fn render_host_key_modal(
+    ctx: &Context,
+    atlas: &PixelIconAtlas,
+    queue: &mut VecDeque<PendingHostKey>,
+    theme: &AppTheme,
+) {
+    let Some(front) = queue.front() else {
+        return;
+    };
+    let prompt = front.prompt.clone();
+    let is_mismatch = matches!(prompt.status, ams_ssh::HostKeyStatus::Mismatch { .. });
+    let mut decision: Option<bool> = if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        Some(false)
+    } else {
+        None
+    };
+
+    egui::Window::new("SSH Host Key Verification")
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .fixed_size(Vec2::new(510.0, if is_mismatch { 430.0 } else { 360.0 }))
+        .frame(editor_modal_frame(theme))
+        .show(ctx, |ui| {
+            let accent = if is_mismatch { theme.status_err } else { theme.accent };
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(22, 15))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                        atlas.paint_colored(
+                            ui.painter(),
+                            PixelIcon::SshServer,
+                            icon_rect,
+                            accent,
+                        );
+                        ui.add_space(4.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.label(
+                                RichText::new(if is_mismatch {
+                                    "Host key changed!"
+                                } else {
+                                    "Verify SSH host key"
+                                })
+                                .size(17.0)
+                                .color(if is_mismatch { theme.status_err } else { theme.fg_primary }),
+                            );
+                            ui.label(
+                                RichText::new(format!("{}  ·  {}", prompt.key_id, prompt.algorithm))
+                                    .size(11.0)
+                                    .color(theme.fg_muted),
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if icon_button(ui, atlas, PixelIcon::Close, 13.0, "Reject").clicked() {
+                                decision = Some(false);
+                            }
+                        });
+                    });
+                });
+            ui.separator();
+
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(22, 14))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    match &prompt.status {
+                        ams_ssh::HostKeyStatus::Unknown => {
+                            ui.label(
+                                RichText::new(
+                                    "First time connecting to this server. Confirm its SHA-256 fingerprint matches before trusting it:",
+                                )
+                                .size(12.0)
+                                .color(theme.fg_primary),
+                            );
+                            ui.add_space(8.0);
+                            fingerprint_card(
+                                ui,
+                                "SERVER FINGERPRINT",
+                                &prompt.algorithm,
+                                &prompt.fingerprint,
+                                theme.border,
+                                theme,
+                            );
+                        }
+                        ams_ssh::HostKeyStatus::Mismatch {
+                            expected_algorithm,
+                            expected_fingerprint,
+                        } => {
+                            editor_error_banner(
+                                ui,
+                                "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! Someone could be intercepting this connection (MITM), or the server was reinstalled.",
+                                theme,
+                            );
+                            ui.add_space(8.0);
+                            fingerprint_card(
+                                ui,
+                                "EXPECTED (SAVED)",
+                                expected_algorithm,
+                                expected_fingerprint,
+                                theme.border,
+                                theme,
+                            );
+                            ui.add_space(6.0);
+                            fingerprint_card(
+                                ui,
+                                "PRESENTED BY SERVER",
+                                &prompt.algorithm,
+                                &prompt.fingerprint,
+                                theme.status_err.gamma_multiply(0.75),
+                                theme,
+                            );
+                        }
+                    }
+                });
+            ui.separator();
+
+            egui::Frame::new()
+                .fill(theme.bg_panel)
+                .inner_margin(egui::Margin::symmetric(22, 12))
+                .corner_radius(CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    sw: 16,
+                    se: 16,
+                })
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        if is_mismatch {
+                            if editor_button(ui, "Disconnect", true, theme) {
+                                decision = Some(false);
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                if editor_danger_button(ui, "Replace Key & Connect", theme) {
+                                    decision = Some(true);
+                                }
+                            });
+                        } else {
+                            if editor_button(ui, "Cancel", false, theme) {
+                                decision = Some(false);
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                if editor_button(ui, "Trust & Connect", true, theme) {
+                                    decision = Some(true);
+                                }
+                            });
+                        }
+                    });
+                });
+        });
+
+    if let Some(accepted) = decision
+        && let Some(item) = queue.pop_front()
+    {
+        let _ = item.reply.send(accepted);
+    }
+}
+
+fn fingerprint_card(
+    ui: &mut Ui,
+    title: &str,
+    algorithm: &str,
+    fingerprint: &str,
+    border: Color32,
+    theme: &AppTheme,
+) {
+    egui::Frame::new()
+        .fill(theme.bg_panel)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(egui::Margin::symmetric(11, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(if algorithm.is_empty() {
+                        title.to_string()
+                    } else {
+                        format!("{title}  ·  {algorithm}")
+                    })
+                    .size(10.0)
+                    .color(theme.fg_muted),
+                );
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if ui.small_button("Copy").clicked() {
+                        ui.ctx().copy_text(fingerprint.to_string());
+                    }
+                });
+            });
+            ui.label(
+                RichText::new(fingerprint)
+                    .size(11.5)
+                    .monospace()
+                    .color(theme.fg_primary),
+            );
+        });
+}
+
+fn editor_danger_button(ui: &mut Ui, label: &str, theme: &AppTheme) -> bool {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::proportional(12.5), Color32::WHITE);
+    let width = (galley.size().x + 28.0).max(80.0);
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::click());
+    let hovered = response.hovered();
+    let radius = CornerRadius::same(9);
+    let painter = ui.painter();
+    let fill = if hovered {
+        theme.status_err.gamma_multiply(0.28)
+    } else {
+        theme.status_err.gamma_multiply(0.16)
+    };
+    painter.rect_filled(rect, radius, fill);
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, theme.status_err.gamma_multiply(0.75)),
+        StrokeKind::Inside,
+    );
+    painter.galley_with_override_text_color(
+        Pos2::new(
+            (rect.center().x - galley.size().x * 0.5).round(),
+            (rect.center().y - galley.size().y * 0.5).round(),
+        ),
+        galley,
+        theme.status_err,
+    );
+    response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .clicked()
 }
 
 pub fn render_command_palette(
@@ -2034,6 +2491,46 @@ fn settings_section_body(
                     }
                 });
             ui.add_space(14.0);
+            section_heading(ui, "Files explorer", theme);
+            let cur_density = match settings.explorer_density {
+                ExplorerDensity::Compact => 0,
+                ExplorerDensity::Comfortable => 1,
+            };
+            if let Some(i) = settings_choice_row(
+                ui,
+                "Row density",
+                Some("Compact (26 px) shows more entries; Comfortable (31 px) adds breathing room."),
+                &["Compact", "Comfortable"],
+                cur_density,
+                theme,
+            ) {
+                let d = if i == 1 {
+                    ExplorerDensity::Comfortable
+                } else {
+                    ExplorerDensity::Compact
+                };
+                actions.push(AppAction::SetExplorerDensity(d));
+            }
+            let d = settings_stepper_row(
+                ui,
+                "Explorer font size",
+                Some("Applies to file & folder names in the Files panel (10.5–16 px)."),
+                &format!("{:.1} px", settings.explorer_font_size),
+                theme,
+            );
+            if d != 0 {
+                actions.push(AppAction::AdjustExplorerFontSize(d as f32 * 0.5));
+            }
+            if let Some(v) = settings_toggle_row(
+                ui,
+                "Monospace filenames",
+                Some("Render file & folder names in the terminal monospace font."),
+                settings.explorer_mono_names,
+                theme,
+            ) {
+                actions.push(AppAction::SetExplorerMonoNames(v));
+            }
+            ui.add_space(14.0);
             section_heading(ui, "Transparency", theme);
             if let Some(v) = settings_slider_row(
                 ui,
@@ -2184,7 +2681,7 @@ fn settings_section_body(
             }
 
             ui.add_space(10.0);
-            section_heading(ui, "SSH files", theme);
+            section_heading(ui, "SSH files & telemetry", theme);
             if let Some(v) = settings_toggle_row(
                 ui,
                 "SFTP follows terminal folder",
@@ -2193,6 +2690,15 @@ fn settings_section_body(
                 theme,
             ) {
                 actions.push(AppAction::SetSftpFollowTerminal(v));
+            }
+            if let Some(v) = settings_toggle_row(
+                ui,
+                "Live SSH server telemetry",
+                Some("Poll CPU, RAM, Disk and Uptime in the status bar every 5 s (Linux hosts)."),
+                settings.ssh_telemetry,
+                theme,
+            ) {
+                actions.push(AppAction::SetSshTelemetry(v));
             }
         }
         SettingsTab::Editor => {
@@ -3660,9 +4166,33 @@ mod tests {
                 &atlas,
                 &mut session_editor,
                 &shells,
+                &[],
                 &theme,
                 &mut actions,
             );
+            let mut prompt_opt = Some(SnippetPromptState {
+                title: "Docker Logs".to_string(),
+                template: "docker logs --tail {{lines:100}} {{container}}".to_string(),
+                send_enter: true,
+                broadcast: false,
+                params: ams_core::extract_snippet_params("docker logs --tail {{lines:100}} {{container}}"),
+                values: [("lines".to_string(), "100".to_string())].into_iter().collect(),
+                focus_first: true,
+            });
+            render_snippet_prompt_modal(ui.ctx(), &atlas, &mut prompt_opt, &theme, &mut actions);
+            let (tx, _rx) = tokio::sync::oneshot::channel();
+            let mut hk_queue = VecDeque::from([PendingHostKey {
+                prompt: ams_ssh::HostKeyPrompt {
+                    host: "example.com".to_string(),
+                    port: 22,
+                    key_id: "example.com:22".to_string(),
+                    algorithm: "ssh-ed25519".to_string(),
+                    fingerprint: "SHA256:testfp".to_string(),
+                    status: ams_ssh::HostKeyStatus::Unknown,
+                },
+                reply: tx,
+            }]);
+            render_host_key_modal(ui.ctx(), &atlas, &mut hk_queue, &theme);
             egui::CentralPanel::default().show(ui, |ui| {
                 let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 500.0));
                 render_search_overlay(ui, rect, &mut search, None, &theme);

@@ -1,6 +1,6 @@
 use ams_core::{
-    AgentPermissionMode, AuthMethod, IconPack, SavedProtocol, SavedSession, SavedSnippet,
-    SessionId, SftpEntry, ThemeName,
+    AgentPermissionMode, AuthMethod, ExplorerDensity, IconPack, SavedProtocol, SavedSession,
+    SavedSnippet, SessionId, SftpEntry, SnippetParam, ThemeName,
 };
 
 use crate::split_pane::{LayoutPreset, PaneId, SplitDir};
@@ -41,6 +41,33 @@ pub enum SftpOp {
     OpenLocal { path: String, name: String },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RemoteSearchMode {
+    #[default]
+    Content,
+    Files,
+}
+
+#[derive(Debug, Clone)]
+pub struct RemoteSearchHit {
+    pub path: String,
+    pub rel_path: String,
+    pub line: Option<usize>,
+    pub preview: String,
+}
+
+#[derive(Debug, Default)]
+pub struct RemoteSearchState {
+    pub open: bool,
+    pub query: String,
+    pub mode: RemoteSearchMode,
+    pub searching: bool,
+    pub error: Option<String>,
+    pub results: Vec<RemoteSearchHit>,
+    pub request_id: u64,
+    pub focus_input: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct SftpBrowserState {
     pub bound_session_id: Option<SessionId>,
@@ -61,6 +88,14 @@ pub struct SftpBrowserState {
     pub selected: std::collections::HashSet<String>,
     /// Where Shift-click ranges start from.
     pub sel_anchor: Option<String>,
+    /// Row currently focused for keyboard navigation (entry name).
+    pub focused_entry: Option<String>,
+    /// True when the Files browser owns keyboard focus (arrow keys, Enter, F2, Delete, Ctrl+C/V).
+    pub has_focus: bool,
+    /// Scroll the file list to keep `focused_entry` visible on the next frame.
+    pub scroll_to_focused: bool,
+    /// Remote `grep` / `find` search panel state.
+    pub remote_search: RemoteSearchState,
     /// Several entries waiting for delete confirmation: (path, is_dir).
     pub pending_delete_many: Option<Vec<(String, bool)>>,
     /// Entry being renamed: (full path, new name being typed).
@@ -96,6 +131,8 @@ pub struct SessionEditorState {
     pub auth_method: AuthMethod,
     pub password: String,
     pub key_path: String,
+    pub jump_host: String,
+    pub agent_forwarding: bool,
     pub shell: String,
     pub wsl_distro: String,
     pub cwd: String,
@@ -130,6 +167,8 @@ impl std::fmt::Debug for SessionEditorState {
             .field("auth_method", &self.auth_method)
             .field("password", &password)
             .field("key_path", &self.key_path)
+            .field("jump_host", &self.jump_host)
+            .field("agent_forwarding", &self.agent_forwarding)
             .field("shell", &self.shell)
             .field("wsl_distro", &self.wsl_distro)
             .field("cwd", &self.cwd)
@@ -158,6 +197,8 @@ impl SessionEditorState {
             auth_method: AuthMethod::Auto,
             password: String::new(),
             key_path: String::new(),
+            jump_host: String::new(),
+            agent_forwarding: false,
             shell: "powershell".to_string(),
             wsl_distro: "default".to_string(),
             cwd: String::new(),
@@ -199,6 +240,8 @@ impl SessionEditorState {
             auth_method: s.auth_method,
             password: ams_core::CredentialVault::get_secret(&s.id).unwrap_or_default(),
             key_path: s.key_path.clone().unwrap_or_default(),
+            jump_host: s.jump_host.clone().unwrap_or_default(),
+            agent_forwarding: s.agent_forwarding,
             shell: sh,
             wsl_distro,
             cwd: s.cwd.clone().unwrap_or_default(),
@@ -209,6 +252,22 @@ impl SessionEditorState {
             discovered_ssh_keys: None,
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct SnippetPromptState {
+    pub title: String,
+    pub template: String,
+    pub send_enter: bool,
+    pub broadcast: bool,
+    pub params: Vec<SnippetParam>,
+    pub values: std::collections::BTreeMap<String, String>,
+    pub focus_first: bool,
+}
+
+pub struct PendingHostKey {
+    pub prompt: ams_ssh::HostKeyPrompt,
+    pub reply: tokio::sync::oneshot::Sender<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -378,9 +437,30 @@ pub enum AppAction {
     },
     SetSftpFollowTerminal(bool),
     SftpSyncToTerminal(SessionId),
+    SftpRemoteSearch {
+        session_id: SessionId,
+        dir: String,
+        query: String,
+        mode: RemoteSearchMode,
+    },
+    SftpOpenAtLine {
+        session_id: SessionId,
+        remote_path: String,
+        file_name: String,
+        line: usize,
+    },
+    SetExplorerDensity(ExplorerDensity),
+    AdjustExplorerFontSize(f32),
+    SetExplorerMonoNames(bool),
+    SetSshTelemetry(bool),
 
     // Snippets
     RunSnippet {
+        command: String,
+        send_enter: bool,
+        broadcast: bool,
+    },
+    RunSnippetResolved {
         command: String,
         send_enter: bool,
         broadcast: bool,

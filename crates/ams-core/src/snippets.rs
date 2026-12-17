@@ -1,10 +1,103 @@
 //! Persistent command snippets / macros store backed by `snippets.toml`.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::storage::{snippets_file_path, unique_temp_path};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnippetParam {
+    pub name: String,
+    pub default_value: Option<String>,
+}
+
+fn parse_template_token(inner: &str) -> Option<(&str, Option<&str>)> {
+    if inner.contains('{') || inner.contains('}') {
+        return None;
+    }
+    let (name, default) = match inner.split_once(':') {
+        Some((n, d)) => (n, Some(d)),
+        None => (inner, None),
+    };
+    let mut chars = name.chars();
+    let first = chars.next()?;
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return None;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return None;
+    }
+    Some((name, default))
+}
+
+/// Extracts `{{name}}` and `{{name:default}}` parameters in first-seen order.
+/// Go-template syntax such as Docker's `{{.Names}}` (leading dot or spaces) is ignored.
+pub fn extract_snippet_params(command: &str) -> Vec<SnippetParam> {
+    let mut out: Vec<SnippetParam> = Vec::new();
+    let mut i = 0;
+    while let Some(rel_start) = command[i..].find("{{") {
+        let start = i + rel_start;
+        let after_open = start + 2;
+        let Some(rel_end) = command[after_open..].find("}}") else {
+            break;
+        };
+        let end = after_open + rel_end;
+        let inner = &command[after_open..end];
+        if let Some((name, default)) = parse_template_token(inner) {
+            if let Some(existing) = out.iter_mut().find(|p| p.name == name) {
+                if existing.default_value.is_none()
+                    && let Some(d) = default
+                {
+                    existing.default_value = Some(d.to_string());
+                }
+            } else {
+                out.push(SnippetParam {
+                    name: name.to_string(),
+                    default_value: default.map(ToString::to_string),
+                });
+            }
+            i = end + 2;
+        } else {
+            i = after_open;
+        }
+    }
+    out
+}
+
+/// Renders a snippet template by substituting known `{{name}}` / `{{name:default}}` placeholders.
+/// Non-parameter tokens such as `{{.Names}}` are preserved verbatim.
+pub fn render_snippet_template(command: &str, values: &BTreeMap<String, String>) -> String {
+    let mut out = String::with_capacity(command.len());
+    let mut i = 0;
+    while let Some(rel_start) = command[i..].find("{{") {
+        let start = i + rel_start;
+        out.push_str(&command[i..start]);
+        let after_open = start + 2;
+        let Some(rel_end) = command[after_open..].find("}}") else {
+            out.push_str(&command[start..]);
+            return out;
+        };
+        let end = after_open + rel_end;
+        let inner = &command[after_open..end];
+        if let Some((name, default)) = parse_template_token(inner) {
+            if let Some(val) = values.get(name) {
+                out.push_str(val);
+            } else if let Some(d) = default {
+                out.push_str(d);
+            } else {
+                out.push_str(&command[start..end + 2]);
+            }
+            i = end + 2;
+        } else {
+            out.push_str("{{");
+            i = after_open;
+        }
+    }
+    out.push_str(&command[i..]);
+    out
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedSnippet {
@@ -272,5 +365,31 @@ mod tests {
         assert_eq!(loaded.snippets.len(), 10);
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn template_extraction_and_rendering_ignore_docker_go_templates() {
+        let docker_cmd = "docker ps --format \"table {{.Names}}\\t{{.Status}}\\t{{.Ports}}\"";
+        assert!(extract_snippet_params(docker_cmd).is_empty());
+        assert_eq!(render_snippet_template(docker_cmd, &BTreeMap::new()), docker_cmd);
+
+        let cmd = "kubectl -n {{ns:default}} logs {{pod}} --tail={{lines:100}} && echo {{ns}} {{ .Ignore }}";
+        let params = extract_snippet_params(cmd);
+        assert_eq!(
+            params,
+            vec![
+                SnippetParam { name: "ns".to_string(), default_value: Some("default".to_string()) },
+                SnippetParam { name: "pod".to_string(), default_value: None },
+                SnippetParam { name: "lines".to_string(), default_value: Some("100".to_string()) },
+            ]
+        );
+
+        let mut values = BTreeMap::new();
+        values.insert("ns".to_string(), "prod".to_string());
+        values.insert("pod".to_string(), "api-0".to_string());
+        assert_eq!(
+            render_snippet_template(cmd, &values),
+            "kubectl -n prod logs api-0 --tail=100 && echo prod {{ .Ignore }}"
+        );
     }
 }

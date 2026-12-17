@@ -171,6 +171,30 @@ impl IconPack {
     ];
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ExplorerDensity {
+    #[default]
+    Compact,
+    Comfortable,
+}
+
+impl ExplorerDensity {
+    pub fn row_height(self) -> f32 {
+        match self {
+            Self::Compact => 26.0,
+            Self::Comfortable => 31.0,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "Compact",
+            Self::Comfortable => "Comfortable",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedSession {
     pub id: String,
@@ -189,6 +213,10 @@ pub struct SavedSession {
     pub auth_method: AuthMethod,
     #[serde(default)]
     pub key_path: Option<String>,
+    #[serde(default)]
+    pub jump_host: Option<String>,
+    #[serde(default)]
+    pub agent_forwarding: bool,
     #[serde(default)]
     pub shell: Option<String>,
     #[serde(default)]
@@ -232,6 +260,8 @@ impl SavedSession {
             username: username.into(),
             auth_method: AuthMethod::Auto,
             key_path: None,
+            jump_host: None,
+            agent_forwarding: false,
             shell: None,
             cwd: None,
             tags: Vec::new(),
@@ -255,6 +285,8 @@ impl SavedSession {
             username: String::new(),
             auth_method: AuthMethod::Auto,
             key_path: None,
+            jump_host: None,
+            agent_forwarding: false,
             shell: Some(shell.into()),
             cwd: None,
             tags: Vec::new(),
@@ -567,10 +599,26 @@ pub struct AppSettings {
     /// Look for a newer release on start (only asks GitHub's public releases page).
     #[serde(default = "default_true")]
     pub check_updates: bool,
+    /// Row density in the Files explorer (`compact` 26 px / `comfortable` 31 px).
+    #[serde(default)]
+    pub explorer_density: ExplorerDensity,
+    /// Font size in the Files explorer (default 12.5 px).
+    #[serde(default = "default_explorer_font_size")]
+    pub explorer_font_size: f32,
+    /// Render filenames in the Files explorer with the monospace font.
+    #[serde(default)]
+    pub explorer_mono_names: bool,
+    /// Poll lightweight Linux server telemetry (CPU/RAM/Disk/Uptime) in the status bar for SSH sessions.
+    #[serde(default = "default_true")]
+    pub ssh_telemetry: bool,
 }
 
 fn default_editor_font_size() -> f32 {
     13.5
+}
+
+fn default_explorer_font_size() -> f32 {
+    12.5
 }
 
 impl AppSettings {
@@ -663,6 +711,10 @@ impl Default for AppSettings {
             onboarded: false,
             last_seen_version: String::new(),
             check_updates: true,
+            explorer_density: ExplorerDensity::default(),
+            explorer_font_size: default_explorer_font_size(),
+            explorer_mono_names: false,
+            ssh_telemetry: true,
         }
     }
 }
@@ -1179,6 +1231,41 @@ font_size = 13.0
         assert_eq!(defaults.theme, ThemeName::MonoIce);
         assert_eq!(defaults.icon_pack, IconPack::Signal);
         assert_eq!(defaults.appearance_version, 4);
+    }
+
+    #[test]
+    fn explorer_and_telemetry_defaults_survive_legacy_toml() {
+        let legacy_toml = r#"
+font_size = 13.0
+"#;
+        let parsed: AppSettings = toml::from_str(legacy_toml).unwrap();
+        assert_eq!(parsed.explorer_density, ExplorerDensity::Compact);
+        assert_eq!(ExplorerDensity::Compact.row_height(), 26.0);
+        assert_eq!(ExplorerDensity::Comfortable.row_height(), 31.0);
+        assert!((parsed.explorer_font_size - 12.5).abs() < f32::EPSILON);
+        assert!(!parsed.explorer_mono_names);
+        assert!(parsed.ssh_telemetry);
+
+        let mut custom = AppSettings::default();
+        custom.explorer_density = ExplorerDensity::Comfortable;
+        custom.explorer_font_size = 14.0;
+        custom.explorer_mono_names = true;
+        custom.ssh_telemetry = false;
+        let encoded = toml::to_string_pretty(&custom).unwrap();
+        let decoded: AppSettings = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded.explorer_density, ExplorerDensity::Comfortable);
+        assert!((decoded.explorer_font_size - 14.0).abs() < f32::EPSILON);
+        assert!(decoded.explorer_mono_names);
+        assert!(!decoded.ssh_telemetry);
+
+        let saved_toml = r#"
+id = "s1"
+name = "legacy"
+host = "10.0.0.1"
+"#;
+        let saved: SavedSession = toml::from_str(saved_toml).unwrap();
+        assert!(saved.jump_host.is_none());
+        assert!(!saved.agent_forwarding);
     }
 }
 

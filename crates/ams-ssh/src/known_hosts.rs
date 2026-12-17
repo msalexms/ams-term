@@ -1,12 +1,55 @@
 //! Trust-on-first-use host key verification backed by `known_hosts.toml`.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ams_core::storage::known_hosts_file_path;
 use russh::keys::{HashAlg, PublicKey};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostKeyStatus {
+    Unknown,
+    Mismatch {
+        expected_algorithm: String,
+        expected_fingerprint: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct HostKeyPrompt {
+    pub host: String,
+    pub port: u16,
+    pub key_id: String,
+    pub algorithm: String,
+    pub fingerprint: String,
+    pub status: HostKeyStatus,
+}
+
+#[derive(Debug, Clone)]
+pub enum HostKeyCheck {
+    Trusted,
+    Unknown(HostKeyPrompt),
+    Mismatch(HostKeyPrompt),
+}
+
+pub type HostKeyVerifier =
+    Arc<dyn Fn(HostKeyPrompt) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+
+static HOST_KEY_VERIFIER: OnceLock<HostKeyVerifier> = OnceLock::new();
+
+/// Registers the application-wide interactive host key prompt handler.
+/// Subsequent calls are ignored.
+pub fn set_host_key_verifier(verifier: HostKeyVerifier) {
+    let _ = HOST_KEY_VERIFIER.set(verifier);
+}
+
+pub(crate) fn host_key_verifier() -> Option<&'static HostKeyVerifier> {
+    HOST_KEY_VERIFIER.get()
+}
 
 /// Serializes file read-modify-write cycles so parallel SSH connections never
 /// overwrite each other's host keys. Held only for the duration of a
@@ -160,6 +203,69 @@ impl KnownHostsStore {
         }
     }
 
+    /// Checks `key` against the stored key for `host:port` without mutating disk.
+    pub fn check_host_key(
+        &mut self,
+        host: &str,
+        port: u16,
+        key: &PublicKey,
+    ) -> anyhow::Result<HostKeyCheck> {
+        let _guard = known_hosts_lock().lock().map_err(|_| {
+            anyhow::anyhow!("known_hosts lock poisoned; aborting host key check")
+        })?;
+        self.reload();
+
+        let key_id = host_key_id(host, port);
+        let presented = format_public_key_line(key);
+        let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
+        let algorithm = key.algorithm().to_string();
+
+        match self.entries.get(&key_id) {
+            None => Ok(HostKeyCheck::Unknown(HostKeyPrompt {
+                host: host.trim().to_string(),
+                port,
+                key_id,
+                algorithm,
+                fingerprint,
+                status: HostKeyStatus::Unknown,
+            })),
+            Some(existing) if stored_key_matches(existing, &presented, &fingerprint) => {
+                Ok(HostKeyCheck::Trusted)
+            }
+            Some(existing) => {
+                let (expected_algorithm, expected_fingerprint) = stored_key_summary(existing);
+                Ok(HostKeyCheck::Mismatch(HostKeyPrompt {
+                    host: host.trim().to_string(),
+                    port,
+                    key_id,
+                    algorithm,
+                    fingerprint,
+                    status: HostKeyStatus::Mismatch {
+                        expected_algorithm,
+                        expected_fingerprint,
+                    },
+                }))
+            }
+        }
+    }
+
+    /// Stores (or replaces) the trusted host key for `host:port` and persists it to disk.
+    pub fn trust_host_key(
+        &mut self,
+        host: &str,
+        port: u16,
+        key: &PublicKey,
+    ) -> anyhow::Result<()> {
+        let _guard = known_hosts_lock().lock().map_err(|_| {
+            anyhow::anyhow!("known_hosts lock poisoned; aborting host key update")
+        })?;
+        self.reload();
+        let key_id = host_key_id(host, port);
+        let presented = format_public_key_line(key);
+        self.entries.insert(key_id, presented);
+        self.save()
+    }
+
     fn reload(&mut self) {
         let Some(path) = &self.path else {
             return;
@@ -244,6 +350,17 @@ fn describe_stored_key(stored: &str) -> String {
             normalize_key_line(stored)
         ),
         Err(_) => stored.to_string(),
+    }
+}
+
+fn stored_key_summary(stored: &str) -> (String, String) {
+    let stored = stored.trim();
+    match PublicKey::from_openssh(stored) {
+        Ok(key) => (
+            key.algorithm().to_string(),
+            key.fingerprint(HashAlg::Sha256).to_string(),
+        ),
+        Err(_) => (String::new(), stored.to_string()),
     }
 }
 
@@ -394,6 +511,53 @@ mod tests {
         });
         let store = KnownHostsStore::load_from_path(&path);
         assert_eq!(store.entries().len(), 8, "no entry may be lost: {:?}", store.entries());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn check_and_trust_host_key_distinguish_unknown_trusted_mismatch() {
+        let dir = unique_temp_dir("known_hosts_interactive");
+        let path = dir.join("known_hosts.toml");
+        let key_a = PublicKey::from_openssh(
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILagOJFgwaMNhBWQINinKOXmqS4Gh5NgxgriXwdOoINJ",
+        )
+        .unwrap();
+        let key_b = PublicKey::from_openssh(
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK2pr+Bfus1hvPof4Wb/plZCzSbqadHH0u+/f4ODtKnE",
+        )
+        .unwrap();
+
+        let mut store = KnownHostsStore::load_from_path(&path);
+        match store.check_host_key("app.internal", 22, &key_a).unwrap() {
+            HostKeyCheck::Unknown(p) => {
+                assert_eq!(p.key_id, "app.internal:22");
+                assert!(p.fingerprint.starts_with("SHA256:"));
+            }
+            other => panic!("expected Unknown, got {other:?}"),
+        }
+
+        store.trust_host_key("app.internal", 22, &key_a).unwrap();
+        assert!(matches!(
+            store.check_host_key("app.internal", 22, &key_a).unwrap(),
+            HostKeyCheck::Trusted
+        ));
+
+        match store.check_host_key("app.internal", 22, &key_b).unwrap() {
+            HostKeyCheck::Mismatch(p) => match p.status {
+                HostKeyStatus::Mismatch { expected_algorithm, expected_fingerprint } => {
+                    assert_eq!(expected_algorithm, "ssh-ed25519");
+                    assert!(expected_fingerprint.starts_with("SHA256:"));
+                }
+                other => panic!("expected Mismatch status, got {other:?}"),
+            },
+            other => panic!("expected Mismatch, got {other:?}"),
+        }
+
+        store.trust_host_key("app.internal", 22, &key_b).unwrap();
+        assert!(matches!(
+            store.check_host_key("app.internal", 22, &key_b).unwrap(),
+            HostKeyCheck::Trusted
+        ));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

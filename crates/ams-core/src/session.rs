@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -144,7 +144,7 @@ impl Default for OpenLocalRequest {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OpenSshRequest {
     pub saved_id: Option<String>,
     pub host: Option<String>,
@@ -158,6 +158,12 @@ pub struct OpenSshRequest {
     pub rows: Option<u16>,
     pub title: Option<String>,
     pub strict_host_key: Option<bool>,
+    #[serde(default)]
+    pub jump_host: Option<String>,
+    #[serde(skip)]
+    pub jump_resolved: Option<Box<OpenSshRequest>>,
+    #[serde(default)]
+    pub agent_forwarding: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -219,6 +225,9 @@ pub trait SessionTransport: Send + Sync {
     }
     fn tunnels(&self) -> Option<Arc<dyn TunnelController>> {
         None
+    }
+    async fn exec_command(&self, _command: &str, _timeout: Duration) -> anyhow::Result<String> {
+        anyhow::bail!("Background command execution is not supported by this session")
     }
 }
 
@@ -349,6 +358,24 @@ impl SessionHandle {
 
     pub fn tunnels(&self) -> Option<Arc<dyn TunnelController>> {
         self.transport.read().as_ref().and_then(|t| t.tunnels())
+    }
+
+    pub fn ssh_target(&self) -> Option<(&str, u16, &str)> {
+        match &self.kind {
+            SessionKind::Ssh { host, port, username, .. } => {
+                Some((host.as_str(), *port, username.as_str()))
+            }
+            SessionKind::Local { .. } => None,
+        }
+    }
+
+    pub async fn exec_background(&self, command: &str, timeout: Duration) -> anyhow::Result<String> {
+        let transport = self
+            .transport
+            .read()
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("Session transport is not connected"))?;
+        transport.exec_command(command, timeout).await
     }
 
     pub fn touch_ai_activity(&self) {
@@ -1082,9 +1109,196 @@ impl SessionManager {
         }
     }
 
+    fn resolve_jump_chain(
+        &self,
+        jump_spec: &str,
+        fallback_user: &str,
+        depth: u8,
+        visited: &mut HashSet<String>,
+    ) -> anyhow::Result<Box<OpenSshRequest>> {
+        if depth > 3 {
+            anyhow::bail!("SSH ProxyJump chain exceeds maximum depth (3)");
+        }
+        let spec = jump_spec.trim();
+        if spec.is_empty() {
+            anyhow::bail!("Jump host cannot be empty");
+        }
+        let saved = {
+            let store = self.saved_store.read();
+            store
+                .sessions
+                .iter()
+                .find(|s| {
+                    s.protocol == SavedProtocol::Ssh
+                        && (s.id == spec || s.name.eq_ignore_ascii_case(spec))
+                })
+                .cloned()
+        };
+        if let Some(saved) = saved {
+            let key = format!("id:{}", saved.id);
+            if !visited.insert(key) {
+                anyhow::bail!("Circular SSH ProxyJump reference detected ('{}')", saved.name);
+            }
+            let password = crate::storage::CredentialVault::get_secret(&saved.id);
+            let passphrase = if saved.key_path.is_some() {
+                password.clone()
+            } else {
+                None
+            };
+            let mut jump_req = OpenSshRequest {
+                saved_id: Some(saved.id.clone()),
+                host: Some(saved.host.clone()),
+                port: Some(saved.port),
+                username: Some(saved.username.clone()),
+                password,
+                key_path: saved.key_path.clone(),
+                passphrase,
+                auth_method: Some(saved.auth_method),
+                cols: None,
+                rows: None,
+                title: Some(saved.name.clone()),
+                strict_host_key: None,
+                jump_host: saved.jump_host.clone(),
+                jump_resolved: None,
+                agent_forwarding: saved.agent_forwarding,
+            };
+            if let Some(ref next_jump) = saved.jump_host
+                && !next_jump.trim().is_empty()
+            {
+                jump_req.jump_resolved = Some(self.resolve_jump_chain(
+                    next_jump,
+                    &saved.username,
+                    depth + 1,
+                    visited,
+                )?);
+            }
+            return Ok(Box::new(jump_req));
+        }
+
+        // Parse raw `[user@]host[:port]` (also `[ipv6]:port`).
+        let (user, host_port) = if let Some((u, rest)) = spec.split_once('@') {
+            let u = u.trim();
+            (
+                if u.is_empty() { fallback_user } else { u },
+                rest.trim(),
+            )
+        } else {
+            (fallback_user, spec)
+        };
+        let (host, port) = if let Some(rest) = host_port.strip_prefix('[') {
+            if let Some((addr, after)) = rest.split_once(']') {
+                let p = after
+                    .strip_prefix(':')
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .unwrap_or(22);
+                (addr.trim().to_string(), p)
+            } else {
+                (host_port.to_string(), 22)
+            }
+        } else if let Some((h, p)) = host_port.rsplit_once(':')
+            && !h.contains(':')
+            && let Ok(port_num) = p.parse::<u16>()
+        {
+            (h.trim().to_string(), port_num)
+        } else {
+            (host_port.to_string(), 22)
+        };
+        if host.is_empty() {
+            anyhow::bail!("Invalid SSH jump host specification: '{spec}'");
+        }
+        let raw_key = format!("raw:{}@{}:{}", user, host.to_ascii_lowercase(), port);
+        if !visited.insert(raw_key) {
+            anyhow::bail!("Circular SSH ProxyJump reference detected ('{spec}')");
+        }
+        Ok(Box::new(OpenSshRequest {
+            host: Some(host),
+            port: Some(port),
+            username: Some(user.to_string()),
+            auth_method: Some(AuthMethod::Auto),
+            ..Default::default()
+        }))
+    }
+
+    fn resolve_ssh_request(&self, req: &mut OpenSshRequest) -> anyhow::Result<Option<String>> {
+        let mut startup_command = None;
+        if let Some(ref saved_id) = req.saved_id {
+            let saved = self
+                .get_saved_session(saved_id)
+                .ok_or_else(|| anyhow::anyhow!("Saved session '{saved_id}' not found"))?;
+            if saved.protocol != SavedProtocol::Ssh {
+                anyhow::bail!("Saved session '{saved_id}' is not an SSH profile");
+            }
+            if req.host.is_none() {
+                req.host = Some(saved.host.clone());
+            }
+            if req.port.is_none() {
+                req.port = Some(saved.port);
+            }
+            if req.username.is_none() {
+                req.username = Some(saved.username.clone());
+            }
+            if req.auth_method.is_none() {
+                req.auth_method = Some(saved.auth_method);
+            }
+            if req.key_path.is_none() {
+                req.key_path = saved.key_path.clone();
+            }
+            if req.title.is_none() {
+                req.title = Some(saved.name.clone());
+            }
+            if req.jump_host.is_none() {
+                req.jump_host = saved.jump_host.clone();
+            }
+            if !req.agent_forwarding {
+                req.agent_forwarding = saved.agent_forwarding;
+            }
+            if req.password.is_none() {
+                req.password = crate::storage::CredentialVault::get_secret(&saved.id);
+            }
+            startup_command = saved.startup_command.clone();
+            // For key auth the stored secret is the key's passphrase.
+            if req.passphrase.is_none() && req.key_path.is_some() {
+                req.passphrase = req.password.clone();
+            }
+        }
+        if req.jump_resolved.is_none()
+            && let Some(ref jump_spec) = req.jump_host
+            && !jump_spec.trim().is_empty()
+        {
+            let mut visited = HashSet::new();
+            if let Some(ref id) = req.saved_id {
+                visited.insert(format!("id:{id}"));
+            }
+            let fallback_user = req
+                .username
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("root");
+            if let Some(ref h) = req.host
+                && !h.trim().is_empty()
+            {
+                visited.insert(format!(
+                    "raw:{}@{}:{}",
+                    fallback_user,
+                    h.trim().to_ascii_lowercase(),
+                    req.port.unwrap_or(22)
+                ));
+            }
+            req.jump_resolved = Some(self.resolve_jump_chain(
+                jump_spec,
+                fallback_user,
+                1,
+                &mut visited,
+            )?);
+        }
+        Ok(startup_command)
+    }
+
     /// Connects and authenticates once, then hangs up — a "Test connection" that never
     /// creates a session, so nothing appears in the tab list.
-    pub async fn test_ssh(&self, req: OpenSshRequest) -> anyhow::Result<()> {
+    pub async fn test_ssh(&self, mut req: OpenSshRequest) -> anyhow::Result<()> {
+        let _ = self.resolve_ssh_request(&mut req)?;
         let spawner = self
             .spawner
             .read()
@@ -1128,42 +1342,7 @@ impl SessionManager {
             .clone()
             .ok_or_else(|| anyhow::anyhow!("No SessionSpawner registered"))?;
 
-        // Resolve saved session details if saved_id was passed
-        let mut startup_command = None;
-        if let Some(ref saved_id) = req.saved_id {
-            let saved = self
-                .get_saved_session(saved_id)
-                .ok_or_else(|| anyhow::anyhow!("Saved session '{saved_id}' not found"))?;
-            if saved.protocol != SavedProtocol::Ssh {
-                anyhow::bail!("Saved session '{saved_id}' is not an SSH profile");
-            }
-            if req.host.is_none() {
-                req.host = Some(saved.host.clone());
-            }
-            if req.port.is_none() {
-                req.port = Some(saved.port);
-            }
-            if req.username.is_none() {
-                req.username = Some(saved.username.clone());
-            }
-            if req.auth_method.is_none() {
-                req.auth_method = Some(saved.auth_method);
-            }
-            if req.key_path.is_none() {
-                req.key_path = saved.key_path.clone();
-            }
-            if req.title.is_none() {
-                req.title = Some(saved.name.clone());
-            }
-            if req.password.is_none() {
-                req.password = crate::storage::CredentialVault::get_secret(&saved.id);
-            }
-            startup_command = saved.startup_command.clone();
-            // For key auth the stored secret is the key's passphrase.
-            if req.passphrase.is_none() && req.key_path.is_some() {
-                req.passphrase = req.password.clone();
-            }
-        }
+        let startup_command = self.resolve_ssh_request(&mut req)?;
 
         let host = req
             .host
@@ -1422,5 +1601,52 @@ mod tests {
 
         assert!(mgr.toggle_saved_favorite("missing-id").is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn resolve_ssh_request_resolves_saved_jump_chain_and_detects_cycles() {
+        let mut store = SessionStore::default();
+        let bastion = SavedSession::new_ssh("bastion", "10.0.0.10", 2222, "jump");
+        let mut target = SavedSession::new_ssh("prod", "10.0.1.50", 22, "deploy");
+        target.jump_host = Some("bastion".to_string());
+        target.agent_forwarding = true;
+        let target_id = target.id.clone();
+
+        store.upsert(bastion);
+        store.upsert(target);
+
+        let mgr = SessionManager::new(store, AppSettings::default());
+        let mut req = OpenSshRequest {
+            saved_id: Some(target_id.clone()),
+            ..Default::default()
+        };
+        mgr.resolve_ssh_request(&mut req).unwrap();
+        assert!(req.agent_forwarding);
+        let resolved = req.jump_resolved.expect("bastion resolved");
+        assert_eq!(resolved.host.as_deref(), Some("10.0.0.10"));
+        assert_eq!(resolved.port, Some(2222));
+        assert_eq!(resolved.username.as_deref(), Some("jump"));
+
+        // Raw user@host:port syntax also resolves cleanly.
+        let mut raw_req = OpenSshRequest {
+            host: Some("10.0.2.5".to_string()),
+            username: Some("app".to_string()),
+            jump_host: Some("ops@jump.internal:2200".to_string()),
+            ..Default::default()
+        };
+        mgr.resolve_ssh_request(&mut raw_req).unwrap();
+        let raw_jump = raw_req.jump_resolved.expect("raw jump resolved");
+        assert_eq!(raw_jump.host.as_deref(), Some("jump.internal"));
+        assert_eq!(raw_jump.port, Some(2200));
+        assert_eq!(raw_jump.username.as_deref(), Some("ops"));
+
+        // Self-cycle is rejected.
+        let mut cycle_req = OpenSshRequest {
+            saved_id: Some(target_id.clone()),
+            jump_host: Some(target_id),
+            ..Default::default()
+        };
+        let err = mgr.resolve_ssh_request(&mut cycle_req).unwrap_err();
+        assert!(err.to_string().contains("Circular"), "unexpected error: {err}");
     }
 }

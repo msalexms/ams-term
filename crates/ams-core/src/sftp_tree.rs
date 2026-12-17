@@ -5,7 +5,14 @@ use std::collections::HashSet;
 use std::path::{Component, Path};
 use std::sync::atomic::Ordering;
 
-use crate::sftp::{Progress, SftpClient, SftpEntry};
+use crate::sftp::{CANCELLED_MSG, CancelFlag, Progress, SftpClient, SftpEntry};
+
+fn check_cancelled(cancel: Option<&CancelFlag>) -> anyhow::Result<()> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        anyhow::bail!("{CANCELLED_MSG}");
+    }
+    Ok(())
+}
 
 /// `dir` + `name` with exactly one `/` between them.
 pub fn join(dir: &str, name: &str) -> String {
@@ -116,18 +123,34 @@ pub async fn copy_tree(
     is_dir: bool,
     progress: Option<Progress>,
 ) -> anyhow::Result<()> {
+    copy_tree_cancellable(c, src, dst, is_dir, progress, None).await
+}
+
+/// Copies a file or folder on the server, aborting if `cancel` becomes true.
+pub async fn copy_tree_cancellable(
+    c: &dyn SftpClient,
+    src: &str,
+    dst: &str,
+    is_dir: bool,
+    progress: Option<Progress>,
+    cancel: Option<CancelFlag>,
+) -> anyhow::Result<()> {
+    check_cancelled(cancel.as_ref())?;
     if !is_dir {
-        return c.copy_file(src, dst, progress).await.map(|_| ());
+        return c.copy_file_cancellable(src, dst, progress, cancel).await.map(|_| ());
     }
     let mut stack = vec![(src.to_string(), dst.to_string())];
     while let Some((s, d)) = stack.pop() {
+        check_cancelled(cancel.as_ref())?;
         c.mkdir(&d).await?;
         for e in children(c.list_dir(&s).await?) {
+            check_cancelled(cancel.as_ref())?;
             let target = join(&d, validate_entry_name(&e.name)?);
             if e.is_dir && !e.is_symlink {
                 stack.push((e.path, target));
             } else {
-                c.copy_file(&e.path, &target, progress.clone()).await?;
+                c.copy_file_cancellable(&e.path, &target, progress.clone(), cancel.clone())
+                    .await?;
             }
         }
     }
@@ -142,18 +165,37 @@ pub async fn download_tree(
     local: &Path,
     progress: Option<Progress>,
 ) -> anyhow::Result<u64> {
+    download_tree_cancellable(c, remote, is_dir, local, progress, None).await
+}
+
+/// Downloads a file or folder to `local`, aborting if `cancel` becomes true.
+pub async fn download_tree_cancellable(
+    c: &dyn SftpClient,
+    remote: &str,
+    is_dir: bool,
+    local: &Path,
+    progress: Option<Progress>,
+    cancel: Option<CancelFlag>,
+) -> anyhow::Result<u64> {
+    check_cancelled(cancel.as_ref())?;
     if !is_dir {
-        return c.download_file_progress(remote, local, progress).await;
+        return c
+            .download_file_cancellable(remote, local, progress, cancel)
+            .await;
     }
     let (mut bytes, mut stack) = (0u64, vec![(remote.to_string(), local.to_path_buf())]);
     while let Some((r, l)) = stack.pop() {
+        check_cancelled(cancel.as_ref())?;
         std::fs::create_dir_all(&l)?;
         for e in children(c.list_dir(&r).await?) {
+            check_cancelled(cancel.as_ref())?;
             let target = l.join(validate_entry_name(&e.name)?);
             if e.is_dir && !e.is_symlink {
                 stack.push((e.path, target));
             } else {
-                bytes += c.download_file_progress(&e.path, &target, progress.clone()).await?;
+                bytes += c
+                    .download_file_cancellable(&e.path, &target, progress.clone(), cancel.clone())
+                    .await?;
             }
         }
     }
@@ -179,11 +221,26 @@ pub async fn upload_tree(
     remote: &str,
     progress: Option<Progress>,
 ) -> anyhow::Result<u64> {
+    upload_tree_cancellable(c, local, remote, progress, None).await
+}
+
+/// Uploads a local file or folder to `remote`, aborting if `cancel` becomes true.
+pub async fn upload_tree_cancellable(
+    c: &dyn SftpClient,
+    local: &Path,
+    remote: &str,
+    progress: Option<Progress>,
+    cancel: Option<CancelFlag>,
+) -> anyhow::Result<u64> {
+    check_cancelled(cancel.as_ref())?;
     if !local.is_dir() {
-        return c.upload_file_progress(local, remote, progress).await;
+        return c
+            .upload_file_cancellable(local, remote, progress, cancel)
+            .await;
     }
     let (mut bytes, mut stack) = (0u64, vec![(local.to_path_buf(), remote.to_string())]);
     while let Some((l, r)) = stack.pop() {
+        check_cancelled(cancel.as_ref())?;
         // The folder may already exist (merging into it): that is fine.
         if c.mkdir(&r).await.is_err() && c.stat(&r).await.map(|e| !e.is_dir).unwrap_or(true) {
             anyhow::bail!("Cannot create remote folder '{r}'");
@@ -191,12 +248,15 @@ pub async fn upload_tree(
         let mut items: Vec<_> = std::fs::read_dir(&l)?.flatten().collect();
         items.sort_by_key(|e| e.file_name());
         for e in items {
+            check_cancelled(cancel.as_ref())?;
             let name = e.file_name().to_string_lossy().to_string();
             let target = join(&r, validate_entry_name(&name)?);
             if e.file_type().map(|t| t.is_dir() && !t.is_symlink()).unwrap_or(false) {
                 stack.push((e.path(), target));
             } else {
-                bytes += c.upload_file_progress(&e.path(), &target, progress.clone()).await?;
+                bytes += c
+                    .upload_file_cancellable(&e.path(), &target, progress.clone(), cancel.clone())
+                    .await?;
             }
         }
     }
@@ -440,5 +500,23 @@ mod tests {
         assert_eq!(t.read_file("/dest/a/sub/two.txt", 0).await.unwrap(), b"22");
         upload_tree(&t, &tmp.join("a"), "/dest/a", None).await.unwrap();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn cancellable_tree_aborts_before_moving_files() {
+        let s = sample();
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let tmp = std::env::temp_dir().join(format!("ams-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let err = download_tree_cancellable(&s, "/a", true, &tmp.join("a"), None, Some(flag.clone()))
+            .await
+            .unwrap_err();
+        assert!(crate::sftp::is_cancelled_err(&err), "unexpected error: {err}");
+        assert!(!tmp.join("a").exists());
+
+        let err2 = copy_tree_cancellable(&s, "/a", "/a copy", true, None, Some(flag))
+            .await
+            .unwrap_err();
+        assert!(crate::sftp::is_cancelled_err(&err2));
     }
 }

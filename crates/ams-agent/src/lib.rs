@@ -552,6 +552,9 @@ async fn open_ssh_handler(
         rows: body.rows,
         title: body.title,
         strict_host_key: body.strict_host_key,
+        jump_host: None,
+        jump_resolved: None,
+        agent_forwarding: false,
     };
     let session = state
         .manager
@@ -1705,6 +1708,9 @@ async fn run_tool(
                 rows: arg_u64(args, "rows").and_then(|v| u16::try_from(v).ok()),
                 title: arg_str(args, "title"),
                 strict_host_key: None,
+                jump_host: arg_str(args, "jump_host"),
+                jump_resolved: None,
+                agent_forwarding: false,
             };
             let session = manager
                 .open_ssh(req)

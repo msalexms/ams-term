@@ -73,14 +73,29 @@ pub fn install_fonts(ctx: &egui::Context, preferred_mono: &str) {
         }
     }
 
-    let ui_font_candidates = [
-        r"C:\Windows\Fonts\SegUIVar.ttf",
+    let mut ui_font_candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let user_fonts = Path::new(&local).join("Microsoft").join("Windows").join("Fonts");
+        for name in [
+            "Inter-Regular.ttf",
+            "Geist-Regular.ttf",
+            "SegoeUI.ttf",
+        ] {
+            ui_font_candidates.push(user_fonts.join(name));
+        }
+    }
+    for sys_path in [
+        r"C:\Windows\Fonts\Inter-Regular.ttf",
+        r"C:\Windows\Fonts\Geist-Regular.ttf",
         r"C:\Windows\Fonts\segoeui.ttf",
-    ];
-    for path_str in ui_font_candidates {
-        let p = Path::new(path_str);
+        r"C:\Windows\Fonts\SegUIVar.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+    ] {
+        ui_font_candidates.push(std::path::PathBuf::from(sys_path));
+    }
+    for p in ui_font_candidates {
         if p.exists()
-            && let Ok(bytes) = std::fs::read(p)
+            && let Ok(bytes) = std::fs::read(&p)
         {
             fonts
                 .font_data

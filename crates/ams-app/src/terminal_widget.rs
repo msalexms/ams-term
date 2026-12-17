@@ -141,10 +141,11 @@ pub fn render_terminal_pane(
     } else {
         theme.border
     };
+    let stroke_w = if opts.multi_exec_active { 2.0 } else { 1.0 };
     painter.rect_stroke(
-        rect.shrink(0.5),
+        rect.shrink(stroke_w * 0.5),
         radius,
-        Stroke::new(if opts.multi_exec_active { 1.5 } else { 1.0 }, border_color),
+        Stroke::new(stroke_w, border_color),
         egui::StrokeKind::Inside,
     );
 
@@ -212,7 +213,16 @@ pub fn render_terminal_pane(
 
         let ai_recent = session.is_ai_active_recently();
         let spark_space = if ai_recent { 4.0 + 12.0 } else { 0.0 };
-        let right_limit = controls_left;
+        let bcast_galley = opts.multi_exec_active.then(|| {
+            ui.painter().layout_no_wrap(
+                "BROADCAST".to_string(),
+                FontId::proportional(9.5),
+                theme.status_warn,
+            )
+        });
+        let bcast_w = bcast_galley.as_ref().map(|g| g.size().x + 12.0).unwrap_or(0.0);
+        let bcast_space = if bcast_w > 0.0 { bcast_w + 6.0 } else { 0.0 };
+        let right_limit = (controls_left - bcast_space).max(cursor_x);
         let max_title_w = (right_limit - cursor_x - spark_space).max(0.0);
         let title_font = FontId::proportional(12.0);
         let title_color = if opts.is_focused {
@@ -244,6 +254,31 @@ pub fn render_terminal_pane(
                     theme.accent,
                 );
             }
+        }
+        if let Some(galley) = bcast_galley {
+            let pill_rect = Rect::from_min_size(
+                Pos2::new(controls_left - bcast_w, mid_y - 9.0),
+                Vec2::new(bcast_w, 18.0),
+            );
+            painter.rect_filled(
+                pill_rect,
+                CornerRadius::same(5),
+                theme.status_warn.gamma_multiply(0.18),
+            );
+            painter.rect_stroke(
+                pill_rect,
+                CornerRadius::same(5),
+                Stroke::new(1.0, theme.status_warn.gamma_multiply(0.75)),
+                egui::StrokeKind::Inside,
+            );
+            painter.galley(
+                Pos2::new(
+                    pill_rect.center().x - galley.size().x * 0.5,
+                    pill_rect.center().y - galley.size().y * 0.5,
+                ),
+                galley,
+                theme.status_warn,
+            );
         }
 
         if opts.is_split {

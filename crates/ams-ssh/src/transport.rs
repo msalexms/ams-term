@@ -1,5 +1,7 @@
 //! SSH session transport, PTY bridge, and [`SessionSpawner`] implementation.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -52,6 +54,7 @@ impl SessionSpawner for SshSpawner {
 /// subsystem lazily on first use.
 pub struct SshTransport {
     handle: Arc<russh::client::Handle<SshHandler>>,
+    jump_handles: Vec<Arc<russh::client::Handle<SshHandler>>>,
     cmd_tx: mpsc::UnboundedSender<SshCmd>,
     sftp: Arc<SshSftpClient>,
     tunnels: Arc<SshTunnelManager>,
@@ -95,6 +98,11 @@ impl SessionTransport for SshTransport {
             .handle
             .disconnect(russh::Disconnect::ByApplication, "", "en")
             .await;
+        for jump in self.jump_handles.iter().rev() {
+            let _ = jump
+                .disconnect(russh::Disconnect::ByApplication, "", "en")
+                .await;
+        }
         Ok(())
     }
 
@@ -105,6 +113,158 @@ impl SessionTransport for SshTransport {
     fn tunnels(&self) -> Option<Arc<dyn TunnelController>> {
         Some(self.tunnels.clone())
     }
+
+    async fn exec_command(&self, command: &str, timeout: Duration) -> anyhow::Result<String> {
+        const MAX_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+        let handle = self.handle.clone();
+        let command_bytes = command.as_bytes().to_vec();
+        tokio::time::timeout(timeout, async move {
+            let mut channel = handle
+                .channel_open_session()
+                .await
+                .map_err(|err| anyhow::anyhow!("SSH exec channel open failed: {err}"))?;
+            channel
+                .exec(true, command_bytes)
+                .await
+                .map_err(|err| anyhow::anyhow!("SSH exec failed: {err}"))?;
+            let mut out = Vec::new();
+            while let Some(msg) = channel.wait().await {
+                match msg {
+                    ChannelMsg::Data { data } => {
+                        let remaining = MAX_OUTPUT_BYTES.saturating_sub(out.len());
+                        if remaining == 0 {
+                            break;
+                        }
+                        let take = remaining.min(data.len());
+                        out.extend_from_slice(&data[..take]);
+                        if out.len() >= MAX_OUTPUT_BYTES {
+                            break;
+                        }
+                    }
+                    ChannelMsg::Eof | ChannelMsg::Close => break,
+                    _ => {}
+                }
+            }
+            let _ = channel.close().await;
+            Ok(String::from_utf8_lossy(&out).into_owned())
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("Background SSH command timed out after {timeout:?}"))?
+    }
+}
+
+fn connect_authenticated<'a>(
+    req: &'a OpenSshRequest,
+    depth: u8,
+) -> Pin<
+    Box<
+        dyn Future<
+                Output = anyhow::Result<(
+                    russh::client::Handle<SshHandler>,
+                    Vec<Arc<russh::client::Handle<SshHandler>>>,
+                )>,
+            > + Send
+            + 'a,
+    >,
+> {
+    Box::pin(async move {
+        if depth > 3 {
+            anyhow::bail!("SSH ProxyJump chain exceeds maximum depth (3)");
+        }
+        let host = req
+            .host
+            .as_deref()
+            .map(str::trim)
+            .filter(|host| !host.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("SSH host is required"))?
+            .to_string();
+        let port = req.port.unwrap_or(22);
+        let username = req
+            .username
+            .as_deref()
+            .map(str::trim)
+            .filter(|username| !username.is_empty())
+            .unwrap_or("root")
+            .to_string();
+        let auth_method = req.auth_method.unwrap_or(AuthMethod::Auto);
+        let strict_host_key = req.strict_host_key != Some(false);
+
+        let config = Arc::new(russh::client::Config {
+            keepalive_interval: Some(Duration::from_secs(20)),
+            keepalive_max: 3,
+            ..Default::default()
+        });
+        let handler = SshHandler::new(host.clone(), port, strict_host_key, req.agent_forwarding);
+
+        let (mut handle, mut ancestors) = if let Some(jump_req) = req.jump_resolved.as_deref() {
+            let (jump_handle, ancestors) = connect_authenticated(jump_req, depth + 1).await?;
+            let jump_arc = Arc::new(jump_handle);
+            let channel = match jump_arc
+                .channel_open_direct_tcpip(host.clone(), port as u32, "127.0.0.1".to_string(), 0)
+                .await
+            {
+                Ok(ch) => ch,
+                Err(err) => {
+                    let _ = jump_arc
+                        .disconnect(russh::Disconnect::ByApplication, "", "en")
+                        .await;
+                    for anc in ancestors.iter().rev() {
+                        let _ = anc
+                            .disconnect(russh::Disconnect::ByApplication, "", "en")
+                            .await;
+                    }
+                    return Err(anyhow::anyhow!(
+                        "Failed to open ProxyJump channel to {host}:{port}: {err}"
+                    ));
+                }
+            };
+            let handle = match russh::client::connect_stream(config, channel.into_stream(), handler).await
+            {
+                Ok(h) => h,
+                Err(err) => {
+                    let _ = jump_arc
+                        .disconnect(russh::Disconnect::ByApplication, "", "en")
+                        .await;
+                    for anc in ancestors.iter().rev() {
+                        let _ = anc
+                            .disconnect(russh::Disconnect::ByApplication, "", "en")
+                            .await;
+                    }
+                    return Err(anyhow::anyhow!(
+                        "Failed to connect to SSH server {username}@{host}:{port} via jump host: {err}"
+                    ));
+                }
+            };
+            let mut all_jumps = ancestors;
+            all_jumps.push(jump_arc);
+            (handle, all_jumps)
+        } else {
+            let handle = russh::client::connect(config, (host.as_str(), port), handler)
+                .await
+                .map_err(|err| {
+                    anyhow::anyhow!(
+                        "Failed to connect to SSH server {username}@{host}:{port}: {err}"
+                    )
+                })?;
+            (handle, Vec::new())
+        };
+
+        if let Err(err) =
+            authenticate_handle(&mut handle, &username, &host, port, req, auth_method).await
+        {
+            let _ = handle
+                .disconnect(russh::Disconnect::ByApplication, "", "en")
+                .await;
+            for anc in ancestors.drain(..).rev() {
+                let _ = anc
+                    .disconnect(russh::Disconnect::ByApplication, "", "en")
+                    .await;
+            }
+            return Err(err);
+        }
+
+        Ok((handle, ancestors))
+    })
 }
 
 /// Connects to an SSH server, authenticates, opens an interactive PTY shell,
@@ -130,30 +290,8 @@ pub async fn spawn_ssh_session(
         .to_string();
     let cols = req.cols.unwrap_or(120).max(2);
     let rows = req.rows.unwrap_or(36).max(2);
-    let auth_method = req.auth_method.unwrap_or(AuthMethod::Auto);
-    // Host key mismatches are rejected unless the caller explicitly opted out.
-    let strict_host_key = req.strict_host_key != Some(false);
 
-    let config = Arc::new(russh::client::Config {
-        keepalive_interval: Some(Duration::from_secs(20)),
-        keepalive_max: 3,
-        ..Default::default()
-    });
-    let handler = SshHandler::new(host.clone(), port, strict_host_key);
-    let mut handle = russh::client::connect(config, (host.as_str(), port), handler)
-        .await
-        .map_err(|err| {
-            anyhow::anyhow!("Failed to connect to SSH server {username}@{host}:{port}: {err}")
-        })?;
-
-    if let Err(err) =
-        authenticate_handle(&mut handle, &username, &host, port, req, auth_method).await
-    {
-        let _ = handle
-            .disconnect(russh::Disconnect::ByApplication, "", "en")
-            .await;
-        return Err(err);
-    }
+    let (handle, jump_handles) = connect_authenticated(req, 0).await?;
 
     let channel = handle.channel_open_session().await.map_err(|err| {
         anyhow::anyhow!("SSH channel open failed for {username}@{host}:{port}: {err}")
@@ -162,6 +300,11 @@ pub async fn spawn_ssh_session(
         .request_pty(false, "xterm-256color", cols as u32, rows as u32, 0, 0, &[])
         .await
         .map_err(|err| anyhow::anyhow!("SSH PTY request failed: {err}"))?;
+    if req.agent_forwarding
+        && let Err(err) = channel.agent_forward(false).await
+    {
+        tracing::warn!("SSH agent forwarding request failed: {err}");
+    }
     channel
         .request_shell(true)
         .await
@@ -175,6 +318,7 @@ pub async fn spawn_ssh_session(
 
     let session_for_task = session.clone();
     let handle_for_task = handle.clone();
+    let jumps_for_task = jump_handles.clone();
     tokio::spawn(async move {
         let mut cmd_rx = cmd_rx;
         let mut exit_code: Option<i32> = None;
@@ -233,6 +377,11 @@ pub async fn spawn_ssh_session(
         let _ = handle_for_task
             .disconnect(russh::Disconnect::ByApplication, "", "en")
             .await;
+        for jump in jumps_for_task.iter().rev() {
+            let _ = jump
+                .disconnect(russh::Disconnect::ByApplication, "", "en")
+                .await;
+        }
     });
 
     // Terminal DSR/DA replies and other terminal-generated input go through the
@@ -246,6 +395,7 @@ pub async fn spawn_ssh_session(
 
     Ok(Arc::new(SshTransport {
         handle,
+        jump_handles,
         cmd_tx,
         sftp,
         tunnels,
@@ -289,6 +439,9 @@ mod tests {
             rows: Some(24),
             title: None,
             strict_host_key: None,
+            jump_host: None,
+            jump_resolved: None,
+            agent_forwarding: false,
         }
     }
 

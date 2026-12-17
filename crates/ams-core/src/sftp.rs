@@ -1,6 +1,6 @@
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,17 @@ pub struct SftpEntry {
 
 /// Bytes moved so far; shared with the UI so it can draw a progress bar.
 pub type Progress = Arc<AtomicU64>;
+
+/// Shared cancellation flag checked between SFTP transfer chunks and files.
+pub type CancelFlag = Arc<AtomicBool>;
+
+/// Canonical error message emitted when a user cancels an SFTP transfer.
+pub const CANCELLED_MSG: &str = "Transfer cancelled";
+
+/// Returns `true` when `err` represents a user-initiated transfer cancellation.
+pub fn is_cancelled_err(err: &anyhow::Error) -> bool {
+    err.to_string().contains(CANCELLED_MSG)
+}
 
 #[async_trait]
 pub trait SftpClient: Send + Sync {
@@ -80,6 +91,51 @@ pub trait SftpClient: Send + Sync {
             p.fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(data.len() as u64)
+    }
+    async fn upload_file_cancellable(
+        &self,
+        local_path: &Path,
+        remote_path: &str,
+        progress: Option<Progress>,
+        cancel: Option<CancelFlag>,
+    ) -> anyhow::Result<u64> {
+        if cancel
+            .as_ref()
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            anyhow::bail!("{CANCELLED_MSG}");
+        }
+        self.upload_file_progress(local_path, remote_path, progress).await
+    }
+    async fn download_file_cancellable(
+        &self,
+        remote_path: &str,
+        local_path: &Path,
+        progress: Option<Progress>,
+        cancel: Option<CancelFlag>,
+    ) -> anyhow::Result<u64> {
+        if cancel
+            .as_ref()
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            anyhow::bail!("{CANCELLED_MSG}");
+        }
+        self.download_file_progress(remote_path, local_path, progress).await
+    }
+    async fn copy_file_cancellable(
+        &self,
+        src: &str,
+        dst: &str,
+        progress: Option<Progress>,
+        cancel: Option<CancelFlag>,
+    ) -> anyhow::Result<u64> {
+        if cancel
+            .as_ref()
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            anyhow::bail!("{CANCELLED_MSG}");
+        }
+        self.copy_file(src, dst, progress).await
     }
     /// Sets the permission bits (`chmod`) of a file or folder.
     async fn set_permissions(&self, path: &str, mode: u32) -> anyhow::Result<()> {
