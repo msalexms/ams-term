@@ -1104,7 +1104,7 @@ impl AmsTermApp {
                                     ),
                                 )
                             } else {
-                                (0.0, "Connecting…".to_string())
+                                (0.0, "Working…".to_string())
                             };
                             let bar_h = 6.0;
                             let (rect, _) = ui.allocate_exact_size(
@@ -1490,6 +1490,8 @@ impl AmsTermApp {
         if let Some(d) = self.editor.doc_mut(doc_id) {
             d.saving = true;
         }
+        // Slow saves (big files, slow links) show a "Saving…" card with a moving bar.
+        let (tid, _, _) = self.begin_transfer(format!("Saving {path}"));
         let tx = self.bg_tx.clone();
         let ctx2 = ctx.clone();
         self.runtime.spawn(async move {
@@ -1502,6 +1504,7 @@ impl AmsTermApp {
                     doc_id,
                     message: "changed on the server since you opened it".into(),
                 });
+                let _ = tx.send(BgMessage::TransferFinished(tid));
                 ctx2.request_repaint();
                 return;
             }
@@ -1528,6 +1531,7 @@ impl AmsTermApp {
                     let _ = tx.send(BgMessage::EditorSaveFailed { doc_id, error });
                 }
             }
+            let _ = tx.send(BgMessage::TransferFinished(tid));
             ctx2.request_repaint();
         });
     }

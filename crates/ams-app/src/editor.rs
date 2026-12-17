@@ -1306,7 +1306,13 @@ pub fn render_editor(
         let wrap = rule.word_wrap && doc.content.len() < HIGHLIGHT_LIMIT;
         let big = doc.content.len() > HIGHLIGHT_LIMIT;
         let read_only = doc.read_only;
-        let body_ui_rect = body;
+        // Huge files get a slim "file map" down the right edge (see below).
+        let map_rect = Rect::from_min_max(Pos2::new(body.right() - 14.0, body.top()), body.max);
+        let body_ui_rect = if doc.tail_of.is_some() {
+            Rect::from_min_max(body.min, Pos2::new(body.right() - 14.0, body.bottom()))
+        } else {
+            body
+        };
         let mut cursor_info = (1usize, 1usize, 0usize);
         let mut changed = false;
         let doc_name = doc.name.clone();
@@ -1498,56 +1504,84 @@ pub fn render_editor(
                         actions.push(AppAction::EditorWindow(doc.id, WindowMove::Earlier));
                     }
                 }
-                // Always-visible edge markers: what lies above/below the loaded part.
+                // File map: the whole file as a slim track down the right edge. The lit segment is
+                // the part loaded now, the notch inside it is where you're reading; arrows show
+                // that more lies above/below. Click or drag to jump anywhere.
                 let mb = |b: u64| b as f64 / 1048576.0;
                 let end = doc.win_start + doc.size_bytes as u64;
-                let top_text = if doc.win_start > 0 {
-                    if at_top && !doc.dirty {
-                        format!("▲  {:.1} MB above  ·  keep scrolling to load it", mb(doc.win_start))
-                    } else if at_top {
-                        format!("▲  {:.1} MB above  ·  save to load it", mb(doc.win_start))
-                    } else {
-                        format!("▲  {:.1} MB above", mb(doc.win_start))
-                    }
-                } else if at_top {
-                    "Start of file".to_string()
+                let id = egui::Id::NULL.with(("ams_file_map", doc.id));
+                let resp = ui.interact(map_rect, id, egui::Sense::click_and_drag());
+                let track = Rect::from_min_max(
+                    Pos2::new(map_rect.center().x - 3.0, map_rect.top() + 16.0),
+                    Pos2::new(map_rect.center().x + 3.0, map_rect.bottom() - 16.0),
+                );
+                let hot = resp.hovered() || resp.dragged();
+                ui.painter().rect_filled(track, CornerRadius::same(3), alpha(theme.fg_primary, if hot { 0.2 } else { 0.11 }));
+                let fy = |b: u64| track.top() + track.height() * (b as f32 / total.max(1) as f32).clamp(0.0, 1.0);
+                let y0 = fy(doc.win_start);
+                let y1 = fy(end).max(y0 + 10.0).min(track.bottom());
+                let lit = Rect::from_min_max(Pos2::new(track.left() - 1.0, y0), Pos2::new(track.right() + 1.0, y1));
+                let busy = doc.poll_inflight;
+                ui.painter().rect_filled(lit, CornerRadius::same(4), alpha(theme.accent, if busy { 0.45 } else { 0.9 }));
+                if doc.dirty {
+                    ui.painter().rect_stroke(lit.expand(1.0), CornerRadius::same(5), Stroke::new(1.0, theme.status_warn), egui::StrokeKind::Outside);
+                }
+                // Where you are inside the loaded part.
+                let content_h = scroll_out.content_size.y.max(1.0);
+                let reading = ((off + scroll_out.inner_rect.height() * 0.5) / content_h).clamp(0.0, 1.0);
+                let ry = lit.top() + lit.height() * reading;
+                ui.painter().line_segment(
+                    [Pos2::new(map_rect.center().x - 6.0, ry), Pos2::new(map_rect.center().x + 6.0, ry)],
+                    Stroke::new(2.0, theme.fg_primary),
+                );
+                // Arrows: more file above / below.
+                let arrow = |up: bool, lit_now: bool| {
+                    let c = Pos2::new(map_rect.center().x, if up { map_rect.top() + 8.0 } else { map_rect.bottom() - 8.0 });
+                    let d = if up { -1.0 } else { 1.0 };
+                    let pts = vec![c + Vec2::new(-4.5, -2.5 * d), c + Vec2::new(4.5, -2.5 * d), c + Vec2::new(0.0, 3.0 * d)];
+                    let col = alpha(theme.accent, if lit_now { 1.0 } else { 0.5 });
+                    ui.painter().add(egui::Shape::convex_polygon(pts, col, Stroke::NONE));
+                };
+                if doc.win_start > 0 {
+                    arrow(true, at_top);
+                }
+                if end + 1 < total {
+                    arrow(false, at_bottom);
+                }
+                let hover = if doc.dirty {
+                    "Save your changes to move to another part of the file".to_string()
                 } else {
-                    String::new()
+                    let f = resp
+                        .hover_pos()
+                        .map(|h| ((h.y - track.top()) / track.height()).clamp(0.0, 1.0));
+                    format!(
+                        "{:.1} MB above  ·  {:.1} MB below\n{}",
+                        mb(doc.win_start),
+                        mb(total.saturating_sub(end)),
+                        f.map_or("Click or drag to jump".to_string(), |f| format!(
+                            "Click to jump to {:.1} MB ({:.0}%)",
+                            mb((f as f64 * total as f64) as u64),
+                            f * 100.0
+                        ))
+                    )
                 };
-                let bottom_text = if end + 1 < total {
-                    if at_bottom && !doc.dirty {
-                        format!("▼  {:.1} MB below  ·  keep scrolling to load it", mb(total - end))
-                    } else if at_bottom {
-                        format!("▼  {:.1} MB below  ·  save to load it", mb(total - end))
-                    } else {
-                        format!("▼  {:.1} MB below", mb(total - end))
+                resp.clone().on_hover_text_at_pointer(hover);
+                if hot && !doc.dirty {
+                    if let Some(h) = resp.hover_pos() {
+                        ui.painter().line_segment(
+                            [Pos2::new(map_rect.left() + 2.0, h.y), Pos2::new(map_rect.right() - 2.0, h.y)],
+                            Stroke::new(1.5, alpha(theme.fg_primary, 0.7)),
+                        );
                     }
-                } else if at_bottom {
-                    "End of file".to_string()
-                } else {
-                    String::new()
-                };
-                let pill = |text: &str, top: bool, lit: bool| {
-                    if text.is_empty() {
-                        return;
-                    }
-                    let galley = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(11.0), theme.fg_primary);
-                    let size = galley.size() + Vec2::new(22.0, 8.0);
-                    let cx = body_ui_rect.center().x;
-                    let y = if top { body_ui_rect.top() + 8.0 } else { body_ui_rect.bottom() - 8.0 - size.y };
-                    let r = Rect::from_min_size(Pos2::new(cx - size.x / 2.0, y), size);
-                    let a = if lit { 0.95 } else { 0.7 };
-                    ui.painter().rect_filled(r, CornerRadius::same(255), alpha(theme.bg_panel, a));
-                    ui.painter().rect_stroke(
-                        r,
-                        CornerRadius::same(255),
-                        Stroke::new(1.0, alpha(theme.accent, if lit { 0.8 } else { 0.35 })),
-                        egui::StrokeKind::Inside,
-                    );
-                    ui.painter().galley(r.min + Vec2::new(11.0, 4.0), galley, theme.fg_primary);
-                };
-                pill(&top_text, true, at_top);
-                pill(&bottom_text, false, at_bottom);
+                }
+                if !doc.dirty
+                    && !doc.poll_inflight
+                    && (resp.drag_stopped() || resp.clicked())
+                    && let Some(p) = resp.interact_pointer_pos().or(resp.hover_pos())
+                {
+                    let f = ((p.y - track.top()) / track.height()).clamp(0.0, 1.0);
+                    actions.push(AppAction::EditorWindow(doc.id, WindowMove::Seek((f as f64 * total as f64) as u64)));
+                }
             }
         });
 
@@ -1564,114 +1598,16 @@ pub fn render_editor(
     let _ = dirty_now;
 
     // ── Status bar ──
-    ui.scope_builder(egui::UiBuilder::new().max_rect(status.shrink2(Vec2::new(12.0, 0.0))), |ui| {
-        ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let (ln, col, sel) = focused_edit;
-            let mut t = format!("Ln {ln}, Col {col}");
-            if sel > 0 {
-                t.push_str(&format!("  ·  {sel} selected"));
-            }
-            ui.label(RichText::new(t).font(FontId::monospace(11.0)).color(theme.fg_muted));
-            let d = &ed.docs[ed.active];
-            if let Some(total) = d.tail_of {
-                let mb = |b: u64| b as f64 / 1048576.0;
-                let (did, win_start, win_len, busy, dirty) =
-                    (d.id, d.win_start, d.size_bytes as u64, d.poll_inflight, d.dirty);
-                let mid = win_start + win_len / 2;
-                let pct = (mid as f64 / total.max(1) as f64 * 100.0).round();
-                ui.label(
-                    RichText::new(" BIG FILE ")
-                        .size(10.0)
-                        .strong()
-                        .color(theme.status_warn)
-                        .background_color(alpha(theme.status_warn, 0.16)),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "showing {:.1}–{:.1} MB of {:.1} MB  ·  {pct:.0}%",
-                        mb(win_start),
-                        mb(win_start + win_len),
-                        mb(total)
-                    ))
-                    .size(10.5)
-                    .color(theme.fg_primary),
-                )
-                .on_hover_text("This file is too big to open whole, so you see one part of it at a time. You can edit that part and save: only it is rewritten. Scroll past the top/bottom, use the bar, or Start / Earlier / Later / End to move (save first). Find searches the whole file. Follow at the end to watch it grow.");
-                // Position bar: the lit segment is the part loaded now. Click or drag to jump.
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(260.0, 18.0), egui::Sense::click_and_drag());
-                let track = Rect::from_center_size(rect.center(), Vec2::new(rect.width(), 6.0));
-                let hot = resp.hovered() || resp.dragged();
-                ui.painter().rect_filled(track, CornerRadius::same(3), alpha(theme.fg_primary, if hot { 0.2 } else { 0.13 }));
-                // Quarter ticks so distances read at a glance.
-                for q in 1..4 {
-                    let x = track.left() + track.width() * q as f32 / 4.0;
-                    ui.painter().line_segment(
-                        [Pos2::new(x, track.bottom() + 1.0), Pos2::new(x, track.bottom() + 4.0)],
-                        Stroke::new(1.0, alpha(theme.fg_muted, 0.4)),
-                    );
-                }
-                let frac = |b: u64| (b as f32 / total.max(1) as f32).clamp(0.0, 1.0);
-                let x0 = track.left() + track.width() * frac(win_start);
-                let x1 = (track.left() + track.width() * frac(win_start + win_len)).max(x0 + 8.0).min(track.right());
-                let lit = Rect::from_min_max(Pos2::new(x0, track.top() - 2.0), Pos2::new(x1, track.bottom() + 2.0));
-                ui.painter().rect_filled(lit, CornerRadius::same(4), theme.accent);
-                if dirty {
-                    ui.painter().rect_stroke(lit.expand(1.5), CornerRadius::same(5), Stroke::new(1.0, theme.status_warn), egui::StrokeKind::Outside);
-                }
-                if let Some(h) = resp.hover_pos().filter(|_| !dirty) {
-                    let f = ((h.x - track.left()) / track.width()).clamp(0.0, 1.0);
-                    ui.painter().line_segment(
-                        [Pos2::new(h.x.clamp(track.left(), track.right()), rect.top() + 1.0), Pos2::new(h.x.clamp(track.left(), track.right()), rect.bottom() - 1.0)],
-                        Stroke::new(1.5, alpha(theme.fg_primary, 0.7)),
-                    );
-                    resp.clone().on_hover_text_at_pointer(format!(
-                        "Jump to {:.1} MB ({:.0}%)",
-                        mb((f * total as f32) as u64),
-                        f * 100.0
-                    ));
-                } else if dirty {
-                    resp.clone().on_hover_text("Save your changes to move to another part of the file");
-                }
-                if !dirty
-                    && !busy
-                    && (resp.drag_stopped() || resp.clicked())
-                    && let Some(p) = resp.interact_pointer_pos().or(resp.hover_pos())
-                {
-                    let at = (((p.x - track.left()) / track.width()).clamp(0.0, 1.0) * total as f32) as u64;
-                    actions.push(AppAction::EditorWindow(did, WindowMove::Seek(at)));
-                }
-            } else if d.read_only {
-                ui.label(RichText::new("READ-ONLY").size(10.5).color(theme.status_warn));
-            }
-            if d.dirty {
-                ui.label(RichText::new("● modified").size(11.0).color(theme.status_warn));
-            }
-            {
-                let col = origin_color(theme, d);
-                let remote = !d.session_id.is_empty();
-                let text = if remote {
-                    format!("●  {}  ·  {}", d.origin, d.origin_detail)
-                } else {
-                    "●  This PC".to_string()
-                };
-                let resp = ui
-                    .add(
-                        egui::Label::new(RichText::new(text).size(11.0).color(col))
-                            .truncate()
-                            .sense(if remote { Sense::click() } else { Sense::hover() }),
-                    )
-                    .on_hover_text(if remote {
-                        format!("{}\nClick to go to this session's terminal", d.path)
-                    } else {
-                        d.path.clone()
-                    });
-                if remote && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    actions.push(AppAction::EditorGotoSession(d.session_id.clone()));
-                }
-            }
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    // The right-hand group (language, wrap, indent…) is placed first; the left group gets the
+    // space that remains, so long host names truncate instead of overlapping it.
+    let status_inner = status.shrink2(Vec2::new(12.0, 0.0));
+    let right_used = ui
+        .scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(status_inner)
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+            |ui| {
+                let d = &ed.docs[ed.active];
                 ui.spacing_mut().item_spacing.x = 2.0;
                 let key = rule_key(&file_name);
                 let mut new_rule: Option<EditorRule> = None;
@@ -1754,7 +1690,78 @@ pub fn render_editor(
                 if let Some(r) = new_rule {
                     actions.push(AppAction::EditorSetRule(r));
                 }
-            });
+            },
+        )
+        .response
+        .rect;
+    let left_rect = Rect::from_min_max(
+        status_inner.min,
+        Pos2::new((right_used.left() - 12.0).max(status_inner.left() + 40.0), status_inner.max.y),
+    );
+    ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let (ln, col, sel) = focused_edit;
+            let mut t = format!("Ln {ln}, Col {col}");
+            if sel > 0 {
+                t.push_str(&format!("  ·  {sel} selected"));
+            }
+            ui.label(RichText::new(t).font(FontId::monospace(11.0)).color(theme.fg_muted));
+            let d = &ed.docs[ed.active];
+            if let Some(total) = d.tail_of {
+                let mb = |b: u64| b as f64 / 1048576.0;
+                let (win_start, win_len) = (d.win_start, d.size_bytes as u64);
+                let mid = win_start + win_len / 2;
+                let pct = (mid as f64 / total.max(1) as f64 * 100.0).round();
+                ui.label(
+                    RichText::new(" BIG FILE ")
+                        .size(10.0)
+                        .strong()
+                        .color(theme.status_warn)
+                        .background_color(alpha(theme.status_warn, 0.16)),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "{:.1}–{:.1} of {:.1} MB · {pct:.0}%",
+                        mb(win_start),
+                        mb(win_start + win_len),
+                        mb(total)
+                    ))
+                    .size(10.5)
+                    .color(theme.fg_primary),
+                )
+                .on_hover_text("This file is too big to open whole, so you see one part of it at a time. You can edit that part and save: only it is rewritten. Scroll past the top/bottom, use the map on the right edge, or Start / Earlier / Later / End to move (save first). Find searches the whole file. Follow at the end to watch it grow.");
+            } else if d.read_only {
+                ui.label(RichText::new("READ-ONLY").size(10.5).color(theme.status_warn));
+            }
+            if d.saving {
+                ui.label(RichText::new("◌ Saving…").size(11.0).color(theme.accent));
+            } else if d.dirty {
+                ui.label(RichText::new("● modified").size(11.0).color(theme.status_warn));
+            }
+            {
+                let col = origin_color(theme, d);
+                let remote = !d.session_id.is_empty();
+                let text = if remote {
+                    format!("●  {}  ·  {}", d.origin, d.origin_detail)
+                } else {
+                    "●  This PC".to_string()
+                };
+                let resp = ui
+                    .add(
+                        egui::Label::new(RichText::new(text).size(11.0).color(col))
+                            .truncate()
+                            .sense(if remote { Sense::click() } else { Sense::hover() }),
+                    )
+                    .on_hover_text(if remote {
+                        format!("{}\nClick to go to this session's terminal", d.path)
+                    } else {
+                        d.path.clone()
+                    });
+                if remote && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    actions.push(AppAction::EditorGotoSession(d.session_id.clone()));
+                }
+            }
         });
     });
 }
@@ -1872,6 +1879,75 @@ mod tests {
         ed.select_bytes(id, &raw, at, at + 6);
         let (a, b) = ed.docs[0].pending_sel.unwrap();
         assert_eq!(&ed.docs[0].content[a..b], "NEEDLE");
+    }
+
+    /// Renders the editor headlessly at `width`, optionally clicking at `click`, and returns the
+    /// actions it produced.
+    fn frame_with(ed: &mut EditorState, width: f32, click: Option<egui::Pos2>) -> Vec<AppAction> {
+        let ctx = egui::Context::default();
+        let theme = AppTheme::from_name(ams_core::ThemeName::default());
+        let atlas = PixelIconAtlas::default();
+        let settings = AppSettings::default();
+        let mut actions = Vec::new();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 700.0));
+        for frame in 0..4 {
+            let mut input = egui::RawInput { screen_rect: Some(screen), time: Some(frame as f64 * 0.016), ..Default::default() };
+            if let Some(p) = click {
+                input.events.push(egui::Event::PointerMoved(p));
+                if frame == 2 || frame == 3 {
+                    input.events.push(egui::Event::PointerButton {
+                        pos: p,
+                        button: egui::PointerButton::Primary,
+                        pressed: frame == 2,
+                        modifiers: Default::default(),
+                    });
+                }
+            }
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(screen), |ui| {
+                    render_editor(ui, ed, &theme, &settings, &atlas, true, &mut actions);
+                });
+            });
+            out.textures_delta.clear();
+        }
+        actions
+    }
+
+    fn big_doc() -> EditorState {
+        let mut ed = EditorState::default();
+        let text = "[17/12/2026 02:32:37][DEBUG] some log line with a fair amount of text on it\n".repeat(400);
+        ed.open_remote(
+            "s".into(),
+            ("a-rather-long-session-name".into(), "dev@10.0.0.5:22".into()),
+            "/var/log/vfr/vfr-service-1.log".into(),
+            "vfr-service-1.log".into(),
+            text.into_bytes(),
+            None,
+        );
+        ed.mark_tail("s", "/var/log/vfr/vfr-service-1.log", 100_000_000, 61_300_000);
+        ed.visible = true;
+        ed
+    }
+
+    #[test]
+    fn big_file_editor_renders_at_any_width_without_panicking() {
+        for w in [320.0, 600.0, 1000.0, 1800.0] {
+            let mut ed = big_doc();
+            frame_with(&mut ed, w, None);
+        }
+    }
+
+    #[test]
+    fn clicking_the_file_map_jumps_to_that_part_of_the_file() {
+        let mut ed = big_doc();
+        // The map is the slim strip on the right edge, between the header and the status bar.
+        let acts = frame_with(&mut ed, 1000.0, Some(Pos2::new(1000.0 - 7.0, 350.0)));
+        let seek = acts.iter().find_map(|a| match a {
+            AppAction::EditorWindow(_, WindowMove::Seek(at)) => Some(*at),
+            _ => None,
+        });
+        let at = seek.expect("clicking the file map must ask to seek");
+        assert!(at > 20_000_000 && at < 80_000_000, "jump target {at} should be mid-file");
     }
 
     #[test]
