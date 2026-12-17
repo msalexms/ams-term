@@ -1,7 +1,8 @@
 //! Whole-folder SFTP operations built on the plain per-file client calls, so they work with
 //! any `SftpClient` (and can be tested against an in-memory one).
 
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Component, Path};
 use std::sync::atomic::Ordering;
 
 use crate::sftp::{Progress, SftpClient, SftpEntry};
@@ -24,9 +25,27 @@ pub fn parent(path: &str) -> String {
     }
 }
 
+/// Rejects entry names that could escape their folder when joined onto a path:
+/// empty strings, `.`, `..`, any string containing `/`, `\` or NUL, and anything
+/// that is not a single normal path component (Windows drive/device prefixes).
+pub fn validate_entry_name(name: &str) -> anyhow::Result<&str> {
+    if name.is_empty() || name == "." || name == ".." {
+        anyhow::bail!("invalid entry name: {name:?}");
+    }
+    if name.contains(['/', '\\', '\0']) {
+        anyhow::bail!("invalid entry name: {name:?}");
+    }
+    let mut components = Path::new(name).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => Ok(name),
+        _ => anyhow::bail!("invalid entry name: {name:?}"),
+    }
+}
+
 /// A name that isn't in `taken`: `a.txt` → `a copy.txt` → `a copy 2.txt` …
 pub fn unique_name(taken: &[String], name: &str) -> String {
-    if !taken.iter().any(|t| t == name) {
+    let taken: HashSet<&str> = taken.iter().map(|t| t.as_str()).collect();
+    if !taken.contains(name) {
         return name.to_string();
     }
     let (stem, ext) = match name.rfind('.') {
@@ -34,12 +53,12 @@ pub fn unique_name(taken: &[String], name: &str) -> String {
         _ => (name, ""),
     };
     let first = format!("{stem} copy{ext}");
-    if !taken.iter().any(|t| *t == first) {
+    if !taken.contains(first.as_str()) {
         return first;
     }
     (2..)
         .map(|n| format!("{stem} copy {n}{ext}"))
-        .find(|c| !taken.iter().any(|t| t == c))
+        .find(|c| !taken.contains(c.as_str()))
         .unwrap_or(first)
 }
 
@@ -104,7 +123,7 @@ pub async fn copy_tree(
     while let Some((s, d)) = stack.pop() {
         c.mkdir(&d).await?;
         for e in children(c.list_dir(&s).await?) {
-            let target = join(&d, &e.name);
+            let target = join(&d, validate_entry_name(&e.name)?);
             if e.is_dir && !e.is_symlink {
                 stack.push((e.path, target));
             } else {
@@ -130,7 +149,7 @@ pub async fn download_tree(
     while let Some((r, l)) = stack.pop() {
         std::fs::create_dir_all(&l)?;
         for e in children(c.list_dir(&r).await?) {
-            let target = l.join(&e.name);
+            let target = l.join(validate_entry_name(&e.name)?);
             if e.is_dir && !e.is_symlink {
                 stack.push((e.path, target));
             } else {
@@ -143,8 +162,9 @@ pub async fn download_tree(
 
 /// Total size of a local file or folder.
 pub fn local_size(path: &Path) -> u64 {
-    let Ok(meta) = std::fs::metadata(path) else { return 0 };
-    if !meta.is_dir() {
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return 0 };
+    let file_type = meta.file_type();
+    if file_type.is_symlink() || !meta.is_dir() {
         return meta.len();
     }
     std::fs::read_dir(path)
@@ -172,8 +192,8 @@ pub async fn upload_tree(
         items.sort_by_key(|e| e.file_name());
         for e in items {
             let name = e.file_name().to_string_lossy().to_string();
-            let target = join(&r, &name);
-            if e.path().is_dir() {
+            let target = join(&r, validate_entry_name(&name)?);
+            if e.file_type().map(|t| t.is_dir() && !t.is_symlink()).unwrap_or(false) {
                 stack.push((e.path(), target));
             } else {
                 bytes += c.upload_file_progress(&e.path(), &target, progress.clone()).await?;
@@ -337,6 +357,23 @@ mod tests {
     }
 
     #[test]
+    fn validates_entry_names() {
+        // Valid names pass through unchanged.
+        for ok in ["a.txt", "README", ".env", "résumé-ü.txt", "file with spaces"] {
+            assert_eq!(validate_entry_name(ok).unwrap(), ok, "should accept {ok:?}");
+        }
+        // Names that could escape their folder are rejected everywhere.
+        for bad in ["", ".", "..", "a/b", "a\\b", "a\0b", "/etc"] {
+            assert!(validate_entry_name(bad).is_err(), "should reject {bad:?}");
+        }
+        // Windows drive/device prefixes and separators are rejected on Windows.
+        #[cfg(windows)]
+        for bad in ["C:foo", "C:\\x", "..\\secret"] {
+            assert!(validate_entry_name(bad).is_err(), "should reject {bad:?}");
+        }
+    }
+
+    #[test]
     fn unique_names_never_collide() {
         let t = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(unique_name(&t(&["x"]), "a.txt"), "a.txt");
@@ -344,6 +381,19 @@ mod tests {
         assert_eq!(unique_name(&t(&["a.txt", "a copy.txt"]), "a.txt"), "a copy 2.txt");
         assert_eq!(unique_name(&t(&["README"]), "README"), "README copy");
         assert_eq!(unique_name(&t(&[".env"]), ".env"), ".env copy");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_size_ignores_symlink_cycles() {
+        let tmp = std::env::temp_dir().join(format!("ams-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("real.txt"), b"1234").unwrap();
+        // A symlink that points at its own directory must not recurse forever.
+        let _ = std::os::unix::fs::symlink(&tmp, tmp.join("loop"));
+        assert_eq!(local_size(&tmp), 4);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]

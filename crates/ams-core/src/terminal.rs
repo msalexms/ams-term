@@ -181,6 +181,24 @@ impl TerminalState {
         )
     }
 
+    /// Cheap check for alternate-screen mode (e.g. `vim`/`top`) without building a full
+    /// [`ScreenSnapshot`]. Hot path: the PTY reader calls this on every read chunk.
+    pub fn is_alt_screen(&self) -> bool {
+        let term = self.term.lock();
+        term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    /// Viewport cursor position `(row, col)` for the plain-text output normalizer, without
+    /// allocating a full snapshot. Mirrors the cursor math in [`Self::snapshot_text`].
+    pub fn cursor_position(&self) -> (usize, usize) {
+        let term = self.term.lock();
+        let grid = term.grid();
+        let display_offset = grid.display_offset();
+        let cursor_point = grid.cursor.point;
+        let row = (cursor_point.line.0 + display_offset as i32).max(0) as usize;
+        (row, cursor_point.column.0)
+    }
+
     pub fn feed_bytes(&self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
@@ -287,13 +305,19 @@ impl TerminalState {
         let topmost = grid.topmost_line().0;
         let bottommost = grid.bottommost_line().0;
         let mut matches = Vec::new();
+        let mut scratch = String::with_capacity(cols);
 
         for (idx, line_i32) in (topmost..=bottommost).enumerate() {
             let text = extract_line_trimmed(grid, Line(line_i32), cols);
-            let hay = if case_sensitive {
-                text.clone()
+            let hay: &str = if case_sensitive {
+                &text
             } else {
-                text.to_lowercase()
+                // Reuse a scratch buffer instead of allocating a fresh lowercased copy per line.
+                scratch.clear();
+                for c in text.chars() {
+                    scratch.extend(c.to_lowercase());
+                }
+                &scratch
             };
             let mut search_start = 0;
             while let Some(pos) = hay[search_start..].find(&needle) {
@@ -642,6 +666,25 @@ mod tests {
         state.feed_bytes(b"Alpha beta\r\nGamma DELTA\r\nalpha omega\r\n");
         let hits = state.search_scrollback("alpha", false);
         assert_eq!(hits.len(), 2);
+    }
+
+    #[test]
+    fn searches_scrollback_case_sensitive() {
+        let state = TerminalState::new(40, 10, 1000);
+        state.feed_bytes(b"Alpha beta\r\nGamma DELTA\r\nalpha omega\r\n");
+        let hits = state.search_scrollback("alpha", true);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].line_text, "alpha omega");
+    }
+
+    #[test]
+    fn is_alt_screen_tracks_alt_screen_mode() {
+        let state = TerminalState::new(80, 24, 1000);
+        assert!(!state.is_alt_screen());
+        state.feed_bytes(b"\x1b[?1049h");
+        assert!(state.is_alt_screen());
+        state.feed_bytes(b"\x1b[?1049l");
+        assert!(!state.is_alt_screen());
     }
 
     #[test]

@@ -40,6 +40,17 @@ pub struct EditorDoc {
     pub name: String,
     pub content: String,
     saved_hash: u64,
+    /// Cached hash of `content`, recomputed only when the document actually changes.
+    content_key: u64,
+    /// Byte length of `content` when `content_key` was last computed (cheap change detection).
+    content_len: usize,
+    /// Bounded undo/redo stacks of `(content snapshot, cursor byte offset)`.
+    undo: Vec<(String, usize)>,
+    redo: Vec<(String, usize)>,
+    /// Last "committed" content, so a run of typing coalesces into a single undo entry.
+    last_committed: Option<String>,
+    /// True while a continuous typing burst is in progress.
+    typing: bool,
     pub dirty: bool,
     pub saving: bool,
     pub read_only: bool,
@@ -129,6 +140,75 @@ impl EditorDoc {
     /// Nearest known `(offset, line)` at or before `start`, to count newlines forward from.
     pub fn nearest_mark(&self, start: u64) -> (u64, u64) {
         self.line_marks.iter().filter(|(o, _)| *o <= start).max_by_key(|(o, _)| *o).copied().unwrap_or((0, 1))
+    }
+
+    const UNDO_LIMIT: usize = 100;
+
+    /// Recomputes the cached content hash after the document changed.
+    fn refresh_key(&mut self) {
+        self.content_key = hash_str(&self.content);
+        self.content_len = self.content.len();
+    }
+
+    /// Records the current state (before a mutation) so it can be undone.
+    fn push_undo(&mut self, cursor: usize) {
+        self.undo.push((self.content.clone(), cursor));
+        if self.undo.len() > Self::UNDO_LIMIT {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        self.typing = false;
+    }
+
+    /// Commits the current content as the base for the next typing-burst undo entry.
+    fn commit(&mut self) {
+        self.last_committed = Some(self.content.clone());
+    }
+
+    fn restore(&mut self, content: String, cursor: usize) {
+        self.content = content;
+        let mut c = cursor.min(self.content.len());
+        while c > 0 && !self.content.is_char_boundary(c) {
+            c -= 1;
+        }
+        self.pending_sel = Some((c, c));
+        self.scroll_to_sel = true;
+        self.want_focus = true;
+        self.last_committed = Some(self.content.clone());
+        self.typing = false;
+        self.refresh_key();
+        self.dirty = self.content_key != self.saved_hash;
+        self.hl = None;
+        self.syn = None;
+        self.cur_cache = None;
+        self.lines_cache = None;
+        self.mini = None;
+    }
+
+    fn undo(&mut self, cursor: usize) -> bool {
+        if let Some((content, saved_cursor)) = self.undo.pop() {
+            self.redo.push((self.content.clone(), cursor));
+            if self.redo.len() > Self::UNDO_LIMIT {
+                self.redo.remove(0);
+            }
+            self.restore(content, saved_cursor);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn redo(&mut self, cursor: usize) -> bool {
+        if let Some((content, saved_cursor)) = self.redo.pop() {
+            self.undo.push((self.content.clone(), cursor));
+            if self.undo.len() > Self::UNDO_LIMIT {
+                self.undo.remove(0);
+            }
+            self.restore(content, saved_cursor);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -246,15 +326,23 @@ impl EditorState {
             text = text.replace("\r\n", "\n");
         }
         self.next_id += 1;
-        let doc = EditorDoc {
+        let content_len = text.len();
+        let content_hash = hash_str(&text);
+        let mut doc = EditorDoc {
             id: self.next_id,
             session_id,
             origin: origin.0,
             origin_detail: origin.1,
             path,
             name,
-            saved_hash: hash_str(&text),
+            saved_hash: content_hash,
             content: text,
+            content_key: content_hash,
+            content_len,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            last_committed: None,
+            typing: false,
             dirty: false,
             saving: false,
             read_only,
@@ -281,6 +369,7 @@ impl EditorState {
             last_scroll_y: 0.0,
             mini: None,
         };
+        doc.last_committed = Some(doc.content.clone());
         self.docs.push(doc);
         self.active = self.docs.len() - 1;
         self.visible = true;
@@ -381,13 +470,23 @@ impl EditorState {
             text = text.replace("\r\n", "\n");
         }
         d.size_bytes = bytes.len();
-        d.saved_hash = hash_str(&text);
+        let content_hash = hash_str(&text);
+        d.saved_hash = content_hash;
         d.content = text;
+        d.content_key = content_hash;
+        d.content_len = d.content.len();
+        d.undo.clear();
+        d.redo.clear();
+        d.last_committed = Some(d.content.clone());
+        d.typing = false;
         d.dirty = false;
         d.conflict = None;
         d.stamp = stamp;
         d.hl = None;
         d.syn = None;
+        d.cur_cache = None;
+        d.lines_cache = None;
+        d.mini = None;
         if tail_of.is_some() {
             d.rebase(Some(old));
         } else {
@@ -462,7 +561,7 @@ impl EditorState {
             d.conflict = None;
             d.saving = false;
             d.saved_hash = saved_content_hash;
-            d.dirty = hash_str(&d.content) != d.saved_hash;
+            d.dirty = d.content_key != d.saved_hash;
         }
     }
 }
@@ -479,7 +578,10 @@ pub fn prepare_save(doc: &mut EditorDoc, rule: &EditorRule) -> (Vec<u8>, u64) {
     if rule.final_newline && !doc.content.is_empty() && !doc.content.ends_with('\n') {
         doc.content.push('\n');
     }
-    let hash = hash_str(&doc.content);
+    doc.refresh_key();
+    doc.last_committed = Some(doc.content.clone());
+    doc.typing = false;
+    let hash = doc.content_key;
     let out = if doc.crlf {
         doc.content.replace('\n', "\r\n")
     } else {
@@ -503,6 +605,14 @@ fn byte_of(s: &str, ci: usize) -> usize {
 }
 fn char_of(s: &str, bi: usize) -> usize {
     s[..bi.min(s.len())].chars().count()
+}
+
+/// Current cursor byte offset in `content`, read from the egui text-edit state.
+fn cursor_byte(ctx: &egui::Context, te_id: Id, content: &str) -> usize {
+    TextEditState::load(ctx, te_id)
+        .and_then(|s| s.cursor.char_range())
+        .map(|r| byte_of(content, r.primary.index.0))
+        .unwrap_or(0)
 }
 fn line_start(s: &str, bi: usize) -> usize {
     s[..bi].rfind('\n').map(|p| p + 1).unwrap_or(0)
@@ -694,6 +804,65 @@ fn find_in(content: &str, query: &str, from: usize, case: bool, forward: bool) -
     find_in_wrap(content, query, from, case, forward, true)
 }
 
+/// ASCII case-insensitive byte equality (only A-Z/a-z fold; other bytes match exactly, matching
+/// the previous `to_ascii_lowercase()` semantics without cloning the whole document).
+#[inline]
+fn ascii_ci_eq(a: u8, b: u8) -> bool {
+    a == b || (a.is_ascii_alphabetic() && b.is_ascii_alphabetic() && (a | 0x20) == (b | 0x20))
+}
+
+/// Finds `needle` in `hay[from..]` case-insensitively (ASCII), returning the byte index.
+fn find_ci(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    let n = needle.len();
+    if n == 0 || hay.len() < n {
+        return None;
+    }
+    let first = needle[0];
+    let (lo, hi) = if first.is_ascii_uppercase() {
+        (first.to_ascii_lowercase(), first)
+    } else if first.is_ascii_lowercase() {
+        (first, first.to_ascii_uppercase())
+    } else {
+        (first, first)
+    };
+    let limit = hay.len() - n + 1;
+    let mut from = from;
+    while from < limit {
+        let pos = from + memchr::memchr2(lo, hi, &hay[from..limit])?;
+        if needle.iter().enumerate().all(|(i, &b)| ascii_ci_eq(hay[pos + i], b)) {
+            return Some(pos);
+        }
+        from = pos + 1;
+    }
+    None
+}
+
+/// Finds `needle` in `hay[..end]` case-insensitively (ASCII), returning the rightmost byte index.
+fn rfind_ci(hay: &[u8], needle: &[u8], end: usize) -> Option<usize> {
+    let n = needle.len();
+    let end = end.min(hay.len());
+    if n == 0 || end < n {
+        return None;
+    }
+    let first = needle[0];
+    let (lo, hi) = if first.is_ascii_uppercase() {
+        (first.to_ascii_lowercase(), first)
+    } else if first.is_ascii_lowercase() {
+        (first, first.to_ascii_uppercase())
+    } else {
+        (first, first)
+    };
+    let mut cursor = end - n + 1;
+    while cursor > 0 {
+        let pos = memchr::memrchr2(lo, hi, &hay[..cursor])?;
+        if needle.iter().enumerate().all(|(i, &b)| ascii_ci_eq(hay[pos + i], b)) {
+            return Some(pos);
+        }
+        cursor = pos;
+    }
+    None
+}
+
 /// Like `find_in`; with `wrap=false` it stops at the start/end of `content`.
 fn find_in_wrap(
     content: &str,
@@ -706,24 +875,29 @@ fn find_in_wrap(
     if query.is_empty() {
         return None;
     }
-    let (hay, needle) = if case {
-        (std::borrow::Cow::Borrowed(content), std::borrow::Cow::Borrowed(query))
-    } else {
-        (
-            std::borrow::Cow::Owned(content.to_ascii_lowercase()),
-            std::borrow::Cow::Owned(query.to_ascii_lowercase()),
-        )
-    };
-    let from = from.min(hay.len());
+    let hay = content.as_bytes();
+    let needle = query.as_bytes();
+    let from = from.min(content.len());
     let hit = if forward {
-        let from = (from..=hay.len()).find(|i| hay.is_char_boundary(*i)).unwrap_or(hay.len());
-        hay[from..]
-            .find(needle.as_ref())
-            .map(|p| p + from)
-            .or_else(|| if wrap { hay.find(needle.as_ref()) } else { None })
+        let from = (from..=content.len()).find(|i| content.is_char_boundary(*i)).unwrap_or(content.len());
+        if case {
+            content[from..]
+                .find(query)
+                .map(|p| p + from)
+                .or_else(|| if wrap { content.find(query) } else { None })
+        } else {
+            find_ci(hay, needle, from).or_else(|| if wrap { find_ci(hay, needle, 0) } else { None })
+        }
     } else {
-        let to = (0..=from).rev().find(|i| hay.is_char_boundary(*i)).unwrap_or(0);
-        hay[..to].rfind(needle.as_ref()).or_else(|| if wrap { hay.rfind(needle.as_ref()) } else { None })
+        let to = (0..=from).rev().find(|i| content.is_char_boundary(*i)).unwrap_or(0);
+        if case {
+            content[..to]
+                .rfind(query)
+                .or_else(|| if wrap { content.rfind(query) } else { None })
+        } else {
+            rfind_ci(hay, needle, to)
+                .or_else(|| if wrap { rfind_ci(hay, needle, content.len()) } else { None })
+        }
     };
     hit.map(|p| (p, p + query.len()))
 }
@@ -735,7 +909,15 @@ fn count_matches(content: &str, query: &str, case: bool) -> usize {
     if case {
         content.matches(query).count()
     } else {
-        content.to_ascii_lowercase().matches(&query.to_ascii_lowercase()).count()
+        let hay = content.as_bytes();
+        let needle = query.as_bytes();
+        let mut count = 0;
+        let mut from = 0;
+        while let Some(p) = find_ci(hay, needle, from) {
+            count += 1;
+            from = p + needle.len();
+        }
+        count
     }
 }
 
@@ -743,19 +925,28 @@ fn replace_all(content: &str, query: &str, with: &str, case: bool) -> (String, u
     if query.is_empty() {
         return (content.to_string(), 0);
     }
-    let hay = if case { content.to_string() } else { content.to_ascii_lowercase() };
-    let needle = if case { query.to_string() } else { query.to_ascii_lowercase() };
+    let hay = content.as_bytes();
+    let needle = query.as_bytes();
     let mut out = String::with_capacity(content.len());
     let mut last = 0;
     let mut n = 0;
     let mut from = 0;
-    while let Some(p) = hay[from..].find(&needle) {
-        let s = from + p;
-        out.push_str(&content[last..s]);
-        out.push_str(with);
-        last = s + needle.len();
-        from = last;
-        n += 1;
+    loop {
+        let p = if case {
+            content[from..].find(query).map(|p| from + p)
+        } else {
+            find_ci(hay, needle, from)
+        };
+        match p {
+            Some(s) => {
+                out.push_str(&content[last..s]);
+                out.push_str(with);
+                last = s + query.len();
+                from = last;
+                n += 1;
+            }
+            None => break,
+        }
     }
     out.push_str(&content[last..]);
     (out, n)
@@ -873,7 +1064,10 @@ pub fn render_editor(
     // ── Shortcuts (consumed before the text widget sees them) ──
     let mut do_save = false;
     let mut hide = false;
+    let mut do_undo = false;
+    let mut do_redo = false;
     if allow_keys {
+    let doc_focused = ctx.memory(|m| m.has_focus(te_id)) && !ed.docs[ed.active].read_only;
     ctx.input_mut(|i| {
         if i.consume_key(Modifiers::COMMAND, Key::S) {
             do_save = true;
@@ -915,6 +1109,17 @@ pub fn render_editor(
                 hide = true;
             }
         }
+        // Undo/redo only while the document itself has focus (not the find bar). Redo is
+        // matched before Undo because `consume_key` ignores extra Shift.
+        if doc_focused {
+            if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
+                || i.consume_key(Modifiers::COMMAND, Key::Y)
+            {
+                do_redo = true;
+            } else if i.consume_key(Modifiers::COMMAND, Key::Z) {
+                do_undo = true;
+            }
+        }
     });
     }
     if do_save {
@@ -922,6 +1127,15 @@ pub fn render_editor(
     }
     if hide {
         actions.push(AppAction::EditorHide);
+    }
+    if do_undo || do_redo {
+        let d = &mut ed.docs[ed.active];
+        let cursor = cursor_byte(&ctx, te_id, &d.content);
+        if do_undo {
+            d.undo(cursor);
+        } else {
+            d.redo(cursor);
+        }
     }
 
     // ── Layout rects ──
@@ -1292,7 +1506,7 @@ pub fn render_editor(
                         }
                         r.request_focus();
                     }
-                    let key = hash_str(&ed.docs[ed.active].content);
+                    let key = ed.docs[ed.active].content_key;
                     let total = match &ed.find.count {
                         Some((k, q, c, n)) if *k == key && *q == ed.find.query && *c == ed.find.case_sensitive => *n,
                         _ => {
@@ -1395,11 +1609,19 @@ pub fn render_editor(
                         if text_button(ui, "Replace all", false, !read_only && !q.is_empty(), theme) {
                             let rep = ed.find.replace.clone();
                             let d = &mut ed.docs[ed.active];
+                            let cursor = cursor_byte(&ctx, key_id(d.id), &d.content);
                             let (new, n) = replace_all(&d.content, &q, &rep, cs);
                             if n > 0 {
+                                d.push_undo(cursor);
                                 d.content = new;
-                                d.dirty = hash_str(&d.content) != d.saved_hash;
+                                d.refresh_key();
+                                d.commit();
+                                d.dirty = d.content_key != d.saved_hash;
                                 d.hl = None;
+                                d.syn = None;
+                                d.cur_cache = None;
+                                d.lines_cache = None;
+                                d.mini = None;
                             }
                             ed.find.message = Some(format!("Replaced {n}"));
                         }
@@ -1418,7 +1640,7 @@ pub fn render_editor(
     let (row_h, cell_w) = ctx.fonts_mut(|f| (f.row_height(&font), f.glyph_width(&font, '0')));
     let pal = Palette::from_theme(theme);
     let theme_key = theme.kind as u8 as u64;
-    let content_key = hash_str(&ed.docs[ed.active].content);
+    let content_key = ed.docs[ed.active].content_key;
     let line_count = {
         let d = &mut ed.docs[ed.active];
         match d.lines_cache {
@@ -1471,13 +1693,26 @@ pub fn render_editor(
                         (byte_of(&doc.content, lo.index.0), byte_of(&doc.content, hi.index.0))
                     })
                     .unwrap_or((0, 0));
+                let before = doc.content.clone();
                 if let Some((na, nb)) = apply_op(&mut doc.content, op, (a, b), &rule, lang.line_comment.first().copied()) {
+                    doc.undo.push((before, a));
+                    if doc.undo.len() > EditorDoc::UNDO_LIMIT {
+                        doc.undo.remove(0);
+                    }
+                    doc.redo.clear();
+                    doc.typing = false;
                     let (ca, cb) = (char_of(&doc.content, na.min(doc.content.len())), char_of(&doc.content, nb.min(doc.content.len())));
                     st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(ca), CCursor::new(cb))));
                     st.store(&ctx, te_id);
-                    doc.dirty = hash_str(&doc.content) != doc.saved_hash;
+                    doc.refresh_key();
+                    doc.commit();
+                    doc.dirty = doc.content_key != doc.saved_hash;
                     doc.scroll_to_sel = true;
                     doc.hl = None;
+                    doc.syn = None;
+                    doc.cur_cache = None;
+                    doc.lines_cache = None;
+                    doc.mini = None;
                 }
             }
         }
@@ -1507,6 +1742,21 @@ pub fn render_editor(
         let mut cursor_info = (1usize, 1usize, 0usize);
         let mut changed = false;
         let doc_name = doc.name.clone();
+        let pre_edit_cursor = cursor_byte(&ctx, te_id, &doc.content);
+        let had_edit_event = ctx.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Text(_)
+                        | egui::Event::Paste(_)
+                        | egui::Event::Cut
+                        | egui::Event::Key { pressed: true, .. }
+                        | egui::Event::Ime(_)
+                )
+            })
+        });
+        let cached_content_key = doc.content_key;
+        let cached_content_len = doc.content_len;
 
         ui.scope_builder(egui::UiBuilder::new().max_rect(body_ui_rect.shrink2(Vec2::new(0.0, 0.0))), |ui| {
             let mut scroll = egui::ScrollArea::vertical()
@@ -1527,7 +1777,12 @@ pub fn render_editor(
                         let s = text.as_str();
                         let ww = if wrap { wrap_width } else { f32::INFINITY };
                         let mut h = DefaultHasher::new();
-                        hash_str(s).hash(&mut h);
+                        let text_hash = if had_edit_event || s.len() != cached_content_len {
+                            hash_str(s)
+                        } else {
+                            cached_content_key
+                        };
+                        text_hash.hash(&mut h);
                         ww.to_bits().hash(&mut h);
                         font_size.to_bits().hash(&mut h);
                         lang.id.hash(&mut h);
@@ -1781,7 +2036,24 @@ pub fn render_editor(
         });
 
         if changed {
-            doc.dirty = hash_str(&doc.content) != doc.saved_hash;
+            if !doc.typing {
+                if let Some(prev) = doc.last_committed.take() {
+                    doc.undo.push((prev, pre_edit_cursor));
+                    if doc.undo.len() > EditorDoc::UNDO_LIMIT {
+                        doc.undo.remove(0);
+                    }
+                    doc.redo.clear();
+                }
+                doc.typing = true;
+            }
+            doc.refresh_key();
+            doc.dirty = doc.content_key != doc.saved_hash;
+            doc.cur_cache = None;
+            doc.lines_cache = None;
+            doc.mini = None;
+        } else if doc.typing && !ctx.memory(|m| m.has_focus(te_id)) {
+            doc.typing = false;
+            doc.commit();
         }
         if doc.want_focus && !(ed.find.focus || ed.find.goto_open && ed.find.focus) {
             ctx.memory_mut(|m| m.request_focus(te_id));
@@ -2535,5 +2807,72 @@ mod tests {
         r.trim_trailing_ws = true;
         let (bytes, _) = prepare_save(d, &r);
         assert_eq!(bytes, b"a\r\nb\r\n");
+    }
+
+    #[test]
+    fn undo_and_redo_restore_content_dirty_and_content_key() {
+        let mut ed = EditorState::default();
+        ed.open_remote("s".into(), ("srv".into(), String::new()), "/u.txt".into(), "u.txt".into(), b"hello\nworld\n".to_vec(), None);
+        let d = &mut ed.docs[0];
+        let orig_key = d.content_key;
+        assert!(!d.dirty);
+
+        // Simulate a mutation via push_undo (e.g. replace_all / apply_op).
+        d.push_undo(0);
+        d.content = "HELLO\nworld\n".into();
+        d.refresh_key();
+        d.commit();
+        d.dirty = d.content_key != d.saved_hash;
+        assert!(d.dirty);
+        assert_ne!(d.content_key, orig_key);
+
+        // Second mutation (e.g. indent via apply_op).
+        let before = d.content.clone();
+        let rule = EditorRule::default();
+        assert!(apply_op(&mut d.content, Op::Indent, (0, 5), &rule, None).is_some());
+        d.undo.push((before, 0));
+        d.redo.clear();
+        d.refresh_key();
+        d.commit();
+        d.dirty = d.content_key != d.saved_hash;
+        assert!(d.content.starts_with("    HELLO"));
+
+        // Undo back to first mutation.
+        assert!(d.undo(4));
+        assert_eq!(d.content, "HELLO\nworld\n");
+        assert!(d.dirty);
+
+        // Undo back to original saved content clears dirty and restores content_key.
+        assert!(d.undo(0));
+        assert_eq!(d.content, "hello\nworld\n");
+        assert!(!d.dirty);
+        assert_eq!(d.content_key, orig_key);
+        assert!(!d.undo(0));
+
+        // Redo restores both mutations in order.
+        assert!(d.redo(0));
+        assert_eq!(d.content, "HELLO\nworld\n");
+        assert!(d.dirty);
+        assert!(d.redo(0));
+        assert!(d.content.starts_with("    HELLO"));
+        assert!(!d.redo(0));
+    }
+
+    #[test]
+    fn case_insensitive_find_count_and_replace_match_without_copy() {
+        let text = "Alpha beta ALPHA gamma aLpHa";
+        assert_eq!(count_matches(text, "alpha", false), 3);
+        assert_eq!(count_matches(text, "ALPHA", true), 1);
+        assert_eq!(find_in_wrap(text, "alpha", 0, false, true, true), Some((0, 5)));
+        assert_eq!(find_in_wrap(text, "alpha", 1, false, true, true), Some((11, 16)));
+        assert_eq!(find_in_wrap(text, "alpha", 16, false, false, true), Some((11, 16)));
+        assert_eq!(find_in_wrap(text, "alpha", 25, false, true, false), None);
+        assert_eq!(find_in_wrap(text, "alpha", 25, false, true, true), Some((0, 5)));
+        let (replaced, n) = replace_all(text, "alpha", "X", false);
+        assert_eq!(n, 3);
+        assert_eq!(replaced, "X beta X gamma X");
+        // Trailing first-byte match shorter than needle must not panic out of bounds.
+        assert_eq!(find_in_wrap("xyz a", "alpha", 0, false, true, true), None);
+        assert_eq!(count_matches("xyz a", "alpha", false), 0);
     }
 }

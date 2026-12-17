@@ -79,7 +79,7 @@ pub struct SftpBrowserState {
     pub sweep: Option<(std::collections::HashSet<String>, String)>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SessionEditorState {
     pub is_new: bool,
     pub id: String,
@@ -102,6 +102,42 @@ pub struct SessionEditorState {
     /// Result of the last "Test connection": `(ok, message)`.
     pub test_result: Option<(bool, String)>,
     pub testing: bool,
+    /// Private keys found in `~/.ssh`, scanned lazily once per editor open so the
+    /// filesystem isn't read on every frame. `None` = not scanned yet.
+    pub discovered_ssh_keys: Option<Vec<(String, String)>>,
+}
+
+impl std::fmt::Debug for SessionEditorState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let password: &str = if self.password.is_empty() {
+            ""
+        } else {
+            "[REDACTED]"
+        };
+        f.debug_struct("SessionEditorState")
+            .field("is_new", &self.is_new)
+            .field("id", &self.id)
+            .field("wizard_proto", &self.wizard_proto)
+            .field("name", &self.name)
+            .field("folder", &self.folder)
+            .field("favorite", &self.favorite)
+            .field("color", &self.color)
+            .field("host", &self.host)
+            .field("port_str", &self.port_str)
+            .field("username", &self.username)
+            .field("auth_method", &self.auth_method)
+            .field("password", &password)
+            .field("key_path", &self.key_path)
+            .field("shell", &self.shell)
+            .field("wsl_distro", &self.wsl_distro)
+            .field("cwd", &self.cwd)
+            .field("startup_command", &self.startup_command)
+            .field("error", &self.error)
+            .field("test_result", &self.test_result)
+            .field("testing", &self.testing)
+            .field("discovered_ssh_keys", &self.discovered_ssh_keys)
+            .finish()
+    }
 }
 
 impl SessionEditorState {
@@ -127,6 +163,7 @@ impl SessionEditorState {
             error: None,
             test_result: None,
             testing: false,
+            discovered_ssh_keys: None,
         }
     }
 
@@ -167,6 +204,7 @@ impl SessionEditorState {
             error: None,
             test_result: None,
             testing: false,
+            discovered_ssh_keys: None,
         }
     }
 }
@@ -406,4 +444,23 @@ pub enum AppAction {
     OpenSettingsModal,
     OpenCommandPalette,
     CloseModals,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_editor_debug_redacts_password() {
+        let mut ed = SessionEditorState::new_ssh();
+        ed.password = "hunter2-super-secret".to_string();
+        let dbg = format!("{ed:?}");
+        assert!(!dbg.contains("hunter2-super-secret"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        // An empty password is shown as empty, not as a redaction marker.
+        let empty = SessionEditorState::new_ssh();
+        let dbg_empty = format!("{empty:?}");
+        assert!(!dbg_empty.contains("[REDACTED]"));
+    }
 }

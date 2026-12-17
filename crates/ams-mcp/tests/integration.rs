@@ -7,7 +7,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
 use tokio::time::{sleep, timeout};
 
-use ams_mcp::http_client::HttpClient;
+use ams_mcp::http_client::{HttpClient, HttpError};
 use ams_mcp::mcp::{EndpointConfig, OFFLINE_ERROR_MESSAGE, run_stdio_bridge};
 
 async fn read_http_request(stream: &mut TcpStream) -> (String, Vec<u8>) {
@@ -195,16 +195,20 @@ async fn forwards_jsonrpc_to_mock_http_server_and_returns_error_when_offline() {
         .unwrap();
     assert!(read > 0);
 
-    let response1: Value = serde_json::from_str(line1.trim()).unwrap();
-    assert_eq!(response1["jsonrpc"], "2.0");
-    assert_eq!(response1["id"], 1);
-    assert_eq!(response1["result"]["echo"], "initialize");
+    // Responses may now arrive in any order (requests are dispatched
+    // concurrently), so match them by id rather than by arrival order.
+    let mut responses = vec![
+        serde_json::from_str::<Value>(line1.trim()).unwrap(),
+        serde_json::from_str::<Value>(line2.trim()).unwrap(),
+    ];
+    responses.sort_by_key(|r| r["id"].as_i64().unwrap_or(0));
+    assert_eq!(responses[0]["jsonrpc"], "2.0");
+    assert_eq!(responses[0]["id"], 1);
+    assert_eq!(responses[0]["result"]["echo"], "initialize");
+    assert_eq!(responses[1]["jsonrpc"], "2.0");
+    assert_eq!(responses[1]["id"], 2);
+    assert_eq!(responses[1]["result"]["echo"], "tools/list");
     assert_eq!(line1.trim_end().lines().count(), 1);
-
-    let response2: Value = serde_json::from_str(line2.trim()).unwrap();
-    assert_eq!(response2["jsonrpc"], "2.0");
-    assert_eq!(response2["id"], 2);
-    assert_eq!(response2["result"]["echo"], "tools/list");
     assert_eq!(line2.trim_end().lines().count(), 1);
 
     let mut trailing = String::new();
@@ -228,13 +232,14 @@ async fn forwards_jsonrpc_to_mock_http_server_and_returns_error_when_offline() {
         assert!(lower.contains("content-type: application/json"));
         assert!(lower.contains("authorization: bearer secret-token"));
     }
-    let methods: Vec<String> = captured
+    let mut methods: Vec<String> = captured
         .iter()
         .map(|(_, body)| {
             let value: Value = serde_json::from_slice(body).unwrap();
             value["method"].as_str().unwrap_or_default().to_string()
         })
         .collect();
+    methods.sort();
     assert_eq!(methods, vec!["initialize", "notifications/initialized", "tools/list"]);
     drop(captured);
 
@@ -419,5 +424,135 @@ async fn cli_status_sessions_and_exec_work_against_mock_server() {
     let exec_stdout = String::from_utf8_lossy(&exec.stdout);
     assert!(exec_stdout.contains("hi"));
 
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn stdio_bridge_dispatches_ping_while_slow_request_in_flight() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    // Mock server: `run_command` responses are delayed 800ms, everything else
+    // (e.g. `ping`) responds immediately. Each connection is handled in its own
+    // task so a slow request does not block the mock from answering others.
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(_) => break,
+            };
+            tokio::spawn(async move {
+                let (head, body) = read_http_request(&mut stream).await;
+                assert!(head.starts_with("POST /mcp HTTP/1.1\r\n"));
+                let message: Value = serde_json::from_slice(&body).unwrap();
+                let method = message["method"].as_str().unwrap_or_default().to_string();
+                if method == "run_command" {
+                    sleep(Duration::from_millis(800)).await;
+                }
+                let id = message.get("id").cloned().unwrap_or(Value::Null);
+                let payload = serde_json::to_string(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "echo": method }
+                }))
+                .unwrap();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            });
+        }
+    });
+
+    let (mut to_bridge, bridge_reader) = tokio::io::duplex(16 * 1024);
+    let (bridge_writer, from_bridge) = tokio::io::duplex(16 * 1024);
+    let config = EndpointConfig {
+        port_override: Some(port),
+        token_override: None,
+    };
+    let client = HttpClient::with_timeouts(Duration::from_millis(500), Duration::from_secs(5));
+    let bridge = tokio::spawn(run_stdio_bridge(bridge_reader, bridge_writer, config, client));
+
+    // Slow request first, then a fast `ping`.
+    to_bridge
+        .write_all(
+            concat!(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"run_command\"}\n",
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n",
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    drop(to_bridge);
+
+    let mut reader = BufReader::new(from_bridge);
+
+    // The `ping` response must arrive while `run_command` is still in flight.
+    let started = std::time::Instant::now();
+    let mut line = String::new();
+    let read = timeout(Duration::from_secs(5), reader.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(read > 0);
+    let first: Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(
+        first["id"], 2,
+        "ping must be answered while run_command is still in flight"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "ping was blocked behind the slow request"
+    );
+
+    // The slow response arrives afterwards.
+    let mut line2 = String::new();
+    let read = timeout(Duration::from_secs(5), reader.read_line(&mut line2))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(read > 0);
+    let second: Value = serde_json::from_str(line2.trim()).unwrap();
+    assert_eq!(second["id"], 1);
+
+    // EOF drains cleanly with no extra output.
+    let mut trailing = String::new();
+    let read = timeout(Duration::from_secs(5), reader.read_line(&mut trailing))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read, 0);
+    timeout(Duration::from_secs(5), bridge)
+        .await
+        .unwrap()
+        .expect("bridge task panicked")
+        .unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn rejects_oversized_content_length() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let (head, _) = read_http_request(&mut stream).await;
+        assert!(head.starts_with("GET /big HTTP/1.1\r\n"));
+        // Advertise a Content-Length far beyond the client's body cap.
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 999999999\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+    });
+
+    let client = HttpClient::with_timeouts(Duration::from_millis(500), Duration::from_secs(5));
+    let err = client.send(port, "GET", "/big", &[], None).await.unwrap_err();
+    assert!(matches!(err, HttpError::Protocol { .. }));
     server.await.unwrap();
 }

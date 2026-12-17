@@ -527,6 +527,37 @@ const SYNTECT_LIMIT: usize = 150_000;
 static SYNTAXES: std::sync::LazyLock<syntect::parsing::SyntaxSet> =
     std::sync::LazyLock::new(two_face::syntax::extra_newlines);
 
+fn palette_hash(pal: &Palette) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for c in [
+        pal.fg, pal.comment, pal.string, pal.number, pal.keyword, pal.func, pal.ty, pal.key,
+        pal.punct, pal.heading, pal.err, pal.warn, pal.ok,
+    ] {
+        c.to_array().hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Cached syntect theme keyed by palette colors, avoiding reparsing 17 `ScopeSelectors`
+/// on every re-highlight.
+static SYNTECT_THEME_CACHE: std::sync::LazyLock<
+    parking_lot::Mutex<Option<(u64, std::sync::Arc<syntect::highlighting::Theme>)>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(None));
+
+fn cached_syntect_theme(pal: &Palette) -> std::sync::Arc<syntect::highlighting::Theme> {
+    let key = palette_hash(pal);
+    let mut guard = SYNTECT_THEME_CACHE.lock();
+    if let Some((cached_key, theme)) = guard.as_ref()
+        && *cached_key == key
+    {
+        return std::sync::Arc::clone(theme);
+    }
+    let theme = std::sync::Arc::new(syntect_theme(pal));
+    *guard = Some((key, std::sync::Arc::clone(&theme)));
+    theme
+}
+
 /// A syntect theme whose colours come from the app palette, so highlighting follows the
 /// selected ams-term theme instead of a bundled one.
 fn syntect_theme(pal: &Palette) -> syntect::highlighting::Theme {
@@ -849,7 +880,7 @@ fn syntect_update<'a>(
     use syntect::parsing::{ParseState, ScopeStack};
 
     let key = syntect_key(syntax, pal);
-    let theme = syntect_theme(pal);
+    let theme = cached_syntect_theme(pal);
     let hl = Highlighter::new(&theme);
     let new_lines: Vec<&str> = text.split_inclusive('\n').collect();
     let n = new_lines.len();

@@ -16,7 +16,7 @@ pub fn sort_entries(v: &mut [SftpEntry], key: SortKey, desc: bool) {
         use std::cmp::Ordering;
         let rank = |e: &SftpEntry| if e.name == ".." { 0 } else if e.is_dir { 1 } else { 2 };
         rank(a).cmp(&rank(b)).then_with(|| {
-            let by_name = a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.name.cmp(&b.name));
+            let by_name = cmp_ascii_case_insensitive(&a.name, &b.name).then_with(|| a.name.cmp(&b.name));
             let o = match key {
                 SortKey::Name => by_name,
                 SortKey::Size => a.size.cmp(&b.size).then(by_name),
@@ -25,6 +25,26 @@ pub fn sort_entries(v: &mut [SftpEntry], key: SortKey, desc: bool) {
             if desc && rank(a) != 0 { o.reverse() } else { o }
         }).then(Ordering::Equal)
     });
+}
+
+/// Case-insensitive ASCII ordering that allocates nothing (unlike `str::to_lowercase`).
+fn cmp_ascii_case_insensitive(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let mut ai = a.bytes();
+    let mut bi = b.bytes();
+    loop {
+        match (ai.next(), bi.next()) {
+            (Some(ca), Some(cb)) => {
+                let ord = ca.to_ascii_lowercase().cmp(&cb.to_ascii_lowercase());
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+        }
+    }
 }
 
 /// Back / forward through the folders visited, like a browser.
@@ -137,6 +157,24 @@ mod tests {
         assert_eq!(names(&v)[3..], ["a.log", "b.txt"]);
         sort_entries(&mut v, SortKey::Modified, true);
         assert_eq!(names(&v)[3..], ["b.txt", "a.log"]);
+    }
+
+    #[test]
+    fn sorts_case_insensitively_without_allocation() {
+        // Same letters, different case, should compare equal then fall back to exact bytes.
+        assert_eq!(cmp_ascii_case_insensitive("apple", "Banana"), std::cmp::Ordering::Less);
+        assert_eq!(cmp_ascii_case_insensitive("Banana", "apple"), std::cmp::Ordering::Greater);
+        assert_eq!(cmp_ascii_case_insensitive("apple", "APPLE"), std::cmp::Ordering::Equal);
+        assert_eq!(cmp_ascii_case_insensitive("a", "a.log"), std::cmp::Ordering::Less);
+
+        // Byte order would put `B.txt` before `a.log`; case-insensitive ordering flips that.
+        let mut v = vec![
+            e("a.log", false, 9, Some(10)),
+            e("B.txt", false, 5, Some(30)),
+            e("..", true, 0, None),
+        ];
+        sort_entries(&mut v, SortKey::Name, false);
+        assert_eq!(names(&v), ["..", "a.log", "B.txt"]);
     }
 
     #[test]

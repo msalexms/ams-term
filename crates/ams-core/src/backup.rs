@@ -27,11 +27,42 @@ pub fn backup_config(config: &Path, day: &str, keep: usize) -> std::io::Result<O
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
     for f in present {
-        std::fs::copy(config.join(f), tmp.join(f))?;
+        if f == "settings.toml" {
+            // Never back up the agent token in plaintext; blank it while leaving the live
+            // `settings.toml` untouched.
+            let text = std::fs::read_to_string(config.join(f))?;
+            std::fs::write(tmp.join(f), redact_agent_token(&text))?;
+        } else {
+            std::fs::copy(config.join(f), tmp.join(f))?;
+        }
     }
     std::fs::rename(&tmp, &target)?;
     prune(&root, keep);
     Ok(Some(target))
+}
+
+/// Blanks the `agent_token` value so a backup never stores the secret in plaintext. Other
+/// settings are preserved byte-for-byte (the live `settings.toml` is left untouched). A TOML
+/// string value is always on a single line, so a line-based rewrite is safe.
+fn redact_agent_token(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let content = line.trim_end_matches(['\n', '\r']);
+        let trimmed = content.trim_start();
+        let is_agent_token = trimmed
+            .strip_prefix("agent_token")
+            .is_some_and(|rest| rest.trim_start().starts_with('='));
+        if is_agent_token {
+            let indent = &content[..content.len() - trimmed.len()];
+            let ending = &line[content.len()..];
+            out.push_str(indent);
+            out.push_str("agent_token = \"\"");
+            out.push_str(ending);
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
 }
 
 /// Deletes all but the newest `keep` dated folders (names sort chronologically as `YYYY-MM-DD`).
@@ -88,6 +119,30 @@ mod tests {
         let cfg = scratch("b");
         assert!(backup_config(&cfg, "2026-12-01", 3).unwrap().is_none());
         assert!(!cfg.join("backups").exists());
+        let _ = std::fs::remove_dir_all(cfg);
+    }
+
+    #[test]
+    fn backup_redacts_agent_token_but_leaves_live_settings() {
+        let cfg = scratch("c");
+        let live = cfg.join("settings.toml");
+        std::fs::write(
+            &live,
+            "theme = \"MonoIce\"\nagent_token = \"super-secret\"\nfont_size = 14.0\n",
+        )
+        .unwrap();
+
+        let made = backup_config(&cfg, "2026-12-01", 3).unwrap().unwrap();
+        let backed = std::fs::read_to_string(made.join("settings.toml")).unwrap();
+        assert!(
+            !backed.contains("super-secret"),
+            "backup must not contain the token: {backed}"
+        );
+        assert!(backed.contains("agent_token"), "key should remain: {backed}");
+        assert!(
+            std::fs::read_to_string(&live).unwrap().contains("super-secret"),
+            "live settings.toml must stay untouched"
+        );
         let _ = std::fs::remove_dir_all(cfg);
     }
 }

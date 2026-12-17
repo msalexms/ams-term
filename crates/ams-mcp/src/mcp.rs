@@ -1,11 +1,13 @@
 //! JSON-RPC 2.0 stdio bridge that forwards MCP messages to a running
 //! `ams-term` instance over `POST /mcp`.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::{Mutex, Semaphore};
 
 use crate::http_client::{HttpClient, HttpError, HttpResponse};
 
@@ -64,17 +66,29 @@ pub fn offline_error_response(id: Value) -> Value {
 ///
 /// `writer` must only ever receive compact JSON-RPC response lines; all
 /// diagnostics are emitted through `tracing` (which is configured to stderr).
+///
+/// Requests are dispatched concurrently (bounded by a semaphore) so that
+/// fast messages such as `notifications/cancelled` and `ping` are not blocked
+/// behind a long-running request. Response lines are written atomically under a
+/// shared writer lock, and the function drains all in-flight requests before
+/// returning once the reader reaches EOF.
 pub async fn run_stdio_bridge<R, W>(
     reader: R,
-    mut writer: W,
+    writer: W,
     config: EndpointConfig,
     client: HttpClient,
 ) -> Result<()>
 where
     R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
 {
+    const MAX_CONCURRENT_REQUESTS: usize = 16;
+
+    let writer = Arc::new(Mutex::new(writer));
+    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
     let mut lines = BufReader::new(reader).lines();
+    let mut tasks = tokio::task::JoinSet::new();
+
     while let Some(line) = lines.next_line().await? {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -86,7 +100,7 @@ where
             Err(err) => {
                 tracing::warn!("invalid JSON-RPC input: {err}");
                 let response = error_response(Value::Null, -32700, "Parse error");
-                write_json_line(&mut writer, &response).await?;
+                write_json_line(&mut *writer.lock().await, &response).await?;
                 continue;
             }
         };
@@ -98,35 +112,61 @@ where
                 if let Some(id) = message.get("id").cloned().filter(|v| !v.is_null()) {
                     let response =
                         error_response(id, -32603, format!("Failed to encode message: {err}"));
-                    write_json_line(&mut writer, &response).await?;
+                    write_json_line(&mut *writer.lock().await, &response).await?;
                 }
                 continue;
             }
         };
 
+        // A notification has no non-null `id` and produces no response.
         let id = message.get("id").cloned().filter(|v| !v.is_null());
-        match id {
-            None => {
-                // JSON-RPC notification: forward fire-and-forget, never write
-                // anything back to stdout.
-                if let Err(err) = post_mcp(&client, &config, &body).await {
-                    tracing::debug!("failed to forward JSON-RPC notification: {err}");
+
+        let client = client.clone();
+        let config = config.clone();
+        let writer = writer.clone();
+        let semaphore = semaphore.clone();
+
+        tasks.spawn(async move {
+            match id {
+                None => {
+                    // JSON-RPC notification (including `notifications/cancelled`):
+                    // never block behind the request concurrency semaphore so
+                    // cancellations always reach the server immediately.
+                    if let Err(err) = post_mcp(&client, &config, &body).await {
+                        tracing::debug!("failed to forward JSON-RPC notification: {err}");
+                    }
+                }
+                Some(id) => {
+                    let _permit = semaphore
+                        .acquire_owned()
+                        .await
+                        .expect("semaphore is never closed");
+                    let response = match post_mcp(&client, &config, &body).await {
+                        Ok(resp) => interpret_mcp_response(resp, &id),
+                        Err(err) if err.is_connection_error() => offline_error_response(id),
+                        Err(err) => error_response(
+                            id,
+                            -32002,
+                            format!("Failed to reach ams-term: {err}"),
+                        ),
+                    };
+                    let mut guard = writer.lock().await;
+                    let _ = write_json_line(&mut *guard, &response).await;
                 }
             }
-            Some(id) => {
-                let response = match post_mcp(&client, &config, &body).await {
-                    Ok(resp) => interpret_mcp_response(resp, &id),
-                    Err(err) if err.is_connection_error() => offline_error_response(id),
-                    Err(err) => error_response(
-                        id,
-                        -32002,
-                        format!("Failed to reach ams-term: {err}"),
-                    ),
-                };
-                write_json_line(&mut writer, &response).await?;
-            }
+        });
+
+        // Reap any already-finished tasks so they don't accumulate unbounded.
+        while tasks.try_join_next().is_some() {}
+    }
+
+    // Graceful drain: wait for every in-flight request to finish before exiting.
+    while let Some(result) = tasks.join_next().await {
+        if let Err(err) = result {
+            tracing::warn!("stdio bridge task panicked: {err}");
         }
     }
+
     Ok(())
 }
 

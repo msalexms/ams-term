@@ -6,9 +6,12 @@
 //! - A real-time `AgentEvent` stream over WebSocket at `/api/v1/ws`
 //! - A liveness probe at `GET /health`
 
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use ams_core::runtime_info::{RuntimeInfo, remove_runtime_info, write_runtime_info};
 use ams_core::{
@@ -17,8 +20,8 @@ use ams_core::{
     SessionSummary, WaitResult,
 };
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path as AxumPath, Query, Request, State};
-use axum::http::header::AUTHORIZATION;
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
+use axum::http::header::{AUTHORIZATION, HOST, ORIGIN};
 use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -36,6 +39,28 @@ const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_MAX_BYTES: usize = 65_536;
 const DEFAULT_COMMAND_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_WAIT_TIMEOUT_MS: u64 = 15_000;
+
+/// Maximum accepted request body size (4 MiB), enforced via `DefaultBodyLimit`.
+const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// Server-side upper bound for tool `max_bytes` arguments.
+const MAX_TOOL_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Server-side upper bound for `tail_scrollback`.
+const MAX_TAIL_SCROLLBACK: u64 = 10_000;
+/// Bounds for `timeout_ms` arguments (milliseconds).
+const MIN_TIMEOUT_MS: u64 = 200;
+const MAX_TIMEOUT_MS: u64 = 120_000;
+
+fn clamp_timeout_ms(value: u64) -> u64 {
+    value.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)
+}
+
+fn clamp_tail_scrollback(value: u64) -> usize {
+    value.min(MAX_TAIL_SCROLLBACK) as usize
+}
+
+fn clamp_max_bytes_u64(value: u64) -> usize {
+    value.clamp(1, MAX_TOOL_MAX_BYTES as u64) as usize
+}
 
 // ---------------------------------------------------------------------------
 // Server lifecycle
@@ -214,17 +239,66 @@ pub fn mcp_config_snippets(port: u16, token: Option<&str>) -> McpConfigSnippets 
 // Shared state + auth middleware
 // ---------------------------------------------------------------------------
 
+type CancellationMap = Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>;
+
 #[derive(Clone)]
 struct AppState {
     manager: Arc<SessionManager>,
     bound_port: u16,
+    cancellations: CancellationMap,
+}
+
+/// Constant-time byte-slice comparison, used to verify bearer tokens without
+/// leaking match position through timing.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Returns true when `host` (an HTTP `Host` header value) denotes the loopback
+/// interface, optionally with a port or bracketed IPv6 literal.
+fn host_is_loopback(host: &str) -> bool {
+    let host = host.trim().to_ascii_lowercase();
+
+    // Bracketed IPv6 literal: "[::1]" or "[::1]:7878".
+    if let Some(inner) = host.strip_prefix('[') {
+        let Some(end) = inner.find(']') else {
+            return false;
+        };
+        let ip = &inner[..end];
+        let suffix = &inner[end + 1..];
+        let ok_suffix = suffix.is_empty()
+            || (suffix.len() > 1
+                && suffix.starts_with(':')
+                && suffix[1..].bytes().all(|b| b.is_ascii_digit()));
+        return ok_suffix && ip == "::1";
+    }
+
+    // Otherwise strip an optional `:port` and compare the hostname.
+    let name = match host.rsplit_once(':') {
+        Some((name, port))
+            if !name.contains(':')
+                && !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            name
+        }
+        _ => host.as_str(),
+    };
+    matches!(name, "127.0.0.1" | "localhost" | "::1")
 }
 
 fn query_token(query: &str) -> Option<String> {
     query.split('&').find_map(|pair| {
         let (key, value) = pair.split_once('=')?;
         if key == "token" {
-            Some(value.to_string())
+            Some(value.trim().to_string())
         } else {
             None
         }
@@ -236,6 +310,34 @@ async fn auth_middleware(
     req: Request,
     next: Next,
 ) -> Response {
+    // DNS-rebinding defense: only loopback `Host` headers are allowed, so a
+    // browser page resolving a hostile hostname to 127.0.0.1 cannot reach us.
+    if let Some(host) = req.headers().get(HOST) {
+        if !host.to_str().is_ok_and(host_is_loopback) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": "Forbidden: invalid Host header",
+                    "code": "forbidden_host"
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    // CSWSH defense: no web frontend talks to ams-agent directly, so any
+    // request carrying a browser `Origin` header is rejected outright.
+    if req.headers().get(ORIGIN).is_some() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "Forbidden: cross-origin browser requests are not allowed",
+                "code": "forbidden_origin"
+            })),
+        )
+            .into_response();
+    }
+
     if req.method() == Method::GET && req.uri().path() == "/health" {
         return next.run(req).await;
     }
@@ -243,17 +345,22 @@ async fn auth_middleware(
     let settings = state.manager.settings();
     if settings.agent_require_token {
         let expected = settings.agent_token.as_str();
+        let expected_bytes = expected.as_bytes();
         let header_ok = req
             .headers()
             .get(AUTHORIZATION)
             .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| {
-                value.trim().split_once(' ').is_some_and(|(scheme, token)| {
-                    scheme.eq_ignore_ascii_case("bearer") && token.trim() == expected
-                })
+            .and_then(|value| value.trim().split_once(' '))
+            .is_some_and(|(scheme, token)| {
+                scheme.eq_ignore_ascii_case("bearer")
+                    && constant_time_eq(token.trim().as_bytes(), expected_bytes)
             });
         let query_ok = req.uri().path() == "/api/v1/ws"
-            && req.uri().query().and_then(query_token).as_deref() == Some(expected);
+            && req
+                .uri()
+                .query()
+                .and_then(query_token)
+                .is_some_and(|token| constant_time_eq(token.as_bytes(), expected_bytes));
 
         if !header_ok && !query_ok {
             return (
@@ -279,6 +386,7 @@ pub fn build_router(manager: Arc<SessionManager>, bound_port: u16) -> Router {
     let state = AppState {
         manager,
         bound_port,
+        cancellations: Arc::new(Mutex::new(HashMap::new())),
     };
 
     Router::new()
@@ -297,6 +405,7 @@ pub fn build_router(manager: Arc<SessionManager>, bound_port: u16) -> Router {
         .route("/api/v1/events", get(events_handler))
         .route("/api/v1/mcp-config", get(mcp_config_handler))
         .route("/api/v1/ws", get(ws_handler))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
         .with_state(state)
 }
@@ -511,7 +620,7 @@ async fn output_handler(
     let session = get_session_or_404(&state.manager, &id)?;
     Ok(Json(session.read_output_since(
         query.since,
-        query.max_bytes.max(1),
+        query.max_bytes.clamp(1, MAX_TOOL_MAX_BYTES),
         query.strip,
     )))
 }
@@ -567,8 +676,10 @@ async fn exec_handler(
     let result = session
         .run_command(
             &body.command,
-            body.timeout_ms.unwrap_or(DEFAULT_COMMAND_TIMEOUT_MS),
-            body.max_bytes.unwrap_or(DEFAULT_MAX_BYTES),
+            clamp_timeout_ms(body.timeout_ms.unwrap_or(DEFAULT_COMMAND_TIMEOUT_MS)),
+            body.max_bytes
+                .map(|v| v.clamp(1, MAX_TOOL_MAX_BYTES))
+                .unwrap_or(DEFAULT_MAX_BYTES),
         )
         .await
         .map_err(|err| ApiError::internal(format!("Command execution failed: {err}")))?;
@@ -597,7 +708,7 @@ async fn wait_handler(
             body.pattern.as_deref(),
             body.is_regex,
             body.idle_ms,
-            body.timeout_ms.unwrap_or(DEFAULT_WAIT_TIMEOUT_MS),
+            clamp_timeout_ms(body.timeout_ms.unwrap_or(DEFAULT_WAIT_TIMEOUT_MS)),
             body.since_seq,
         )
         .await
@@ -647,6 +758,11 @@ async fn ws_handler(State(state): State<AppState>, ws: WebSocketUpgrade) -> Resp
 }
 
 async fn ws_stream(mut socket: WebSocket, mut rx: broadcast::Receiver<AgentEvent>) {
+    let mut ping = tokio::time::interval(Duration::from_secs(30));
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Skip the first immediate tick so we only start pinging after 30s.
+    ping.tick().await;
+
     loop {
         tokio::select! {
             event = rx.recv() => {
@@ -659,8 +775,15 @@ async fn ws_stream(mut socket: WebSocket, mut rx: broadcast::Receiver<AgentEvent
                             break;
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(skipped, "websocket subscriber lagged; dropped events");
+                    }
                     Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            _ = ping.tick() => {
+                if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break;
                 }
             }
             incoming = socket.recv() => {
@@ -760,20 +883,98 @@ async fn mcp_post_handler(State(state): State<AppState>, body: String) -> Respon
     }
 }
 
+fn id_key(id: &Value) -> String {
+    id.to_string()
+}
+
+struct CancelGuard {
+    map: CancellationMap,
+    key: String,
+    abort: Option<tokio::task::AbortHandle>,
+}
+
+impl CancelGuard {
+    fn new(map: CancellationMap, key: String, abort: tokio::task::AbortHandle) -> Self {
+        map.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone(), abort.clone());
+        Self {
+            map,
+            key,
+            abort: Some(abort),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.abort = None;
+        self.map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        self.map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+        if let Some(abort) = self.abort.take() {
+            abort.abort();
+        }
+    }
+}
+
+async fn handle_cancellation(state: &AppState, params: &Value) {
+    let Some(request_id) = params.get("requestId") else {
+        tracing::debug!("notifications/cancelled without requestId");
+        return;
+    };
+    let key = id_key(request_id);
+    if let Some(handle) = state
+        .cancellations
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key)
+    {
+        handle.abort();
+        tracing::debug!(request_id = %request_id, "cancelled in-flight MCP request");
+    }
+}
+
 async fn process_rpc_message(state: &AppState, message: Value) -> Option<Value> {
+    let has_id = message.get("id").is_some();
     let id = message.get("id").cloned();
     let Some(method) = message.get("method").and_then(Value::as_str) else {
         return Some(rpc_error_value(
-            id.unwrap_or(Value::Null),
+            Value::Null,
             -32600,
             "Invalid Request: missing method",
         ));
     };
+
+    // An explicit `"id": null` is not a valid JSON-RPC 2.0 request.
+    if has_id && id.as_ref().is_some_and(|v| v.is_null()) {
+        return Some(rpc_error_value(
+            Value::Null,
+            -32600,
+            "Invalid Request: id must not be null",
+        ));
+    }
+
     let params = message.get("params").cloned().unwrap_or(Value::Null);
 
-    // JSON-RPC notifications have no `id` and never receive a response body.
-    let id = id?;
+    // Notifications have no `id` and never receive a response body, but some
+    // still have side effects (cancellation) that must run before we return.
+    if !has_id {
+        if method == "notifications/cancelled" {
+            handle_cancellation(state, &params).await;
+        }
+        return None;
+    }
 
+    let id = id.expect("request has a non-null id");
     let result: Result<Value, RpcError> = match method {
         "initialize" => Ok(json!({
             "protocolVersion": MCP_PROTOCOL_VERSION,
@@ -786,10 +987,33 @@ async fn process_rpc_message(state: &AppState, message: Value) -> Option<Value> 
                 "version": SERVER_VERSION
             }
         })),
-        "notifications/initialized" | "notifications/cancelled" => Ok(json!({})),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tools_list_json() })),
-        "tools/call" => handle_tools_call(state, &params).await,
+        "tools/call" => {
+            let manager = state.manager.clone();
+            let request_key = id_key(&id);
+            let handle = tokio::spawn({
+                let params = params.clone();
+                async move { handle_tools_call(manager.as_ref(), &params).await }
+            });
+            let mut guard = CancelGuard::new(
+                state.cancellations.clone(),
+                request_key,
+                handle.abort_handle(),
+            );
+            let outcome = handle.await;
+            guard.disarm();
+            match outcome {
+                Ok(result) => result,
+                Err(err) => {
+                    if err.is_cancelled() {
+                        Err(RpcError::new(-32800, "Request cancelled"))
+                    } else {
+                        Err(RpcError::new(-32603, format!("Internal error: {err}")))
+                    }
+                }
+            }
+        }
         "resources/list" => Ok(json!({
             "resources": resources_list_json(&state.manager)
         })),
@@ -974,8 +1198,10 @@ fn boolean_prop(description: &str) -> Value {
     json!({ "type": "boolean", "description": description })
 }
 
-fn tool_definitions() -> Vec<ToolDef> {
-    vec![
+fn tool_definitions() -> &'static [ToolDef] {
+    static DEFS: OnceLock<Vec<ToolDef>> = OnceLock::new();
+    DEFS.get_or_init(|| {
+        vec![
         ToolDef {
             name: "list_sessions",
             description: "List live terminal sessions with id, title, status, size and output sequence.",
@@ -1218,27 +1444,31 @@ fn tool_definitions() -> Vec<ToolDef> {
             ),
         },
     ]
+    })
 }
 
-fn tools_list_json() -> Vec<Value> {
-    tool_definitions()
-        .into_iter()
-        .map(|tool| {
-            json!({
-                "name": tool.name,
-                "description": tool.description,
-                "inputSchema": tool.schema,
-                "annotations": {
-                    "readOnlyHint": !tool.is_write,
-                    "destructiveHint": tool.is_write
-                }
+fn tools_list_json() -> &'static [Value] {
+    static LIST: OnceLock<Vec<Value>> = OnceLock::new();
+    LIST.get_or_init(|| {
+        tool_definitions()
+            .iter()
+            .map(|tool| {
+                json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "inputSchema": tool.schema.clone(),
+                    "annotations": {
+                        "readOnlyHint": !tool.is_write,
+                        "destructiveHint": tool.is_write
+                    }
+                })
             })
-        })
-        .collect()
+            .collect()
+    })
 }
 
-fn find_tool(name: &str) -> Option<ToolDef> {
-    tool_definitions().into_iter().find(|tool| tool.name == name)
+fn find_tool(name: &str) -> Option<&'static ToolDef> {
+    tool_definitions().iter().find(|tool| tool.name == name)
 }
 
 // ---------------------------------------------------------------------------
@@ -1258,13 +1488,14 @@ fn tool_result_error(message: &str) -> Value {
     })
 }
 
-async fn handle_tools_call(state: &AppState, params: &Value) -> Result<Value, RpcError> {
+async fn handle_tools_call(manager: &SessionManager, params: &Value) -> Result<Value, RpcError> {
     let name = params
         .get("name")
         .and_then(Value::as_str)
         .ok_or_else(|| RpcError::new(-32602, "Missing required argument 'name'"))?;
-    let tool = find_tool(name)
-        .ok_or_else(|| RpcError::new(-32602, format!("Unknown tool: {name}")))?;
+    let Some(tool) = find_tool(name) else {
+        return Ok(tool_result_error(&format!("Unknown tool: {name}")));
+    };
     let args = params
         .get("arguments")
         .cloned()
@@ -1274,8 +1505,8 @@ async fn handle_tools_call(state: &AppState, params: &Value) -> Result<Value, Rp
         .and_then(Value::as_str)
         .map(ToString::to_string);
 
-    if let Err(err) = state.manager.check_agent_permission(tool.is_write) {
-        state.manager.record_agent_event(
+    if let Err(err) = manager.check_agent_permission(tool.is_write) {
+        manager.record_agent_event(
             "mcp",
             tool.name,
             session_id_for_event,
@@ -1285,10 +1516,10 @@ async fn handle_tools_call(state: &AppState, params: &Value) -> Result<Value, Rp
         return Ok(tool_result_error(&err));
     }
 
-    match run_tool(&state.manager, tool.name, &args).await {
+    match run_tool(manager, tool.name, &args).await {
         Ok(outcome) => {
             let session_id = outcome.session_id.or(session_id_for_event);
-            state.manager.record_agent_event(
+            manager.record_agent_event(
                 "mcp",
                 tool.name,
                 session_id,
@@ -1301,7 +1532,7 @@ async fn handle_tools_call(state: &AppState, params: &Value) -> Result<Value, Rp
             }))
         }
         Err(err) => {
-            state.manager.record_agent_event(
+            manager.record_agent_event(
                 "mcp",
                 tool.name,
                 session_id_for_event,
@@ -1366,25 +1597,28 @@ fn json_text<T: Serialize>(value: &T) -> Result<String, String> {
     serde_json::to_string(value).map_err(|err| format!("Serialization failed: {err}"))
 }
 
-fn truncate_chars(text: &str, max: usize) -> String {
+fn truncate_chars(text: &str, max: usize) -> Cow<'_, str> {
     if text.chars().count() <= max {
-        return text.to_string();
+        return Cow::Borrowed(text);
     }
     let mut out: String = text.chars().take(max).collect();
     out.push('…');
-    out
+    Cow::Owned(out)
 }
 
 fn summarize_command(command: &str) -> String {
     let single_line = command.replace(['\r', '\n'], " ");
-    truncate_chars(single_line.trim(), 80)
+    truncate_chars(single_line.trim(), 80).into_owned()
 }
 
 fn screen_payload(snapshot: &ScreenSnapshot) -> Value {
-    let mut lines = snapshot.lines.clone();
-    while lines.last().is_some_and(|line| line.is_empty()) {
-        lines.pop();
-    }
+    // Trim trailing empty lines without cloning the whole line buffer.
+    let end = snapshot
+        .lines
+        .iter()
+        .rposition(|line| !line.is_empty())
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
     let mut payload = json!({
         "title": &snapshot.title,
         "cols": snapshot.cols,
@@ -1392,7 +1626,7 @@ fn screen_payload(snapshot: &ScreenSnapshot) -> Value {
         "cursor": &snapshot.cursor,
         "alt_screen": snapshot.alt_screen,
         "display_offset": snapshot.display_offset,
-        "lines": lines
+        "lines": &snapshot.lines[..end]
     });
     if let Some(tail) = &snapshot.scrollback_tail {
         payload["scrollback_tail"] = json!(tail);
@@ -1502,7 +1736,7 @@ async fn run_tool(
         }
         "read_screen" => {
             let (session_id, session) = get_session_and_id(manager, args)?;
-            let tail = arg_u64(args, "tail_scrollback").unwrap_or(0) as usize;
+            let tail = clamp_tail_scrollback(arg_u64(args, "tail_scrollback").unwrap_or(0));
             let snapshot = session.read_screen(tail);
             Ok(ToolOutcome {
                 text: json_text(&screen_payload(&snapshot))?,
@@ -1514,7 +1748,7 @@ async fn run_tool(
             let (session_id, session) = get_session_and_id(manager, args)?;
             let since_seq = arg_u64(args, "since_seq").unwrap_or(0);
             let max_bytes = arg_u64(args, "max_bytes")
-                .map(|v| v.max(1) as usize)
+                .map(clamp_max_bytes_u64)
                 .unwrap_or(DEFAULT_MAX_BYTES);
             let strip_ansi = arg_bool(args, "strip_ansi").unwrap_or(true);
             let slice = session.read_output_since(since_seq, max_bytes, strip_ansi);
@@ -1556,9 +1790,9 @@ async fn run_tool(
         "run_command" => {
             let (session_id, session) = get_session_and_id(manager, args)?;
             let command = req_str(args, "command")?;
-            let timeout_ms = arg_u64(args, "timeout_ms").unwrap_or(DEFAULT_COMMAND_TIMEOUT_MS);
+            let timeout_ms = clamp_timeout_ms(arg_u64(args, "timeout_ms").unwrap_or(DEFAULT_COMMAND_TIMEOUT_MS));
             let max_bytes = arg_u64(args, "max_bytes")
-                .map(|v| v.max(1) as usize)
+                .map(clamp_max_bytes_u64)
                 .unwrap_or(DEFAULT_MAX_BYTES);
             let result = session
                 .run_command(&command, timeout_ms, max_bytes)
@@ -1578,7 +1812,7 @@ async fn run_tool(
             let pattern = arg_str(args, "pattern");
             let is_regex = arg_bool(args, "is_regex").unwrap_or(false);
             let idle_ms = arg_u64(args, "idle_ms");
-            let timeout_ms = arg_u64(args, "timeout_ms").unwrap_or(DEFAULT_WAIT_TIMEOUT_MS);
+            let timeout_ms = clamp_timeout_ms(arg_u64(args, "timeout_ms").unwrap_or(DEFAULT_WAIT_TIMEOUT_MS));
             let since_seq = arg_u64(args, "since_seq");
             let result = session
                 .wait_for_output(
@@ -1635,7 +1869,7 @@ async fn run_tool(
             let (session_id, session) = get_session_and_id(manager, args)?;
             let path = req_str(args, "path")?;
             let max_bytes = arg_u64(args, "max_bytes")
-                .map(|v| v.max(1) as usize)
+                .map(clamp_max_bytes_u64)
                 .unwrap_or(DEFAULT_MAX_BYTES);
             let sftp = session
                 .sftp()
@@ -3054,6 +3288,265 @@ mod tests {
         )
         .await;
         assert_eq!(status, 404);
+
+        handle.shutdown();
+    }
+
+    // -- Security / correctness additions -----------------------------------
+
+    async fn raw_request(addr: SocketAddr, request: &str) -> (u16, String) {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            if let Some(pos) = find_subslice(&response, b"\r\n\r\n") {
+                break pos;
+            }
+            let n = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                stream.read(&mut chunk),
+            )
+            .await
+            .expect("timed out reading HTTP response headers")
+            .unwrap();
+            assert!(n > 0, "connection closed before response headers completed");
+            response.extend_from_slice(&chunk[..n]);
+        };
+        let header_text = String::from_utf8_lossy(&response[..header_end]).into_owned();
+        let status = header_text
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, header_text)
+    }
+
+    #[test]
+    fn query_token_trims_whitespace() {
+        assert_eq!(query_token("token=abc").as_deref(), Some("abc"));
+        assert_eq!(query_token("token=  abc  ").as_deref(), Some("abc"));
+        assert_eq!(query_token("a=1&token= xyz ").as_deref(), Some("xyz"));
+        assert!(query_token("a=1").is_none());
+        assert!(query_token("").is_none());
+    }
+
+    #[test]
+    fn constant_time_eq_compares_byte_slices() {
+        assert!(constant_time_eq(b"secret", b"secret"));
+        assert!(!constant_time_eq(b"secret", b"secreT"));
+        assert!(!constant_time_eq(b"secret", b"secret!"));
+        assert!(!constant_time_eq(b"secret", b"sec"));
+        assert!(constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn host_is_loopback_matches_expected_forms() {
+        for host in [
+            "127.0.0.1",
+            "127.0.0.1:7878",
+            "localhost",
+            "localhost:1",
+            "[::1]",
+            "[::1]:7878",
+            "::1",
+        ] {
+            assert!(host_is_loopback(host), "expected {host} to be loopback");
+        }
+        for host in [
+            "evil.example",
+            "127.0.0.1.evil.com",
+            "localhost.evil.com",
+            "[::2]",
+            "example.com:80",
+        ] {
+            assert!(!host_is_loopback(host), "expected {host} to be rejected");
+        }
+    }
+
+    #[test]
+    fn clamp_helpers_enforce_bounds() {
+        assert_eq!(clamp_timeout_ms(0), 200);
+        assert_eq!(clamp_timeout_ms(50), 200);
+        assert_eq!(clamp_timeout_ms(30_000), 30_000);
+        assert_eq!(clamp_timeout_ms(1_000_000), 120_000);
+        assert_eq!(clamp_tail_scrollback(0), 0);
+        assert_eq!(clamp_tail_scrollback(5), 5);
+        assert_eq!(clamp_tail_scrollback(100_000), 10_000);
+        assert_eq!(clamp_max_bytes_u64(0), 1);
+        assert_eq!(clamp_max_bytes_u64(65_536), 65_536);
+        assert_eq!(clamp_max_bytes_u64(100_000_000), 4 * 1024 * 1024);
+    }
+
+    #[test]
+    fn truncate_chars_borrows_when_no_truncation_needed() {
+        match truncate_chars("short", 10) {
+            Cow::Borrowed(s) => assert_eq!(s, "short"),
+            Cow::Owned(_) => panic!("expected borrowed value"),
+        }
+        match truncate_chars("a long string", 4) {
+            Cow::Owned(s) => assert!(s.starts_with("a lo")),
+            Cow::Borrowed(_) => panic!("expected owned value"),
+        }
+    }
+
+    #[tokio::test]
+    async fn csrf_origin_and_dns_rebinding_are_rejected() {
+        let manager = make_manager();
+        let mut handle = start_server(manager.clone(), 0, false).await.unwrap();
+        let addr = handle.addr;
+
+        // DNS rebinding: non-loopback Host header is rejected.
+        let (status, _) = raw_request(
+            addr,
+            "GET /health HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 403, "non-loopback Host must be rejected");
+
+        // CSWSH: any Origin header is rejected on a plain endpoint.
+        let (status, _) = raw_request(
+            addr,
+            "GET /api/v1/ws HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 403, "browser Origin must be rejected");
+
+        // CSWSH: WebSocket upgrade with a browser Origin is rejected.
+        let (status, _) = raw_request(
+            addr,
+            concat!(
+                "GET /api/v1/ws HTTP/1.1\r\n",
+                "Host: 127.0.0.1\r\n",
+                "Upgrade: websocket\r\n",
+                "Connection: Upgrade\r\n",
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+                "Sec-WebSocket-Version: 13\r\n",
+                "Origin: https://evil.example\r\n\r\n",
+            ),
+        )
+        .await;
+        assert_eq!(status, 403, "WS upgrade with browser Origin must be rejected");
+
+        // Loopback Host without Origin is accepted (control).
+        let (status, _) = raw_request(
+            addr,
+            "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200, "loopback Host must be accepted");
+
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn token_auth_trims_header_whitespace() {
+        let _settings_guard = SettingsBackup::capture();
+        let manager = make_manager();
+        let token = format!("test-token-{}", uuid::Uuid::new_v4().simple());
+        let token_for_settings = token.clone();
+        manager.update_settings(move |settings| {
+            settings.agent_require_token = true;
+            settings.agent_token = token_for_settings;
+        });
+
+        let mut handle = start_server(manager.clone(), 0, false).await.unwrap();
+        let addr = handle.addr;
+
+        // Bearer token padded with whitespace still authenticates.
+        let padded = format!("   Bearer   {token}   ");
+        let (status, _) = http_request(
+            addr,
+            "GET",
+            "/api/v1/sessions",
+            &[("Authorization", &padded)],
+            None,
+        )
+        .await;
+        assert_eq!(status, 200, "whitespace-padded bearer token must authenticate");
+
+        // Wrong token is still rejected with 401.
+        let (status, _) = http_request(
+            addr,
+            "GET",
+            "/api/v1/sessions",
+            &[("Authorization", "Bearer wrong-token")],
+            None,
+        )
+        .await;
+        assert_eq!(status, 401);
+
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn notifications_cancelled_aborts_inflight_request() {
+        let manager = make_manager();
+        let mut handle = start_server(manager.clone(), 0, false).await.unwrap();
+        let addr = handle.addr;
+
+        // Open a session so we have a target for a slow tool call.
+        let (status, body) = post_json(
+            addr,
+            "/api/v1/sessions/local",
+            json!({ "shell": "pwsh", "title": "cancel-test" }),
+        )
+        .await;
+        assert_eq!(status, 200, "body: {body}");
+        let summary: SessionSummary = serde_json::from_str(&body).unwrap();
+        let session_id = summary.id.clone();
+
+        // Kick off a tools/call that blocks (waiting for output that never arrives).
+        let call = tokio::spawn({
+            let session_id = session_id.clone();
+            async move {
+                post_rpc(
+                    addr,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 99,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "wait_for_output",
+                            "arguments": {
+                                "session_id": session_id,
+                                "pattern": "never-matches-xyz",
+                                "timeout_ms": 60_000
+                            }
+                        }
+                    }),
+                )
+                .await
+            }
+        });
+
+        // Give the request time to register its in-flight abort handle.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        // Send a cancellation notification for that request id.
+        let (status, _) = post_rpc(
+            addr,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": { "requestId": 99, "reason": "test" }
+            }),
+        )
+        .await;
+        assert_eq!(status, 202, "cancellation notification must be accepted");
+
+        // The blocked request should resolve promptly with a cancellation error.
+        let (status, rpc) = tokio::time::timeout(std::time::Duration::from_secs(2), call)
+            .await
+            .expect("cancelled request should resolve promptly")
+            .expect("call task panicked");
+        assert_eq!(status, 200);
+        assert_eq!(rpc["jsonrpc"], "2.0");
+        assert_eq!(
+            rpc["error"]["code"], -32800,
+            "expected cancellation error, got {rpc}"
+        );
 
         handle.shutdown();
     }

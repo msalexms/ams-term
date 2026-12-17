@@ -4,7 +4,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::storage::snippets_file_path;
+use crate::storage::{snippets_file_path, unique_temp_path};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedSnippet {
@@ -155,7 +155,7 @@ impl SnippetStore {
             std::fs::create_dir_all(parent)?;
         }
         let text = toml::to_string_pretty(self)?;
-        let tmp = path.with_extension("toml.tmp");
+        let tmp = unique_temp_path(path);
         std::fs::write(&tmp, text)?;
         std::fs::rename(tmp, path)?;
         Ok(())

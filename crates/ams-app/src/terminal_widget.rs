@@ -26,9 +26,36 @@ struct ScrollbarDrag {
     grab_dy: f32,
 }
 
+/// A lightweight copy of one terminal cell's visible data, taken under the PTY lock so the
+/// lock can be released before glyph shaping and painting.
+struct CellSnap {
+    ch: char,
+    fg: Color32,
+    bg: Option<Color32>,
+    flags: Flags,
+    zw: Vec<char>,
+}
+
+/// Everything the renderer needs once the PTY lock has been dropped.
+struct TermRender {
+    term_mode: TermMode,
+    display_offset: usize,
+    cols: usize,
+    rows: usize,
+    history_size: usize,
+    hovered_url: Option<(String, usize, usize, usize)>,
+    show_cursor: bool,
+    cursor_point: Point,
+    cursor_shape: CursorShape,
+    cursor_ch: char,
+    cursor_zw: Vec<char>,
+}
+
 #[derive(Default)]
 pub struct TerminalViewState {
     cached_rows: Vec<(u64, Arc<Galley>)>,
+    /// Reusable per-frame cell snapshot (rows × cols), so we avoid reallocating each frame.
+    snapshot: Vec<CellSnap>,
     cached_font_size: f32,
     cached_theme: Option<ThemeName>,
     cached_cols: usize,
@@ -385,7 +412,7 @@ pub fn render_terminal_pane(
         });
     }
 
-    let (term_mode, display_offset, cols, rows, history_size, hovered_url) = {
+    let render = {
         let mut term = session.terminal.term.lock();
         let grid = term.grid();
         let cols = grid.columns();
@@ -393,19 +420,6 @@ pub fn render_terminal_pane(
         let display_offset = grid.display_offset();
         let history_size = grid.history_size();
         let mode = *term.mode();
-
-        if (view_state.cached_font_size - opts.font_size).abs() > f32::EPSILON
-            || view_state.cached_theme != Some(theme.kind)
-            || view_state.cached_cols != cols
-        {
-            view_state.cached_rows.clear();
-            view_state.cached_font_size = opts.font_size;
-            view_state.cached_theme = Some(theme.kind);
-            view_state.cached_cols = cols;
-        }
-        if view_state.cached_rows.len() != rows {
-            view_state.cached_rows.resize_with(rows, || (0, empty_galley(ui)));
-        }
 
         let pointer_pos = ui.input(|i| i.pointer.interact_pos());
         let mods = ui.input(|i| i.modifiers);
@@ -579,297 +593,385 @@ pub fn render_terminal_pane(
         let cursor = content.cursor;
         let show_cursor = mode.contains(TermMode::SHOW_CURSOR);
 
-        let mut row_cells: Vec<(char, Color32, Option<Color32>, Flags)> = Vec::with_capacity(cols);
+        // Copy every visible cell into a reusable buffer so the PTY lock can be dropped now,
+        // before any glyph shaping or painting.
         let grid = term.grid();
-
-        for (vis_row, cache_slot) in view_state.cached_rows.iter_mut().enumerate().take(rows) {
+        let snapshot = &mut view_state.snapshot;
+        snapshot.clear();
+        snapshot.reserve(rows * cols);
+        for vis_row in 0..rows {
             let line_i32 = vis_row as i32 - display_offset as i32;
             let grid_line = Line(line_i32);
             let row = &grid[grid_line];
-            row_cells.clear();
 
-            let mut hash: u64 = 14695981039346656037;
-            let mut has_non_space = false;
+            // Wide-char-aware search-highlight column ranges for this row.
+            let row_hls: Vec<(usize, usize, bool)> = match line_highlights.get(&line_i32) {
+                Some(hls) => {
+                    let cell_info: Vec<(bool, usize)> = (0..cols)
+                        .map(|c| {
+                            let cell = &row[Column(c)];
+                            let is_spacer = cell
+                                .flags
+                                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER);
+                            let nchars = if is_spacer {
+                                0
+                            } else {
+                                1 + cell.zerowidth().map(|z| z.len()).unwrap_or(0)
+                            };
+                            (is_spacer, nchars)
+                        })
+                        .collect();
+                    hls.iter()
+                        .filter_map(|&(s, e, active)| {
+                            map_char_range_to_columns(&cell_info, s, e)
+                                .map(|(cs, ce)| (cs, ce, active))
+                        })
+                        .collect()
+                }
+                None => Vec::new(),
+            };
 
             for c in 0..cols {
                 let cell = &row[Column(c)];
                 let (fg_c, mut bg_opt) = theme.resolve_cell_colors(cell.fg, cell.bg, cell.flags);
-
                 let pt = Point::new(grid_line, Column(c));
-                if let Some(sel_range) = selection
-                    && sel_range.contains(pt)
+                if let Some(sel) = selection
+                    && sel.contains(pt)
                 {
                     bg_opt = Some(theme.selection_bg);
                 }
-
-                if let Some(highlights) = line_highlights.get(&line_i32) {
-                    for &(s, e, active_hit) in highlights {
-                        if c >= s && c < e {
-                            bg_opt = Some(if active_hit {
-                                theme.status_warn.gamma_multiply(0.7)
-                            } else {
-                                theme.accent.gamma_multiply(0.35)
-                            });
-                        }
+                for &(cs, ce, active_hit) in &row_hls {
+                    if c >= cs && c < ce {
+                        bg_opt = Some(if active_hit {
+                            theme.status_warn.gamma_multiply(0.7)
+                        } else {
+                            theme.accent.gamma_multiply(0.35)
+                        });
                     }
                 }
-
-                let ch = if cell
+                let is_spacer = cell
                     .flags
-                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-                {
-                    ' '
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER);
+                let ch = if is_spacer { ' ' } else { cell.c };
+                let zw = if is_spacer {
+                    Vec::new()
                 } else {
-                    cell.c
+                    cell.zerowidth().map(|z| z.to_vec()).unwrap_or_default()
                 };
-                if ch != ' ' {
-                    has_non_space = true;
-                }
-
-                hash ^= ch as u64;
-                hash = hash.wrapping_mul(1099511628211);
-                hash ^= ((fg_c.r() as u64) << 24)
-                    | ((fg_c.g() as u64) << 16)
-                    | ((fg_c.b() as u64) << 8)
-                    | (cell.flags.bits() as u64);
-                hash = hash.wrapping_mul(1099511628211);
-
-                row_cells.push((ch, fg_c, bg_opt, cell.flags));
+                snapshot.push(CellSnap { ch, fg: fg_c, bg: bg_opt, flags: cell.flags, zw });
             }
+        }
 
-            let y = inner.min.y + vis_row as f32 * cell_h;
-            let mut col_idx = 0;
-            while col_idx < row_cells.len() {
-                if let Some(bg_c) = row_cells[col_idx].2 {
-                    let start_c = col_idx;
-                    while col_idx + 1 < row_cells.len() && row_cells[col_idx + 1].2 == Some(bg_c) {
-                        col_idx += 1;
-                    }
-                    let span = (col_idx - start_c + 1) as f32;
-                    let bg_rect = Rect::from_min_size(
-                        Pos2::new(inner.min.x + start_c as f32 * cell_w, y),
-                        Vec2::new(span * cell_w + 0.4, cell_h),
-                    );
-                    painter.rect_filled(bg_rect, 0.0, bg_c);
-                }
-                col_idx += 1;
-            }
-
-            if has_non_space
-                || row_cells
-                    .iter()
-                    .any(|(_, _, _, f)| f.intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT))
+        // Cursor cell data (including zerowidth, so ZWJ emojis and accents render correctly).
+        let (cursor_ch, cursor_zw) = if cursor.point.line.0 >= 0
+            && (cursor.point.line.0 as usize) < rows
+            && cursor.point.column.0 < cols
+        {
+            let cursor_cell = &grid[cursor.point];
+            if cursor_cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
             {
-                let (ref mut cached_hash, ref mut cached_galley) = *cache_slot;
-                if *cached_hash != hash {
-                    let mut job = LayoutJob::default();
-                    job.wrap.max_width = f32::INFINITY;
-
-                    let mut i = 0;
-                    while i < row_cells.len() {
-                        let (_, fg_c, _, flags) = row_cells[i];
-                        let style_mask = flags
-                            & (Flags::ITALIC | Flags::UNDERLINE | Flags::STRIKEOUT | Flags::BOLD);
-                        let mut run_text = String::new();
-                        while i < row_cells.len() {
-                            let (ch2, fg2, _, flags2) = row_cells[i];
-                            let sm2 = flags2
-                                & (Flags::ITALIC
-                                    | Flags::UNDERLINE
-                                    | Flags::STRIKEOUT
-                                    | Flags::BOLD);
-                            if fg2 != fg_c || sm2 != style_mask {
-                                break;
-                            }
-                            run_text.push(ch2);
-                            i += 1;
-                        }
-                        let display_str = if i == row_cells.len()
-                            && !style_mask.intersects(Flags::UNDERLINE | Flags::STRIKEOUT)
-                        {
-                            run_text.trim_end_matches(' ')
-                        } else {
-                            run_text.as_str()
-                        };
-                        if !display_str.is_empty() {
-                            let effective_fg = if flags.contains(Flags::BOLD) {
-                                brighten(fg_c)
-                            } else {
-                                fg_c
-                            };
-                            let fmt = TextFormat {
-                                font_id: font_id.clone(),
-                                color: effective_fg,
-                                italics: flags.contains(Flags::ITALIC),
-                                underline: if flags.intersects(Flags::ALL_UNDERLINES) {
-                                    Stroke::new(1.0, effective_fg)
-                                } else {
-                                    Stroke::NONE
-                                },
-                                strikethrough: if flags.contains(Flags::STRIKEOUT) {
-                                    Stroke::new(1.0, effective_fg)
-                                } else {
-                                    Stroke::NONE
-                                },
-                                ..Default::default()
-                            };
-                            job.append(display_str, 0.0, fmt);
-                        }
-                    }
-
-                    let galley = ui.fonts_mut(|f| f.layout_job(job));
-                    *cached_hash = hash;
-                    *cached_galley = galley;
-                }
-
-                painter.galley(
-                    Pos2::new(inner.min.x, y),
-                    cached_galley.clone(),
-                    Color32::TRANSPARENT,
-                );
+                (' ', Vec::new())
+            } else {
+                (
+                    cursor_cell.c,
+                    cursor_cell.zerowidth().map(|z| z.to_vec()).unwrap_or_default(),
+                )
             }
-        }
+        } else {
+            (' ', Vec::new())
+        };
 
-        let cur_row = cursor.point.line.0 + display_offset as i32;
-        if show_cursor && cur_row >= 0 && (cur_row as usize) < rows {
-            let cur_col = cursor.point.column.0.min(cols.saturating_sub(1));
-            let cx = inner.min.x + cur_col as f32 * cell_w;
-            let cy = inner.min.y + cur_row as f32 * cell_h;
-            let now = Instant::now();
-            let target = Pos2::new(cx, cy);
-            if view_state.cursor_target != target {
-                view_state.cursor_target = target;
-                view_state.last_cursor_move = Some(now);
-            }
-            // Glide toward the target (snap for big jumps like clear-screen or a new prompt).
-            let mut pos = target;
-            if opts.cursor_smooth {
-                let prev = view_state.cursor_pos.unwrap_or(target);
-                let dt = view_state
-                    .last_cursor_anim
-                    .map(|t| now.duration_since(t).as_secs_f32())
-                    .unwrap_or(0.016)
-                    .min(0.05);
-                let d = target - prev;
-                if d.x.abs() <= cell_w * 10.0 && d.y.abs() <= cell_h * 3.0 {
-                    let k = 1.0 - (-dt / 0.022).exp();
-                    pos = prev + d * k;
-                    if (target - pos).length() < 0.4 {
-                        pos = target;
-                    } else {
-                        ui.ctx().request_repaint();
-                    }
-                }
-                view_state.cursor_pos = Some(pos);
-                view_state.last_cursor_anim = Some(now);
-            }
-
-            // Blink: solid while you type, then it shrinks in from its ends and grows back.
-            let mut open = 1.0_f32;
-            if capture_keys && opts.cursor_smooth {
-                let since = view_state
-                    .last_cursor_move
-                    .map(|t| now.duration_since(t).as_secs_f32())
-                    .unwrap_or(0.0);
-                if (0.6..45.0).contains(&since) {
-                    let phase = ((since - 0.6) / 1.1).fract();
-                    let wave = 0.5 + 0.5 * (phase * std::f32::consts::TAU).cos();
-                    open = wave * wave * (3.0 - 2.0 * wave);
-                    ui.ctx().request_repaint_after(Duration::from_millis(33));
-                } else if since < 0.6 {
-                    ui.ctx().request_repaint_after(Duration::from_millis(((0.6 - since) * 1000.0) as u64 + 5));
-                }
-            }
-
-            let shape = match cursor.shape {
-                CursorShape::Block => match opts.cursor_style {
-                    ams_core::CursorStyle::Bar => CursorShape::Beam,
-                    ams_core::CursorStyle::Block => CursorShape::Block,
-                    ams_core::CursorStyle::Underline => CursorShape::Underline,
-                },
-                other => other,
-            };
-            let cursor_rect = Rect::from_min_size(pos, Vec2::new(cell_w, cell_h));
-            let col = theme.cursor_bg;
-            match shape {
-                CursorShape::Beam => {
-                    let w = 2.2;
-                    let h = cell_h * open.max(0.001);
-                    let r = Rect::from_min_size(
-                        Pos2::new(pos.x, pos.y + (cell_h - h) * 0.5),
-                        Vec2::new(w, h),
-                    );
-                    let c = if capture_keys { col } else { col.gamma_multiply(0.55) };
-                    painter.rect_filled(r, CornerRadius::same(2), c);
-                }
-                CursorShape::Underline => {
-                    let w = cell_w * open.max(0.001);
-                    let r = Rect::from_min_size(
-                        Pos2::new(pos.x + (cell_w - w) * 0.5, pos.y + cell_h - 2.0),
-                        Vec2::new(w, 2.0),
-                    );
-                    painter.rect_filled(r, CornerRadius::ZERO, col);
-                }
-                CursorShape::HollowBlock => {
-                    painter.rect_stroke(
-                        cursor_rect,
-                        0.0,
-                        Stroke::new(1.2, col),
-                        egui::StrokeKind::Inside,
-                    );
-                }
-                CursorShape::Hidden => {}
-                CursorShape::Block => {
-                    if capture_keys {
-                        let r = cursor_rect.scale_from_center(open.sqrt().max(0.001));
-                        painter.rect_filled(r, CornerRadius::same(3), col);
-                        let cursor_cell = &grid[cursor.point];
-                        let cursor_ch = if cursor_cell
-                            .flags
-                            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-                        {
-                            ' '
-                        } else {
-                            cursor_cell.c
-                        };
-                        if open > 0.6 && cursor_ch != ' ' && !cursor_ch.is_control() {
-                            let mut ch_buf = [0u8; 4];
-                            let ch_str = cursor_ch.encode_utf8(&mut ch_buf);
-                            let mut job = LayoutJob::default();
-                            job.wrap.max_width = f32::INFINITY;
-                            job.append(
-                                ch_str,
-                                0.0,
-                                TextFormat {
-                                    font_id: font_id.clone(),
-                                    color: theme.bg_terminal,
-                                    ..Default::default()
-                                },
-                            );
-                            let galley = ui.fonts_mut(|f| f.layout_job(job));
-                            painter.galley(cursor_rect.min, galley, Color32::TRANSPARENT);
-                        }
-                    } else {
-                        painter.rect_stroke(
-                            cursor_rect,
-                            CornerRadius::same(3),
-                            Stroke::new(1.2, col.gamma_multiply(0.75)),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-                }
-            }
-        }
-
-        (
-            mode,
+        TermRender {
+            term_mode: mode,
             display_offset,
             cols,
             rows,
             history_size,
             hovered_url,
-        )
-    };
+            show_cursor,
+            cursor_point: cursor.point,
+            cursor_shape: cursor.shape,
+            cursor_ch,
+            cursor_zw,
+        }
+    }; // PTY lock released.
+
+    let TermRender {
+        term_mode,
+        display_offset,
+        cols,
+        rows,
+        history_size,
+        hovered_url,
+        show_cursor,
+        cursor_point,
+        cursor_shape,
+        cursor_ch,
+        cursor_zw,
+    } = render;
+
+    // Row cache: invalidate on font/theme/column change, then resize to `rows`.
+    if (view_state.cached_font_size - opts.font_size).abs() > f32::EPSILON
+        || view_state.cached_theme != Some(theme.kind)
+        || view_state.cached_cols != cols
+    {
+        view_state.cached_rows.clear();
+        view_state.cached_font_size = opts.font_size;
+        view_state.cached_theme = Some(theme.kind);
+        view_state.cached_cols = cols;
+    }
+    if view_state.cached_rows.len() != rows {
+        view_state.cached_rows.resize_with(rows, || (0, empty_galley(ui)));
+    }
+
+    // ── Row hashing, glyph layout and painting (no PTY lock held). ──
+    for vis_row in 0..rows {
+        let slice = &view_state.snapshot[vis_row * cols..(vis_row + 1) * cols];
+
+        let mut hash: u64 = 14695981039346656037;
+        let mut has_non_space = false;
+        let mut has_decor = false;
+        for cell in slice {
+            hash ^= cell.ch as u64;
+            hash = hash.wrapping_mul(1099511628211);
+            for &zw in &cell.zw {
+                hash ^= zw as u64;
+                hash = hash.wrapping_mul(1099511628211);
+            }
+            hash ^= ((cell.fg.r() as u64) << 24)
+                | ((cell.fg.g() as u64) << 16)
+                | ((cell.fg.b() as u64) << 8)
+                | (cell.flags.bits() as u64);
+            hash = hash.wrapping_mul(1099511628211);
+            if cell.ch != ' ' || !cell.zw.is_empty() {
+                has_non_space = true;
+            }
+            if cell.flags.intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT) {
+                has_decor = true;
+            }
+        }
+
+        let y = inner.min.y + vis_row as f32 * cell_h;
+        let mut col_idx = 0;
+        while col_idx < slice.len() {
+            if let Some(bg_c) = slice[col_idx].bg {
+                let start_c = col_idx;
+                while col_idx + 1 < slice.len() && slice[col_idx + 1].bg == Some(bg_c) {
+                    col_idx += 1;
+                }
+                let span = (col_idx - start_c + 1) as f32;
+                let bg_rect = Rect::from_min_size(
+                    Pos2::new(inner.min.x + start_c as f32 * cell_w, y),
+                    Vec2::new(span * cell_w + 0.4, cell_h),
+                );
+                painter.rect_filled(bg_rect, 0.0, bg_c);
+            }
+            col_idx += 1;
+        }
+
+        if has_non_space || has_decor {
+            let cache_slot = &mut view_state.cached_rows[vis_row];
+            if cache_slot.0 != hash {
+                let mut job = LayoutJob::default();
+                job.wrap.max_width = f32::INFINITY;
+
+                let mut i = 0;
+                while i < slice.len() {
+                    let fg_c = slice[i].fg;
+                    let flags = slice[i].flags;
+                    let style_mask = flags
+                        & (Flags::ITALIC | Flags::UNDERLINE | Flags::STRIKEOUT | Flags::BOLD);
+                    let mut run_text = String::new();
+                    while i < slice.len() {
+                        let cell = &slice[i];
+                        let sm2 = cell.flags
+                            & (Flags::ITALIC
+                                | Flags::UNDERLINE
+                                | Flags::STRIKEOUT
+                                | Flags::BOLD);
+                        if cell.fg != fg_c || sm2 != style_mask {
+                            break;
+                        }
+                        run_text.push(cell.ch);
+                        for &zw in &cell.zw {
+                            run_text.push(zw);
+                        }
+                        i += 1;
+                    }
+                    let display_str = if i == slice.len()
+                        && !style_mask.intersects(Flags::UNDERLINE | Flags::STRIKEOUT)
+                    {
+                        run_text.trim_end_matches(' ')
+                    } else {
+                        run_text.as_str()
+                    };
+                    if !display_str.is_empty() {
+                        let effective_fg = if flags.contains(Flags::BOLD) {
+                            brighten(fg_c)
+                        } else {
+                            fg_c
+                        };
+                        let fmt = TextFormat {
+                            font_id: font_id.clone(),
+                            color: effective_fg,
+                            italics: flags.contains(Flags::ITALIC),
+                            underline: if flags.intersects(Flags::ALL_UNDERLINES) {
+                                Stroke::new(1.0, effective_fg)
+                            } else {
+                                Stroke::NONE
+                            },
+                            strikethrough: if flags.contains(Flags::STRIKEOUT) {
+                                Stroke::new(1.0, effective_fg)
+                            } else {
+                                Stroke::NONE
+                            },
+                            ..Default::default()
+                        };
+                        job.append(display_str, 0.0, fmt);
+                    }
+                }
+
+                let galley = ui.fonts_mut(|f| f.layout_job(job));
+                cache_slot.0 = hash;
+                cache_slot.1 = galley;
+            }
+
+            painter.galley(
+                Pos2::new(inner.min.x, y),
+                cache_slot.1.clone(),
+                Color32::TRANSPARENT,
+            );
+        }
+    }
+
+    // Cursor.
+    let cur_row = cursor_point.line.0 + display_offset as i32;
+    if show_cursor && cur_row >= 0 && (cur_row as usize) < rows {
+        let cur_col = cursor_point.column.0.min(cols.saturating_sub(1));
+        let cx = inner.min.x + cur_col as f32 * cell_w;
+        let cy = inner.min.y + cur_row as f32 * cell_h;
+        let now = Instant::now();
+        let target = Pos2::new(cx, cy);
+        if view_state.cursor_target != target {
+            view_state.cursor_target = target;
+            view_state.last_cursor_move = Some(now);
+        }
+        // Glide toward the target (snap for big jumps like clear-screen or a new prompt).
+        let mut pos = target;
+        if opts.cursor_smooth {
+            let prev = view_state.cursor_pos.unwrap_or(target);
+            let dt = view_state
+                .last_cursor_anim
+                .map(|t| now.duration_since(t).as_secs_f32())
+                .unwrap_or(0.016)
+                .min(0.05);
+            let d = target - prev;
+            if d.x.abs() <= cell_w * 10.0 && d.y.abs() <= cell_h * 3.0 {
+                let k = 1.0 - (-dt / 0.022).exp();
+                pos = prev + d * k;
+                if (target - pos).length() < 0.4 {
+                    pos = target;
+                } else {
+                    ui.ctx().request_repaint();
+                }
+            }
+            view_state.cursor_pos = Some(pos);
+            view_state.last_cursor_anim = Some(now);
+        }
+
+        // Blink: solid while you type, then it shrinks in from its ends and grows back.
+        // Stop after ~6 s / ~5 cycles and leave the cursor solid so idle CPU/GPU drops promptly.
+        let mut open = 1.0_f32;
+        if capture_keys && opts.cursor_smooth {
+            let since = view_state
+                .last_cursor_move
+                .map(|t| now.duration_since(t).as_secs_f32())
+                .unwrap_or(0.0);
+            if (0.6..6.0).contains(&since) {
+                let phase = ((since - 0.6) / 1.1).fract();
+                let wave = 0.5 + 0.5 * (phase * std::f32::consts::TAU).cos();
+                open = wave * wave * (3.0 - 2.0 * wave);
+                ui.ctx().request_repaint_after(Duration::from_millis(33));
+            } else if since < 0.6 {
+                ui.ctx().request_repaint_after(Duration::from_millis(((0.6 - since) * 1000.0) as u64 + 5));
+            }
+        }
+
+        let shape = match cursor_shape {
+            CursorShape::Block => match opts.cursor_style {
+                ams_core::CursorStyle::Bar => CursorShape::Beam,
+                ams_core::CursorStyle::Block => CursorShape::Block,
+                ams_core::CursorStyle::Underline => CursorShape::Underline,
+            },
+            other => other,
+        };
+        let cursor_rect = Rect::from_min_size(pos, Vec2::new(cell_w, cell_h));
+        let col = theme.cursor_bg;
+        match shape {
+            CursorShape::Beam => {
+                let w = 2.2;
+                let h = cell_h * open.max(0.001);
+                let r = Rect::from_min_size(
+                    Pos2::new(pos.x, pos.y + (cell_h - h) * 0.5),
+                    Vec2::new(w, h),
+                );
+                let c = if capture_keys { col } else { col.gamma_multiply(0.55) };
+                painter.rect_filled(r, CornerRadius::same(2), c);
+            }
+            CursorShape::Underline => {
+                let w = cell_w * open.max(0.001);
+                let r = Rect::from_min_size(
+                    Pos2::new(pos.x + (cell_w - w) * 0.5, pos.y + cell_h - 2.0),
+                    Vec2::new(w, 2.0),
+                );
+                painter.rect_filled(r, CornerRadius::ZERO, col);
+            }
+            CursorShape::HollowBlock => {
+                painter.rect_stroke(
+                    cursor_rect,
+                    0.0,
+                    Stroke::new(1.2, col),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            CursorShape::Hidden => {}
+            CursorShape::Block => {
+                if capture_keys {
+                    let r = cursor_rect.scale_from_center(open.sqrt().max(0.001));
+                    painter.rect_filled(r, CornerRadius::same(3), col);
+                    if open > 0.6 && cursor_ch != ' ' && !cursor_ch.is_control() {
+                        let mut cursor_text = String::with_capacity(1 + cursor_zw.len() * 4);
+                        cursor_text.push(cursor_ch);
+                        for &zw in &cursor_zw {
+                            cursor_text.push(zw);
+                        }
+                        let mut job = LayoutJob::default();
+                        job.wrap.max_width = f32::INFINITY;
+                        job.append(
+                            cursor_text.as_str(),
+                            0.0,
+                            TextFormat {
+                                font_id: font_id.clone(),
+                                color: theme.bg_terminal,
+                                ..Default::default()
+                            },
+                        );
+                        let galley = ui.fonts_mut(|f| f.layout_job(job));
+                        painter.galley(cursor_rect.min, galley, Color32::TRANSPARENT);
+                    }
+                } else {
+                    painter.rect_stroke(
+                        cursor_rect,
+                        CornerRadius::same(3),
+                        Stroke::new(1.2, col.gamma_multiply(0.75)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
+        }
+    }
 
     // Ctrl/Cmd+Hover URL underline and floating preview
     if let Some((url, col_start, col_end, vis_row)) = hovered_url.as_ref() {
@@ -1292,6 +1394,38 @@ impl SignHelper for i32 {
     }
 }
 
+/// Maps a char-index range `[s, e)` — as produced by `search_scrollback`, where
+/// `WIDE_CHAR_SPACER` cells are skipped and each zerowidth character still counts as one char —
+/// to the inclusive cell-column range `[col_start, col_end)` to highlight.
+///
+/// `cells` is a per-column description: `(is_spacer, nchars)` where `nchars` is the number of
+/// characters the cell contributes to the searchable line (0 for spacers, `1 + zerowidth` for
+/// ordinary cells).
+fn map_char_range_to_columns(cells: &[(bool, usize)], s: usize, e: usize) -> Option<(usize, usize)> {
+    let mut char_idx = 0usize;
+    let mut prev_covers = false;
+    let mut col_start = None;
+    let mut col_end = 0usize;
+    for (c, &(is_spacer, nchars)) in cells.iter().enumerate() {
+        let covers = if is_spacer {
+            // A wide-char spacer shares the char index of the base cell before it.
+            prev_covers
+        } else {
+            let cov = char_idx + nchars > s && char_idx < e;
+            prev_covers = cov;
+            char_idx += nchars;
+            cov
+        };
+        if covers {
+            if col_start.is_none() {
+                col_start = Some(c);
+            }
+            col_end = c + 1;
+        }
+    }
+    col_start.map(|cs| (cs, col_end))
+}
+
 fn empty_galley(ui: &egui::Ui) -> Arc<Galley> {
     ui.fonts_mut(|f| f.layout_no_wrap(String::new(), FontId::monospace(14.0), Color32::TRANSPARENT))
 }
@@ -1328,16 +1462,28 @@ fn elide_text(ui: &egui::Ui, text: &str, font_id: &FontId, max_width: f32) -> St
     if measure(text) <= max_width {
         return text.to_owned();
     }
-    let mut out = String::new();
-    for ch in text.chars() {
-        let mut candidate = out.clone();
-        candidate.push(ch);
+    // Binary search over char-boundary offsets for the longest prefix whose
+    // "prefix + ellipsis" still fits. Layout width is monotonic in the prefix
+    // length, so this is O(log n) layout calls instead of O(n).
+    let mut boundaries: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    boundaries.push(text.len());
+    let fits = |up_to: usize| -> bool {
+        let mut candidate = String::with_capacity(up_to + 3);
+        candidate.push_str(&text[..up_to]);
         candidate.push('…');
-        if measure(&candidate) > max_width {
-            break;
+        measure(&candidate) <= max_width
+    };
+    let (mut lo, mut hi) = (0usize, boundaries.len());
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2;
+        if fits(boundaries[mid]) {
+            lo = mid;
+        } else {
+            hi = mid;
         }
-        out.push(ch);
     }
+    let mut out = String::with_capacity(boundaries[lo] + 3);
+    out.push_str(&text[..boundaries[lo]]);
     out.push('…');
     out
 }
@@ -2501,5 +2647,73 @@ mod key_tests {
         assert_eq!(encode_egui_key(Key::ArrowLeft, Modifiers::NONE, false).unwrap(), b"\x1b[D");
         assert_eq!(encode_egui_key(Key::ArrowLeft, Modifiers::NONE, true).unwrap(), b"\x1bOD");
         assert_eq!(encode_egui_key(Key::Backspace, Modifiers::NONE, false).unwrap(), vec![0x7f]);
+    }
+}
+
+#[cfg(test)]
+mod elide_tests {
+    use super::*;
+
+    #[test]
+    fn elide_text_edge_cases() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let font = FontId::monospace(14.0);
+            let width_of = |s: &str| {
+                ui.fonts_mut(|f| {
+                    f.layout_no_wrap(s.to_owned(), font.clone(), Color32::WHITE)
+                        .size()
+                        .x
+                })
+            };
+            let w = width_of("hello world");
+
+            // Already fits: returned verbatim (UTF-8 included).
+            assert_eq!(elide_text(ui, "hi", &font, w * 10.0), "hi");
+            assert_eq!(elide_text(ui, "héllo", &font, w * 10.0), "héllo");
+
+            // Elided result fits, ends with the ellipsis, and is a prefix of the input.
+            let max = w * 0.25;
+            let s = elide_text(ui, "hello world this is long", &font, max);
+            assert!(s.ends_with('…'), "{s:?}");
+            assert!(width_of(&s) <= max + 0.5, "{s:?} width {} > {max}", width_of(&s));
+            let body = s.strip_suffix('…').unwrap();
+            assert!("hello world this is long".starts_with(body));
+
+            // Tight width still yields just the ellipsis (never empty, never panics).
+            assert_eq!(elide_text(ui, "hello", &font, 1.0), "…");
+
+            // Empty text / non-positive width.
+            assert_eq!(elide_text(ui, "", &font, 100.0), "");
+            assert_eq!(elide_text(ui, "hello", &font, 0.0), "");
+        });
+        output.textures_delta.clear();
+    }
+}
+
+#[cfg(test)]
+mod highlight_map_tests {
+    use super::map_char_range_to_columns;
+
+    #[test]
+    fn wide_char_highlight_mapping_accounts_for_spacers() {
+        // A CJK line: wide char (base + spacer) at cols 0-1, then 'a' at col 2.
+        let cells = [(false, 1), (true, 0), (false, 1)];
+        // Char 0 = the wide char → columns 0..2 (base + its trailing spacer).
+        assert_eq!(map_char_range_to_columns(&cells, 0, 1), Some((0, 2)));
+        // Char 1 = 'a' → column 2 only (NOT the spacer).
+        assert_eq!(map_char_range_to_columns(&cells, 1, 2), Some((2, 3)));
+        // No match.
+        assert_eq!(map_char_range_to_columns(&cells, 5, 6), None);
+    }
+
+    #[test]
+    fn zerowidth_chars_advance_the_searchable_line_index() {
+        // Base char + two zerowidth chars occupy one column but three char indices.
+        let cells = [(false, 3), (false, 1)];
+        assert_eq!(map_char_range_to_columns(&cells, 0, 1), Some((0, 1)));
+        // The zerowidth chars belong to the same cell, so indices 1..3 still map to col 0.
+        assert_eq!(map_char_range_to_columns(&cells, 1, 3), Some((0, 1)));
+        assert_eq!(map_char_range_to_columns(&cells, 3, 4), Some((1, 2)));
     }
 }

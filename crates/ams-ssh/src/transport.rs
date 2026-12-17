@@ -65,6 +65,16 @@ impl SshTransport {
     }
 }
 
+impl Drop for SshTransport {
+    fn drop(&mut self) {
+        // Make sure a dropped/replaced transport never leaks its SSH session or
+        // channel task. Non-blocking: the channel task consumes the Close and
+        // tears the connection down.
+        self.tunnels.shutdown_all();
+        let _ = self.cmd_tx.send(SshCmd::Close);
+    }
+}
+
 #[async_trait]
 impl SessionTransport for SshTransport {
     async fn write(&self, data: &[u8]) -> anyhow::Result<()> {

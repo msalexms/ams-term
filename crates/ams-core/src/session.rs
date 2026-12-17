@@ -431,6 +431,8 @@ impl SessionHandle {
         let token = Uuid::new_v4().simple().to_string()[..12].to_string();
         let start_marker = format!("__AMS_S_{token}__");
         let end_prefix = format!("__AMS_E_{token}__:");
+        // Headroom so the begin/end markers and the exit-code line survive trimming.
+        let reserve = start_marker.len() + end_prefix.len() + 512;
 
         let wrapped = build_wrapped_command(&self.shell_type, command, &token);
         self.send_bytes(wrapped.as_bytes()).await?;
@@ -439,22 +441,26 @@ impl SessionHandle {
         let mut cursor_seq = start_seq;
         let mut collected = String::new();
         let mut timed_out = false;
+        let mut truncated = false;
 
         loop {
             let slice = self.read_output_since(cursor_seq, 256 * 1024, true);
             cursor_seq = slice.next_seq;
             if !slice.text.is_empty() {
                 collected.push_str(&slice.text);
+                if bound_collected(&mut collected, max_bytes, &start_marker, reserve) {
+                    truncated = true;
+                }
                 if let Some((output, exit_code)) =
                     extract_marked_output(&collected, &start_marker, &end_prefix)
                 {
-                    let (final_out, truncated) = truncate_utf8_bytes(output, max_bytes);
+                    let (final_out, out_truncated) = truncate_utf8_bytes(output, max_bytes);
                     return Ok(CommandResult {
                         command: command.to_string(),
                         output: final_out,
                         exit_code,
                         timed_out: false,
-                        truncated,
+                        truncated: truncated || out_truncated,
                         duration_ms: started.elapsed().as_millis() as u64,
                         next_seq: cursor_seq,
                     });
@@ -479,17 +485,20 @@ impl SessionHandle {
         let tail_slice = self.read_output_since(cursor_seq, 256 * 1024, true);
         cursor_seq = tail_slice.next_seq;
         collected.push_str(&tail_slice.text);
+        if bound_collected(&mut collected, max_bytes, &start_marker, reserve) {
+            truncated = true;
+        }
 
         let (output, exit_code) = extract_marked_output(&collected, &start_marker, &end_prefix)
             .unwrap_or_else(|| (collected.trim().to_string(), None));
-        let (final_out, truncated) = truncate_utf8_bytes(output, max_bytes);
+        let (final_out, out_truncated) = truncate_utf8_bytes(output, max_bytes);
 
         Ok(CommandResult {
             command: command.to_string(),
             output: final_out,
             exit_code,
             timed_out,
-            truncated,
+            truncated: truncated || out_truncated,
             duration_ms: started.elapsed().as_millis() as u64,
             next_seq: cursor_seq,
         })
@@ -639,6 +648,45 @@ fn truncate_utf8_bytes(s: String, max_bytes: usize) -> (String, bool) {
         cut -= 1;
     }
     (s[..cut].to_string(), true)
+}
+
+/// Trims the middle of `buf` once it outgrows `max_bytes` (plus `reserve`), keeping the
+/// begin-marker line (head, plus up to `max_bytes` of body) and the trailing end-marker/exit-code
+/// line (tail). `extract_marked_output` keeps working and the returned `bool` flags that output
+/// was dropped. Trimming happens on UTF-8 char boundaries.
+fn bound_collected(buf: &mut String, max_bytes: usize, start_marker: &str, reserve: usize) -> bool {
+    let limit = max_bytes.saturating_add(reserve);
+    if buf.len() <= limit {
+        return false;
+    }
+    let marker_end = start_marker_line_end(buf, start_marker).unwrap_or(0);
+    let head_end = floor_char_boundary(buf, marker_end.saturating_add(max_bytes));
+    let cut_end = floor_char_boundary(buf, buf.len().saturating_sub(reserve));
+    if cut_end <= head_end {
+        return false;
+    }
+    buf.replace_range(head_end..cut_end, "");
+    true
+}
+
+/// Byte index just past the line whose trimmed text equals `start_marker`, if present.
+fn start_marker_line_end(buf: &str, start_marker: &str) -> Option<usize> {
+    let mut offset = 0;
+    for line in buf.split_inclusive('\n') {
+        if line.trim() == start_marker {
+            return Some(offset + line.len());
+        }
+        offset += line.len();
+    }
+    None
+}
+
+fn floor_char_boundary(s: &str, i: usize) -> usize {
+    let mut i = i.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
 }
 
 pub fn encode_keys(keys: &[String]) -> Vec<u8> {
@@ -900,7 +948,10 @@ impl SessionManager {
 
     /// Writes the current settings immediately. Call on shutdown so nothing queued is lost.
     pub fn flush_settings(&self) {
-        let _ = self.settings.read().save_default();
+        // Queue the latest in-memory settings, then wait for the writer to drain them to disk
+        // (instead of racing a detached debounced thread with a direct `save_default`).
+        self.settings_writer.submit(self.settings.read().clone());
+        self.settings_writer.flush();
     }
 
     pub fn permission_mode(&self) -> AgentPermissionMode {
@@ -1019,6 +1070,13 @@ impl SessionManager {
             Err(e) => {
                 handle.set_status(SessionStatus::Error(e.to_string()));
                 self.sessions.write().retain(|s| s.id != id);
+                {
+                    let mut active = self.active_session_id.write();
+                    if active.as_deref() == Some(id.as_str()) {
+                        *active = self.sessions.read().first().map(|s| s.id.clone());
+                    }
+                }
+                self.wakeup_ui();
                 Err(e)
             }
         }
@@ -1248,6 +1306,59 @@ mod tests {
         let (out, code) = extract_marked_output(&simulated, &start, &end_pref).unwrap();
         assert_eq!(out, "hi\nline2");
         assert_eq!(code, Some(0));
+    }
+
+    #[test]
+    fn bound_collected_caps_memory_and_keeps_markers() {
+        let token = "abc123def456";
+        let start_marker = format!("__AMS_S_{token}__");
+        let end_prefix = format!("__AMS_E_{token}__:");
+        let reserve = start_marker.len() + end_prefix.len() + 512;
+        let max_bytes = 16 * 1024;
+
+        let mut collected = format!("PS C:\\> run\n{start_marker}\n");
+        let body_line = "x".repeat(1000);
+        for _ in 0..2000 {
+            collected.push_str(&body_line);
+            collected.push('\n');
+        }
+        collected.push_str(&format!("{end_prefix}0\nPS C:\\> "));
+        let original_len = collected.len();
+
+        assert!(bound_collected(
+            &mut collected,
+            max_bytes,
+            &start_marker,
+            reserve
+        ));
+        assert!(
+            collected.len() < original_len,
+            "huge body must be trimmed"
+        );
+        assert!(
+            collected.len() <= max_bytes + reserve + 256,
+            "collected stays bounded: {}",
+            collected.len()
+        );
+
+        let (output, code) =
+            extract_marked_output(&collected, &start_marker, &end_prefix).unwrap();
+        assert_eq!(code, Some(0));
+        assert!(!output.is_empty());
+        // The final output is still capped by `max_bytes`.
+        let (final_out, out_truncated) = truncate_utf8_bytes(output, max_bytes);
+        assert!(final_out.len() <= max_bytes);
+        assert!(out_truncated);
+    }
+
+    #[test]
+    fn bound_collected_leaves_small_output_untouched() {
+        let token = "abc123def456";
+        let start_marker = format!("__AMS_S_{token}__");
+        let reserve = start_marker.len() + 64;
+        let mut small = format!("{start_marker}\nhi\n");
+        assert!(!bound_collected(&mut small, 16 * 1024, &start_marker, reserve));
+        assert_eq!(small, format!("{start_marker}\nhi\n"));
     }
 
     #[test]

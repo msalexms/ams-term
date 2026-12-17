@@ -109,11 +109,17 @@ where
     use std::io::SeekFrom;
     use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
     const CHUNK: u64 = 1024 * 1024;
-    let old_end = (start + old_len).min(total);
+    if start > total {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "splice start is beyond the end of the file",
+        ));
+    }
+    let old_end = start.saturating_add(old_len).min(total);
     let new_len = data.len() as u64;
     let tail = total - old_end;
-    let new_end = start + new_len;
-    let new_total = new_end + tail;
+    let new_end = start.saturating_add(new_len);
+    let new_total = new_end.saturating_add(tail);
     if tail > 0 && new_end != old_end {
         let mut buf = vec![0u8; CHUNK as usize];
         if new_end < old_end {
@@ -175,5 +181,20 @@ mod splice_tests {
             want.splice(start as usize..(start + old) as usize, data.iter().copied());
             assert_eq!(run(&orig, start, old, &data).await, want, "start={start} old={old} new={}", data.len());
         }
+    }
+
+    #[tokio::test]
+    async fn splice_start_beyond_end_errors() {
+        let mut c = Cursor::new(vec![1u8, 2, 3]);
+        let err = splice_in_place(&mut c, 3, 4, 0, &[]).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[tokio::test]
+    async fn splice_does_not_overflow_u64() {
+        // `start + old_len` and `start + new_len` must saturate instead of wrapping/panicking.
+        let mut c = Cursor::new(Vec::<u8>::new());
+        let n = splice_in_place(&mut c, u64::MAX, u64::MAX, 5, &[]).await.unwrap();
+        assert_eq!(n, u64::MAX);
     }
 }

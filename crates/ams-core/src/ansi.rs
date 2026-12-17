@@ -6,6 +6,9 @@
 pub fn strip_ansi(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(bytes.len());
+    // Whether the cursor is at column 0 (start of line, or right after `\n`/bare `\r`),
+    // so a backspace there never pops a character from the previous line.
+    let mut at_col_zero = true;
     let mut i = 0;
 
     while i < bytes.len() {
@@ -70,13 +73,20 @@ pub fn strip_ansi(input: &str) -> String {
             } else {
                 i += 1;
             }
-        } else if b == b'\n' || b == b'\t' {
-            out.push(b as char);
+            at_col_zero = true;
+        } else if b == b'\n' {
+            out.push('\n');
+            at_col_zero = true;
+            i += 1;
+        } else if b == b'\t' {
+            out.push('\t');
+            at_col_zero = false;
             i += 1;
         } else if b < 0x20 || b == 0x7F {
             if b == 0x08 {
-                // Backspace: pop last char on current line if not newline
-                if let Some(last) = out.chars().last()
+                // Backspace: pop last char on current line if not at column 0 / newline.
+                if !at_col_zero
+                    && let Some(last) = out.chars().last()
                     && last != '\n'
                 {
                     out.pop();
@@ -85,11 +95,13 @@ pub fn strip_ansi(input: &str) -> String {
             i += 1;
         } else if b < 0x80 {
             out.push(b as char);
+            at_col_zero = false;
             i += 1;
         } else {
             // Valid UTF-8 char slice from &input[i..]
             if let Some(ch) = input[i..].chars().next() {
                 out.push(ch);
+                at_col_zero = false;
                 i += ch.len_utf8();
             } else {
                 i += 1;
@@ -120,5 +132,15 @@ mod tests {
     fn strips_st_terminated_osc_and_dcs() {
         let raw = "\x1b]133;A\x1b\\\x1bPtmux;\x1b\\\x1b[1mPS>\x1b[0m ls";
         assert_eq!(strip_ansi(raw), "PS> ls");
+    }
+
+    #[test]
+    fn bare_cr_then_backspace_does_not_erase_previous_line() {
+        // Bare CR returns the cursor to column 0; a backspace there must not eat the prior line.
+        assert_eq!(strip_ansi("hello\r\x08world"), "helloworld");
+        // A normal mid-line backspace still works.
+        assert_eq!(strip_ansi("ab\x08c"), "ac");
+        // Backspace immediately after a newline is a no-op at column 0.
+        assert_eq!(strip_ansi("x\n\x08y"), "x\ny");
     }
 }

@@ -10,6 +10,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Maximum accepted response body size (16 MiB), enforced for Content-Length,
+/// chunked, and EOF-delimited bodies.
+pub const MAX_RESPONSE_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpResponse {
@@ -235,10 +238,14 @@ impl HttpClient {
 
         let mut buffer = Vec::new();
         let mut temp = [0u8; 8192];
+        // Window start for the header-terminator search. After each read it
+        // advances to just before the previous buffer end so we never rescan
+        // the whole buffer (avoids O(n^2) header scanning).
+        let mut search_from = 0usize;
 
         let header_end = loop {
-            if let Some(pos) = find_subslice(&buffer, b"\r\n\r\n") {
-                break pos;
+            if let Some(rel) = find_subslice(&buffer[search_from..], b"\r\n\r\n") {
+                break search_from + rel;
             }
             let read = stream
                 .read(&mut temp)
@@ -250,6 +257,7 @@ impl HttpClient {
                     message: "connection closed before response headers completed".to_string(),
                 });
             }
+            let old_len = buffer.len();
             buffer.extend_from_slice(&temp[..read]);
             if buffer.len() > 1024 * 1024 {
                 return Err(HttpError::Protocol {
@@ -257,6 +265,7 @@ impl HttpClient {
                     message: "response headers exceeded 1 MiB".to_string(),
                 });
             }
+            search_from = old_len.saturating_sub(3);
         };
 
         let (status, reason, headers) = parse_response_head(&buffer[..header_end], port)?;
@@ -270,10 +279,16 @@ impl HttpClient {
         let body = if body_is_empty {
             Vec::new()
         } else if is_chunked(&headers) {
+            let mut body = Vec::new();
             loop {
-                match decode_chunked(&rest) {
-                    Ok(Some((body, _consumed))) => break body,
-                    Ok(None) => {
+                match decode_chunked_into(&rest, &mut body, MAX_RESPONSE_BODY_BYTES) {
+                    Ok((true, _used)) => break,
+                    Ok((false, used)) => {
+                        // Discard the fully-processed prefix so it is never
+                        // re-decoded on subsequent reads.
+                        if used > 0 {
+                            rest.drain(..used);
+                        }
                         let read = stream
                             .read(&mut temp)
                             .await
@@ -284,12 +299,29 @@ impl HttpClient {
                                 message: "unexpected EOF in chunked response body".to_string(),
                             });
                         }
+                        if rest.len().saturating_add(read) > MAX_RESPONSE_BODY_BYTES {
+                            return Err(HttpError::Protocol {
+                                port,
+                                message: format!(
+                                    "chunked response body exceeded {MAX_RESPONSE_BODY_BYTES} bytes"
+                                ),
+                            });
+                        }
                         rest.extend_from_slice(&temp[..read]);
                     }
                     Err(message) => return Err(HttpError::Protocol { port, message }),
                 }
             }
+            body
         } else if let Some(length) = parse_content_length(&headers, port)? {
+            if length > MAX_RESPONSE_BODY_BYTES {
+                return Err(HttpError::Protocol {
+                    port,
+                    message: format!(
+                        "Content-Length {length} exceeds maximum of {MAX_RESPONSE_BODY_BYTES} bytes"
+                    ),
+                });
+            }
             while rest.len() < length {
                 let read = stream
                     .read(&mut temp)
@@ -316,6 +348,14 @@ impl HttpClient {
                     .map_err(|source| HttpError::Io { port, source })?;
                 if read == 0 {
                     break;
+                }
+                if rest.len().saturating_add(read) > MAX_RESPONSE_BODY_BYTES {
+                    return Err(HttpError::Protocol {
+                        port,
+                        message: format!(
+                            "response body exceeded {MAX_RESPONSE_BODY_BYTES} bytes"
+                        ),
+                    });
                 }
                 rest.extend_from_slice(&temp[..read]);
             }
@@ -421,15 +461,22 @@ fn parse_content_length(
     }
 }
 
-/// Decode a chunked transfer-encoded body. Returns `Ok(None)` when more bytes
-/// are needed to finish decoding.
-pub fn decode_chunked(data: &[u8]) -> Result<Option<(Vec<u8>, usize)>, String> {
+/// Incrementally decode chunked transfer-encoding, appending fully-received
+/// chunk payloads to `out`. Returns `Ok((done, consumed))` where `consumed` is
+/// the number of leading bytes of `data` that have been fully processed and may
+/// be discarded by the caller without affecting later decoding. Errors when the
+/// accumulated body exceeds `max_bytes`.
+fn decode_chunked_into(
+    data: &[u8],
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<(bool, usize), String> {
     let mut pos = 0usize;
-    let mut out = Vec::new();
 
     loop {
+        let chunk_start = pos;
         let Some(rel_end) = find_subslice(&data[pos..], b"\r\n") else {
-            return Ok(None);
+            return Ok((false, chunk_start));
         };
         let line_end = pos + rel_end;
         let line = std::str::from_utf8(&data[pos..line_end])
@@ -440,30 +487,46 @@ pub fn decode_chunked(data: &[u8]) -> Result<Option<(Vec<u8>, usize)>, String> {
         }
         let size = usize::from_str_radix(size_text, 16)
             .map_err(|_| format!("invalid chunk size '{size_text}'"))?;
-        pos = line_end + 2;
+        let data_start = line_end + 2;
 
         if size == 0 {
             // Consume optional trailers up to the terminating empty line.
+            let mut tpos = data_start;
             loop {
-                match find_subslice(&data[pos..], b"\r\n") {
-                    None => return Ok(None),
-                    Some(0) => return Ok(Some((out, pos + 2))),
-                    Some(rel) => pos += rel + 2,
+                match find_subslice(&data[tpos..], b"\r\n") {
+                    None => return Ok((false, chunk_start)),
+                    Some(0) => return Ok((true, tpos + 2)),
+                    Some(rel) => tpos += rel + 2,
                 }
             }
         }
 
-        let chunk_end = pos
+        let chunk_end = data_start
             .checked_add(size)
             .ok_or_else(|| "chunk size overflow".to_string())?;
         if data.len() < chunk_end.saturating_add(2) {
-            return Ok(None);
+            return Ok((false, chunk_start));
         }
-        out.extend_from_slice(&data[pos..chunk_end]);
+        out.extend_from_slice(&data[data_start..chunk_end]);
+        if out.len() > max_bytes {
+            return Err(format!("response body exceeded {max_bytes} bytes"));
+        }
         if &data[chunk_end..chunk_end + 2] != b"\r\n" {
             return Err("missing CRLF after chunk data".to_string());
         }
         pos = chunk_end + 2;
+    }
+}
+
+/// Decode a chunked transfer-encoded body. Returns `Ok(None)` when more bytes
+/// are needed to finish decoding.
+pub fn decode_chunked(data: &[u8]) -> Result<Option<(Vec<u8>, usize)>, String> {
+    let mut out = Vec::new();
+    let (done, consumed) = decode_chunked_into(data, &mut out, usize::MAX)?;
+    if done {
+        Ok(Some((out, consumed)))
+    } else {
+        Ok(None)
     }
 }
 
@@ -479,6 +542,53 @@ mod tests {
         let (body, consumed) = decode_chunked(encoded).unwrap().unwrap();
         assert_eq!(body, b"hello world");
         assert_eq!(consumed, encoded.len());
+    }
+
+    #[test]
+    fn decode_chunked_incremental_multi_chunk() {
+        // Feed a multi-chunk body byte-by-byte, draining the processed prefix
+        // each round, exactly like the HTTP read loop does.
+        let encoded: &[u8] = b"5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        let mut buf: Vec<u8> = Vec::new();
+        let mut out: Vec<u8> = Vec::new();
+        let mut done = false;
+        for &byte in encoded {
+            buf.push(byte);
+            let (is_done, used) = decode_chunked_into(&buf, &mut out, usize::MAX).unwrap();
+            if used > 0 {
+                buf.drain(..used);
+            }
+            if is_done {
+                done = true;
+                break;
+            }
+        }
+        assert!(done, "decoder never completed");
+        assert_eq!(out, b"hello world");
+    }
+
+    #[test]
+    fn decode_chunked_into_enforces_max_bytes() {
+        let encoded: &[u8] = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        let mut out = Vec::new();
+        let err = decode_chunked_into(encoded, &mut out, 4).unwrap_err();
+        assert!(err.contains("exceeded 4 bytes"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn rejects_crlf_header_injection() {
+        let client = HttpClient::new(Duration::from_secs(1));
+        let err = client
+            .send(1, "GET", "/", &[("X-Evil", "value\r\nInjected: yes")], None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HttpError::Protocol { .. }));
+
+        let err = client
+            .send(1, "GET", "/", &[("X-Evil\r\nInjected", "value")], None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HttpError::Protocol { .. }));
     }
 
     #[test]

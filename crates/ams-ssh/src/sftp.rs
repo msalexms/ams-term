@@ -108,7 +108,7 @@ impl SftpClient for SshSftpClient {
             .open(path.to_string())
             .await
             .map_err(|err| anyhow::anyhow!("SFTP open '{path}' failed: {err}"))?;
-        let mut data = Vec::new();
+        let mut data = Vec::with_capacity(max_bytes.min(8 * 1024 * 1024));
         let read_result = {
             let mut limited = (&mut file).take(max_bytes as u64);
             limited.read_to_end(&mut data).await
@@ -183,8 +183,11 @@ impl SftpClient for SshSftpClient {
             Ok(new_total)
         }
         .await;
-        let _ = file.close().await;
-        result.map_err(|err| anyhow::anyhow!("SFTP edit '{path}' failed: {err}"))
+        let new_total = result.map_err(|err| anyhow::anyhow!("SFTP edit '{path}' failed: {err}"))?;
+        file.close()
+            .await
+            .map_err(|err| anyhow::anyhow!("SFTP close '{path}' failed: {err}"))?;
+        Ok(new_total)
     }
 
     async fn write_file(&self, path: &str, data: &[u8]) -> anyhow::Result<()> {
@@ -221,30 +224,41 @@ impl SftpClient for SshSftpClient {
             .map_err(|err| anyhow::anyhow!("SFTP create '{remote_path}' failed: {err}"))?;
         let mut buffer = vec![0u8; TRANSFER_BUFFER_SIZE];
         let mut total = 0u64;
-        loop {
-            let read = local.read(&mut buffer).await.map_err(|err| {
-                anyhow::anyhow!(
-                    "Failed to read local file '{}' during upload: {err}",
-                    local_path.display()
-                )
-            })?;
-            if read == 0 {
-                break;
+        let result: anyhow::Result<u64> = async {
+            loop {
+                let read = local.read(&mut buffer).await.map_err(|err| {
+                    anyhow::anyhow!(
+                        "Failed to read local file '{}' during upload: {err}",
+                        local_path.display()
+                    )
+                })?;
+                if read == 0 {
+                    break;
+                }
+                remote
+                    .write_all(&buffer[..read])
+                    .await
+                    .map_err(|err| anyhow::anyhow!("SFTP write to '{remote_path}' failed: {err}"))?;
+                total += read as u64;
+                if let Some(p) = &progress {
+                    p.fetch_add(read as u64, Ordering::Relaxed);
+                }
             }
             remote
-                .write_all(&buffer[..read])
+                .close()
                 .await
-                .map_err(|err| anyhow::anyhow!("SFTP write to '{remote_path}' failed: {err}"))?;
-            total += read as u64;
-            if let Some(p) = &progress {
-                p.fetch_add(read as u64, Ordering::Relaxed);
+                .map_err(|err| anyhow::anyhow!("SFTP close '{remote_path}' failed: {err}"))?;
+            Ok(total)
+        }
+        .await;
+        match result {
+            Ok(total) => Ok(total),
+            Err(err) => {
+                // Don't leave a truncated file behind on the server.
+                let _ = sftp.remove_file(remote_path.to_string()).await;
+                Err(err)
             }
         }
-        remote
-            .close()
-            .await
-            .map_err(|err| anyhow::anyhow!("SFTP close '{remote_path}' failed: {err}"))?;
-        Ok(total)
     }
 
     async fn download_file_progress(
@@ -276,37 +290,48 @@ impl SftpClient for SshSftpClient {
         })?;
         let mut buffer = vec![0u8; TRANSFER_BUFFER_SIZE];
         let mut total = 0u64;
-        loop {
-            let read = remote
-                .read(&mut buffer)
-                .await
-                .map_err(|err| anyhow::anyhow!("SFTP read from '{remote_path}' failed: {err}"))?;
-            if read == 0 {
-                break;
+        let result: anyhow::Result<u64> = async {
+            loop {
+                let read = remote
+                    .read(&mut buffer)
+                    .await
+                    .map_err(|err| anyhow::anyhow!("SFTP read from '{remote_path}' failed: {err}"))?;
+                if read == 0 {
+                    break;
+                }
+                local.write_all(&buffer[..read]).await.map_err(|err| {
+                    anyhow::anyhow!(
+                        "Failed to write local file '{}' during download: {err}",
+                        local_path.display()
+                    )
+                })?;
+                total += read as u64;
+                if let Some(p) = &progress {
+                    p.fetch_add(read as u64, Ordering::Relaxed);
+                }
             }
-            local.write_all(&buffer[..read]).await.map_err(|err| {
+            local.flush().await.map_err(|err| {
                 anyhow::anyhow!(
-                    "Failed to write local file '{}' during download: {err}",
+                    "Failed to flush local file '{}': {err}",
                     local_path.display()
                 )
             })?;
-            total += read as u64;
-            if let Some(p) = &progress {
-                p.fetch_add(read as u64, Ordering::Relaxed);
+            drop(local);
+            remote
+                .close()
+                .await
+                .map_err(|err| anyhow::anyhow!("SFTP close '{remote_path}' failed: {err}"))?;
+            Ok(total)
+        }
+        .await;
+        match result {
+            Ok(total) => Ok(total),
+            Err(err) => {
+                // Don't leave a truncated file behind on disk.
+                let _ = tokio::fs::remove_file(local_path).await;
+                Err(err)
             }
         }
-        local.flush().await.map_err(|err| {
-            anyhow::anyhow!(
-                "Failed to flush local file '{}': {err}",
-                local_path.display()
-            )
-        })?;
-        drop(local);
-        remote
-            .close()
-            .await
-            .map_err(|err| anyhow::anyhow!("SFTP close '{remote_path}' failed: {err}"))?;
-        Ok(total)
     }
 
     async fn copy_file(&self, src: &str, dst: &str, progress: Option<Progress>) -> anyhow::Result<u64> {
@@ -321,7 +346,7 @@ impl SftpClient for SshSftpClient {
             .map_err(|err| anyhow::anyhow!("SFTP create '{dst}' failed: {err}"))?;
         let mut buffer = vec![0u8; TRANSFER_BUFFER_SIZE];
         let mut total = 0u64;
-        let result: anyhow::Result<()> = async {
+        let result: anyhow::Result<u64> = async {
             loop {
                 let n = from.read(&mut buffer).await?;
                 if n == 0 {
@@ -334,13 +359,19 @@ impl SftpClient for SshSftpClient {
                 }
             }
             to.flush().await?;
-            Ok(())
+            Ok(total)
         }
         .await;
         let _ = to.close().await;
         let _ = from.close().await;
-        result.map_err(|err| anyhow::anyhow!("SFTP copy '{src}' -> '{dst}' failed: {err}"))?;
-        Ok(total)
+        match result {
+            Ok(total) => Ok(total),
+            Err(err) => {
+                // Clean up the partial destination copy on failure.
+                let _ = sftp.remove_file(dst.to_string()).await;
+                Err(anyhow::anyhow!("SFTP copy '{src}' -> '{dst}' failed: {err}"))
+            }
+        }
     }
 
     async fn set_permissions(&self, path: &str, mode: u32) -> anyhow::Result<()> {

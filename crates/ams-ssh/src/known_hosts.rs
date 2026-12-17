@@ -2,9 +2,20 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use ams_core::storage::known_hosts_file_path;
 use russh::keys::{HashAlg, PublicKey};
+
+/// Serializes file read-modify-write cycles so parallel SSH connections never
+/// overwrite each other's host keys. Held only for the duration of a
+/// reload → merge → atomic rename, which is all synchronous.
+static KNOWN_HOSTS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn known_hosts_lock() -> &'static Mutex<()> {
+    KNOWN_HOSTS_LOCK.get_or_init(|| Mutex::new(()))
+}
 
 /// Stores trusted SSH host keys as a TOML map of `"host:port"` to an OpenSSH
 /// public key string (or its SHA-256 fingerprint).
@@ -74,6 +85,9 @@ impl KnownHostsStore {
 
     /// Forgets a trusted server: the next connection trusts whatever key it then presents.
     pub fn forget(&mut self, id: &str) -> anyhow::Result<bool> {
+        let _guard = known_hosts_lock().lock().map_err(|_| {
+            anyhow::anyhow!("known_hosts lock poisoned; aborting host key update")
+        })?;
         self.reload();
         let had = self.entries.remove(id).is_some();
         if had {
@@ -95,6 +109,10 @@ impl KnownHostsStore {
         key: &PublicKey,
         strict: bool,
     ) -> anyhow::Result<()> {
+        // Serialize the reload → merge → save cycle with every other store.
+        let _guard = known_hosts_lock().lock().map_err(|_| {
+            anyhow::anyhow!("known_hosts lock poisoned; aborting host key verification")
+        })?;
         self.reload();
 
         let key_id = host_key_id(host, port);
@@ -179,7 +197,11 @@ impl KnownHostsStore {
             std::fs::create_dir_all(parent)?;
         }
         let text = toml::to_string_pretty(&self.entries)?;
-        let tmp = path.with_extension("toml.tmp");
+        // A unique temporary file (pid + counter) so concurrent connections
+        // never collide on the temp name before the atomic rename.
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("toml.{}.{}.tmp", std::process::id(), n));
         std::fs::write(&tmp, text)?;
         std::fs::rename(&tmp, path)?;
         Ok(())
@@ -346,6 +368,32 @@ mod tests {
             .verify_host_key("EXAMPLE.COM", 2222, &key_a, true)
             .expect("case-insensitive host lookup");
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn concurrent_saves_do_not_lose_entries() {
+        let dir = unique_temp_dir("known_hosts_concurrent");
+        let path = dir.join("known_hosts.toml");
+        // The lock serializes reload → merge → rename, so parallel stores must
+        // all land on disk without clobbering each other.
+        std::thread::scope(|scope| {
+            for i in 0..8usize {
+                let path = path.clone();
+                scope.spawn(move || {
+                    let key = PublicKey::from_openssh(
+                        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILagOJFgwaMNhBWQINinKOXmqS4Gh5NgxgriXwdOoINJ",
+                    )
+                    .expect("parse key");
+                    let mut store = KnownHostsStore::load_from_path(&path);
+                    store
+                        .verify_host_key(&format!("host{i}.example"), 22, &key, true)
+                        .expect("concurrent verify");
+                });
+            }
+        });
+        let store = KnownHostsStore::load_from_path(&path);
+        assert_eq!(store.entries().len(), 8, "no entry may be lost: {:?}", store.entries());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -30,6 +30,10 @@ impl AmsTermApp {
                 let Some(name) = local.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                     continue;
                 };
+                if let Err(e) = sftp_tree::validate_entry_name(&name) {
+                    failed = Some(format!("{name}: {e}"));
+                    continue;
+                }
                 let remote = sftp_tree::join(&remote_dir, &name);
                 match sftp_tree::upload_tree(sftp.as_ref(), local, &remote, Some(progress.clone())).await {
                     Ok(_) => done += 1,
@@ -82,10 +86,21 @@ impl AmsTermApp {
             SftpOp::Move { items, to_dir } => {
                 self.runtime.spawn(async move {
                     let (mut moved, mut failed) = (0usize, Vec::new());
+                    let to_dir_norm = to_dir.trim_end_matches('/');
                     for from in &items {
                         let name = from.rsplit('/').next().unwrap_or("");
                         let to = sftp_tree::join(&to_dir, name);
-                        if *from == to || to_dir == *from || to_dir.starts_with(&format!("{from}/")) {
+                        let from_norm = from.trim_end_matches('/');
+                        // Moving an item onto itself is a no-op, not an error.
+                        if *from == to || from_norm == to_dir_norm {
+                            moved += 1;
+                            continue;
+                        }
+                        // `to_dir` may not be a folder inside `from`.
+                        let inside_from = to_dir_norm.len() > from_norm.len()
+                            && to_dir_norm.starts_with(from_norm)
+                            && to_dir_norm.as_bytes()[from_norm.len()] == b'/';
+                        if inside_from {
                             failed.push(format!("{name}: cannot move a folder into itself"));
                             continue;
                         }
@@ -119,6 +134,10 @@ impl AmsTermApp {
                     let (mut copied, mut failed) = (0usize, Vec::new());
                     for (from, is_dir) in &items {
                         let name = from.rsplit('/').next().unwrap_or("").to_string();
+                        if let Err(e) = sftp_tree::validate_entry_name(&name) {
+                            failed.push(format!("{name}: {e}"));
+                            continue;
+                        }
                         if *is_dir && (to_dir == *from || to_dir.starts_with(&format!("{from}/"))) {
                             failed.push(format!("{name}: cannot copy a folder into itself"));
                             continue;
@@ -199,6 +218,10 @@ impl AmsTermApp {
                     total.store(sum, Ordering::Relaxed);
                     let (mut ok, mut failed) = (0usize, Vec::new());
                     for (remote, name, is_dir) in &items {
+                        if let Err(e) = sftp_tree::validate_entry_name(name) {
+                            failed.push(format!("{name}: {e}"));
+                            continue;
+                        }
                         let local = dir.join(name);
                         match sftp_tree::download_tree(sftp.as_ref(), remote, *is_dir, &local, Some(progress.clone())).await {
                             Ok(_) => ok += 1,
@@ -226,6 +249,10 @@ impl AmsTermApp {
                 }
             }
             SftpOp::OpenLocal { path, name } => {
+                if let Err(e) = sftp_tree::validate_entry_name(&name) {
+                    let _ = tx.send(BgMessage::ErrorToast(format!("Could not open {name}: {e}")));
+                    return;
+                }
                 let dir = std::env::temp_dir().join("ams-term-open").join(uuid_short());
                 let local = dir.join(&name);
                 self.set_toast(format!("Opening {name}…"));
@@ -239,10 +266,10 @@ impl AmsTermApp {
                         return;
                     }
                     // Upload again whenever the local copy is saved (for up to two hours).
-                    let mut last = std::fs::metadata(&local).and_then(|m| m.modified()).ok();
+                    let mut last = tokio::fs::metadata(&local).await.and_then(|m| m.modified()).ok();
                     for _ in 0..(2 * 60 * 60) {
                         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                        let now = std::fs::metadata(&local).and_then(|m| m.modified()).ok();
+                        let now = tokio::fs::metadata(&local).await.and_then(|m| m.modified()).ok();
                         if now.is_some() && now != last {
                             last = now;
                             // Give the editor a moment to finish writing.
@@ -269,13 +296,59 @@ fn uuid_short() -> String {
 fn open_with_default_app(path: &std::path::Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        std::process::Command::new("cmd")
-            .args(["/C", "start", ""])
-            .arg(path)
-            .creation_flags(0x0800_0000)
-            .spawn()
-            .map(|_| ())
+        use std::os::windows::ffi::OsStrExt;
+
+        // Launch the file through Win32 ShellExecuteW directly. This avoids
+        // `cmd.exe /c start` entirely, so a path containing `&`, `|`, spaces or
+        // other shell metacharacters cannot be parsed as a command.
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: *const std::ffi::c_void,
+                operation: *const u16,
+                file: *const u16,
+                parameters: *const u16,
+                directory: *const u16,
+                show_cmd: i32,
+            ) -> isize;
+        }
+
+        const SW_SHOWNORMAL: i32 = 1;
+        const SE_ERR_ACCESSDENIED: isize = 5;
+        const SE_ERR_NOASSOC: isize = 31;
+
+        let verb: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+        let mut file: Vec<u16> = path.as_os_str().encode_wide().collect();
+        file.push(0);
+
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null(),
+                verb.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if rc > 32 {
+            Ok(())
+        } else if rc == SE_ERR_ACCESSDENIED {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("ShellExecuteW could not open '{}' (access denied)", path.display()),
+            ))
+        } else if rc == SE_ERR_NOASSOC {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("No application is associated with '{}'", path.display()),
+            ))
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!("ShellExecuteW failed to open '{}' (code {rc})", path.display()),
+            ))
+        }
     }
     #[cfg(target_os = "macos")]
     {

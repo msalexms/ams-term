@@ -167,24 +167,53 @@ pub fn conflict(
         .map(|(id, _)| id)
 }
 
+/// Computes the sorted bindings for `overrides`. Sorting puts more specific shortcuts
+/// (those with more modifiers) first so e.g. `Ctrl+Shift+R` wins over a bare `R`.
+fn compute_sorted_bindings(overrides: &BTreeMap<String, String>) -> Vec<(String, Combo)> {
+    let mut list = bindings(overrides);
+    list.sort_by_key(|(_, c)| std::cmp::Reverse(c.ctrl as u8 + c.alt as u8 + c.shift as u8));
+    list
+}
+
+thread_local! {
+    /// Last-seen overrides and their parsed, sorted bindings. Steady frames skip the
+    /// ~60 command parses and the sort; the cache is invalidated whenever `overrides` changes.
+    static BINDING_CACHE: std::cell::RefCell<Option<(BTreeMap<String, String>, Vec<(String, Combo)>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` on the already-parsed, already-sorted bindings for `overrides`, recomputing
+/// them only when `overrides` has changed since the previous frame.
+fn with_bindings<R>(
+    overrides: &BTreeMap<String, String>,
+    f: impl FnOnce(&[(String, Combo)]) -> R,
+) -> R {
+    BINDING_CACHE.with(|cell| {
+        let mut c = cell.borrow_mut();
+        if c.as_ref().map_or(true, |(k, _)| k != overrides) {
+            *c = Some((overrides.clone(), compute_sorted_bindings(overrides)));
+        }
+        f(&c.as_ref().unwrap().1)
+    })
+}
+
 /// Finds which bound commands fired this frame and consumes their keys so the terminal or a
 /// text field doesn't also receive them.
 pub fn poll(ctx: &egui::Context, overrides: &BTreeMap<String, String>) -> Vec<String> {
-    let mut list = bindings(overrides);
-    // More specific shortcuts first.
-    list.sort_by_key(|(_, c)| std::cmp::Reverse(c.ctrl as u8 + c.alt as u8 + c.shift as u8));
-    ctx.input_mut(|i| {
-        let mut hits = Vec::new();
-        for (id, combo) in &list {
-            if combo.modifiers_match(&i.modifiers) && i.consume_key(combo.pattern(), combo.key) {
-                hits.push(id.clone());
+    with_bindings(overrides, |list| {
+        ctx.input_mut(|i| {
+            let mut hits = Vec::new();
+            for (id, combo) in list {
+                if combo.modifiers_match(&i.modifiers) && i.consume_key(combo.pattern(), combo.key) {
+                    hits.push(id.clone());
+                }
             }
-        }
-        if !hits.is_empty() {
-            // `Alt+1` can also arrive as the text "1"; don't type it into anything.
-            i.events.retain(|e| !matches!(e, egui::Event::Text(_)));
-        }
-        hits
+            if !hits.is_empty() {
+                // `Alt+1` can also arrive as the text "1"; don't type it into anything.
+                i.events.retain(|e| !matches!(e, egui::Event::Text(_)));
+            }
+            hits
+        })
     })
 }
 
@@ -273,5 +302,25 @@ mod tests {
         let c = Combo::parse("Ctrl+T").unwrap();
         assert_eq!(conflict(&o, &c, "tab.close").as_deref(), Some("tab.new"));
         assert_eq!(conflict(&o, &c, "tab.new"), None);
+    }
+
+    #[test]
+    fn binding_cache_invalidates_when_overrides_change() {
+        let snapshot = |ov: &BTreeMap<String, String>| with_bindings(ov, |list| list.to_vec());
+        let combo_of = |list: &[(String, Combo)], id: &str| {
+            list.iter().find(|(i, _)| i == id).map(|(_, c)| *c)
+        };
+
+        let mut rebound = BTreeMap::new();
+        rebound.insert("tab.1".to_string(), "Ctrl+Alt+1".to_string());
+
+        let base = snapshot(&BTreeMap::new());
+        let changed = snapshot(&rebound);
+        assert_eq!(combo_of(&base, "tab.1"), Combo::parse("Alt+1"));
+        assert_eq!(combo_of(&changed, "tab.1"), Combo::parse("Ctrl+Alt+1"));
+
+        // Querying the same overrides again keeps the new binding (no stale cache).
+        let again = snapshot(&rebound);
+        assert_eq!(combo_of(&again, "tab.1"), Combo::parse("Ctrl+Alt+1"));
     }
 }

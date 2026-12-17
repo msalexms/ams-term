@@ -42,6 +42,7 @@ pub enum BgMessage {
     },
     ErrorToast(String),
     InfoToast(String),
+    RecordingFailed(SessionId, String),
     SftpListed {
         session_id: SessionId,
         path: String,
@@ -65,6 +66,13 @@ pub enum BgMessage {
         stamp: Option<(u64, u64)>,
         tail_of: Option<u64>,
         win_start: u64,
+    },
+    /// A local file was read off-thread and is ready to open in the editor.
+    EditorLocalLoaded {
+        path: String,
+        file_name: String,
+        bytes: Vec<u8>,
+        stamp: Option<(u64, u64)>,
     },
     TransferFinished(u64),
     EditorSaved {
@@ -951,6 +959,10 @@ impl AmsTermApp {
                 BgMessage::InfoToast(m) => {
                     self.set_toast(m);
                 }
+                BgMessage::RecordingFailed(sid, m) => {
+                    self.recordings.remove(&sid);
+                    self.set_error_toast(m);
+                }
                 BgMessage::UpdateChecked { manual, result } => {
                     use crate::modals::UpdateUi;
                     match result {
@@ -1051,6 +1063,33 @@ impl AmsTermApp {
                         && let Some(id) = self.editor.docs.last().map(|d| d.id)
                     {
                         self.restore_position(id);
+                    }
+                }
+                BgMessage::EditorLocalLoaded {
+                    path,
+                    file_name,
+                    bytes,
+                    stamp,
+                } => {
+                    self.show_home = false;
+                    let before = self.editor.docs.len();
+                    if let Some(note) = self.editor.open_remote(
+                        String::new(),
+                        ("This PC".to_string(), String::new()),
+                        path,
+                        file_name,
+                        bytes,
+                        stamp,
+                    ) {
+                        self.set_toast(note);
+                    }
+                    if self.editor.docs.len() > before
+                        && let Some(id) = self.editor.docs.last().map(|d| d.id)
+                    {
+                        self.restore_position(id);
+                    }
+                    if let Some(c) = self.egui_ctx.clone() {
+                        c.request_repaint();
                     }
                 }
                 BgMessage::TransferFinished(id) => {
@@ -2166,6 +2205,23 @@ impl AmsTermApp {
         }
     }
 
+    /// Drops per-session bookkeeping for sessions that no longer exist (closed or reconnected),
+    /// so their state never leaks across the app's lifetime.
+    fn prune_dead_session_state(&mut self, live_ids: &[SessionId]) {
+        self.watches.retain(|k, _| live_ids.contains(k));
+        self.recordings.retain(|k, stop| {
+            let alive = live_ids.contains(k);
+            if !alive {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            alive
+        });
+        self.reconnect_at.retain(|k, _| live_ids.contains(k));
+        self.known_sessions.retain(|k| live_ids.contains(k));
+        self.seen_seq.retain(|k, _| live_ids.contains(k));
+        self.pane_views.retain(|k, _| live_ids.contains(k));
+    }
+
     /// Watches every session for two things: a long command finishing while you are elsewhere,
     /// and an SSH connection that dropped (reconnected a few times on its own).
     fn watch_sessions(&mut self, ctx: &egui::Context, actions: &mut Vec<AppAction>) {
@@ -2175,15 +2231,7 @@ impl AmsTermApp {
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         let active = self.active_session_id();
         let ids = self.manager.session_ids();
-        self.watches.retain(|k, _| ids.contains(k));
-        self.recordings.retain(|k, stop| {
-            let alive = ids.contains(k);
-            if !alive {
-                stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-            alive
-        });
-        self.reconnect_at.retain(|k, _| ids.contains(k));
+        self.prune_dead_session_state(&ids);
         let mut busy = false;
         for id in ids {
             let Some(sess) = self.manager.get_session(&id) else { continue };
@@ -2315,44 +2363,42 @@ impl AmsTermApp {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.to_string());
-        let local_stamp = std::fs::metadata(p).ok().and_then(|m| meta_stamp(&m));
-        match std::fs::metadata(p) {
-            Ok(m) if m.len() as usize > MAX_EDIT_BYTES => {
-                self.set_error_toast(format!("{name} is too large to edit"));
-                return;
-            }
-            Err(e) => {
-                self.set_error_toast(format!("Cannot open {name}: {e}"));
-                return;
-            }
-            _ => {}
-        }
-        let before = self.editor.docs.len();
-        match std::fs::read(p) {
-            Ok(bytes) => {
-                if bytes.iter().take(8192).any(|b| *b == 0) {
-                    self.set_error_toast(format!("{name} looks binary"));
-                    return;
+        let path = path.to_string();
+        let tx = self.bg_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        self.runtime.spawn(async move {
+            // Metadata is read once, off the UI thread; the size/binary checks run here too.
+            match tokio::fs::metadata(&path).await {
+                Ok(m) if m.len() as usize > MAX_EDIT_BYTES => {
+                    let _ = tx.send(BgMessage::ErrorToast(format!("{name} is too large to edit")));
                 }
-                self.show_home = false;
-                if let Some(note) = self.editor.open_remote(
-                    String::new(),
-                    ("This PC".to_string(), String::new()),
-                    path.to_string(),
-                    name,
-                    bytes,
-                    local_stamp,
-                ) {
-                    self.set_toast(note);
+                Ok(m) => {
+                    let local_stamp = meta_stamp(&m);
+                    match tokio::fs::read(&path).await {
+                        Ok(bytes) if bytes.iter().take(8192).any(|b| *b == 0) => {
+                            let _ = tx.send(BgMessage::ErrorToast(format!("{name} looks binary")));
+                        }
+                        Ok(bytes) => {
+                            let _ = tx.send(BgMessage::EditorLocalLoaded {
+                                path,
+                                file_name: name,
+                                bytes,
+                                stamp: local_stamp,
+                            });
+                            if let Some(c) = ctx {
+                                c.request_repaint();
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(BgMessage::ErrorToast(format!("Cannot open {name}: {e}")));
+                        }
+                    }
                 }
-                if self.editor.docs.len() > before
-                    && let Some(id) = self.editor.docs.last().map(|d| d.id)
-                {
-                    self.restore_position(id);
+                Err(e) => {
+                    let _ = tx.send(BgMessage::ErrorToast(format!("Cannot open {name}: {e}")));
                 }
             }
-            Err(e) => self.set_error_toast(format!("Cannot open {name}: {e}")),
-        }
+        });
     }
 
     fn launch_saved(&mut self, saved_id: &str, target_pane: Option<(u64, PaneId)>) {
@@ -3412,27 +3458,41 @@ impl AmsTermApp {
                     else {
                         continue;
                     };
-                    let file = std::fs::OpenOptions::new().create(true).append(true).open(&path);
-                    let mut file = match file {
-                        Ok(f) => f,
-                        Err(e) => {
-                            self.set_error_toast(format!("Cannot write {}: {e}", path.display()));
-                            continue;
-                        }
-                    };
-                    use std::io::Write;
-                    let _ = writeln!(file, "# AMS Term session log — {title} — {}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
+                    let path_buf = std::path::PathBuf::from(&path);
                     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
                     self.recordings.insert(sid.clone(), stop.clone());
                     let mut seq = sess.current_seq();
+                    let header = format!(
+                        "# AMS Term session log — {title} — {}\n",
+                        chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+                    );
+                    let tx = self.bg_tx.clone();
+                    let sid_for_task = sid.clone();
                     self.runtime.spawn(async move {
+                        use tokio::io::AsyncWriteExt;
+                        let mut file = match tokio::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&path_buf)
+                            .await
+                        {
+                            Ok(f) => f,
+                            Err(e) => {
+                                let _ = tx.send(BgMessage::RecordingFailed(
+                                    sid_for_task,
+                                    format!("Cannot write {}: {e}", path_buf.display()),
+                                ));
+                                return;
+                            }
+                        };
+                        let _ = file.write_all(header.as_bytes()).await;
                         loop {
                             tokio::time::sleep(Duration::from_millis(400)).await;
                             let done = stop.load(std::sync::atomic::Ordering::Relaxed);
                             let slice = sess.read_output_since(seq, 4 * 1024 * 1024, true);
                             seq = slice.next_seq;
                             if !slice.text.is_empty() {
-                                let _ = file.write_all(slice.text.as_bytes());
+                                let _ = file.write_all(slice.text.as_bytes()).await;
                             }
                             if done {
                                 break;
@@ -3627,12 +3687,7 @@ impl AmsTermApp {
                 Err(_) => (path.clone(), None),
             };
             match sftp.list_dir(&resolved).await {
-                Ok(mut entries) => {
-                    entries.sort_by(|a, b| {
-                        b.is_dir
-                            .cmp(&a.is_dir)
-                            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-                    });
+                Ok(entries) => {
                     let _ = tx.send(BgMessage::SftpListed {
                         session_id,
                         path: resolved,
@@ -3895,12 +3950,14 @@ impl eframe::App for AmsTermApp {
             ctx.request_repaint();
             if dts.len() >= *target {
                 let mut v: Vec<f32> = dts.iter().skip(30).copied().collect();
-                v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                let p = |q: f32| v[((v.len() - 1) as f32 * q) as usize];
-                eprintln!(
-                    "AMS_BENCH frames={} p50={:.1}ms p95={:.1}ms max={:.1}ms",
-                    v.len(), p(0.5), p(0.95), v[v.len() - 1]
-                );
+                if !v.is_empty() {
+                    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    let p = |q: f32| v[((v.len() - 1) as f32 * q) as usize];
+                    eprintln!(
+                        "AMS_BENCH frames={} p50={:.1}ms p95={:.1}ms max={:.1}ms",
+                        v.len(), p(0.5), p(0.95), v[v.len() - 1]
+                    );
+                }
                 let mut c: Vec<f32> = CPU_MS.with(|c| c.borrow().iter().skip(30).copied().collect());
                 c.sort_by(|a, b| a.partial_cmp(b).unwrap());
                 if !c.is_empty() {
@@ -5606,7 +5663,8 @@ impl eframe::App for AmsTermApp {
         }
         let mgr = self.manager.clone();
         self.runtime.block_on(async move {
-            mgr.close_all_sessions().await;
+            // A hung SSH teardown must not freeze app shutdown.
+            let _ = tokio::time::timeout(Duration::from_secs(3), mgr.close_all_sessions()).await;
         });
         ams_core::runtime_info::remove_runtime_info();
     }

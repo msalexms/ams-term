@@ -25,6 +25,10 @@ pub struct CommandPaletteState {
     pub just_opened: bool,
     selected_idx: usize,
     last_query: String,
+    /// Base palette items, built once when the palette opens and dropped on close.
+    items: Option<Vec<PaletteItem>>,
+    /// Filtered items for the current `query`, recomputed only when the query changes.
+    filtered: Option<(String, Vec<PaletteItem>)>,
 }
 
 #[derive(Default)]
@@ -695,7 +699,10 @@ pub fn render_session_editor_modal(
                                         ed.key_path = path.to_string_lossy().into_owned();
                                     }
                                 });
-                                let found = discover_ssh_keys();
+                                let found = ed
+                                    .discovered_ssh_keys
+                                    .get_or_insert_with(discover_ssh_keys)
+                                    .clone();
                                 if !found.is_empty() {
                                     ui.add_space(4.0);
                                     ui.horizontal_wrapped(|ui| {
@@ -1028,6 +1035,9 @@ pub fn render_command_palette(
     actions: &mut Vec<AppAction>,
 ) {
     if !palette.open {
+        // Drop the cached item lists so the next open rebuilds against fresh state.
+        palette.items = None;
+        palette.filtered = None;
         return;
     }
 
@@ -1092,8 +1102,21 @@ pub fn render_command_palette(
                 });
             ui.separator();
 
-            let filtered =
-                filter_palette_items(build_palette_items(manager, shells, open_files), &palette.query);
+            // Build the base list once per open; re-filter only when the query changes.
+            if palette.items.is_none() {
+                palette.items = Some(build_palette_items(manager, shells, open_files));
+                palette.filtered = None;
+            }
+            if palette
+                .filtered
+                .as_ref()
+                .map_or(true, |(q, _)| *q != palette.query)
+            {
+                let items = palette.items.as_ref().unwrap();
+                let filtered = filter_palette_items(items, &palette.query);
+                palette.filtered = Some((palette.query.clone(), filtered));
+            }
+            let filtered = &palette.filtered.as_ref().unwrap().1;
             if filtered.is_empty() {
                 palette.selected_idx = 0;
             } else if palette.selected_idx >= filtered.len() {
@@ -1652,14 +1675,14 @@ fn palette_item_score(query_lower: &str, item: &PaletteItem) -> Option<i32> {
     best.filter(|&score| score > 0)
 }
 
-fn filter_palette_items(items: Vec<PaletteItem>, query: &str) -> Vec<PaletteItem> {
+fn filter_palette_items(items: &[PaletteItem], query: &str) -> Vec<PaletteItem> {
     let q = query.trim().to_lowercase();
-    let mut scored: Vec<(PaletteItem, i32)> = items
-        .into_iter()
-        .filter_map(|item| palette_item_score(&q, &item).map(|score| (item, score)))
+    let mut scored: Vec<(&PaletteItem, i32)> = items
+        .iter()
+        .filter_map(|item| palette_item_score(&q, item).map(|score| (item, score)))
         .collect();
     scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.rank.cmp(&b.0.rank)));
-    scored.into_iter().map(|(item, _)| item).collect()
+    scored.into_iter().map(|(item, _)| item.clone()).collect()
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -2893,7 +2916,8 @@ fn settings_toggle_row(
 /// A live sample of the terminal cursor: types a command in a loop so you can see the shape,
 /// the glide while typing and the blink at rest exactly as the terminal will draw them.
 fn cursor_preview(ui: &mut Ui, style: ams_core::CursorStyle, smooth: bool, theme: &AppTheme) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 66.0), Sense::hover());
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 66.0), Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, CornerRadius::same(10), theme.bg_terminal);
     painter.rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, theme.border), StrokeKind::Inside);
@@ -2959,7 +2983,11 @@ fn cursor_preview(ui: &mut Ui, style: ams_core::CursorStyle, smooth: bool, theme
         FontId::proportional(10.0),
         theme.fg_muted,
     );
-    ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+    // Animate only while hovered so an idle Settings window doesn't repaint at 60 fps.
+    if response.hovered() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(16));
+    }
 }
 
 fn section_heading(ui: &mut Ui, title: &str, theme: &AppTheme) {
@@ -3493,14 +3521,15 @@ mod tests {
             }));
         }
 
-        let filtered = filter_palette_items(build_palette_items(&manager, &shells, &[]), "split");
+        let items = build_palette_items(&manager, &shells, &[]);
+        let filtered = filter_palette_items(&items, "split");
         assert!(filtered.len() >= 2);
         assert!(filtered[0].label.to_lowercase().starts_with("split"));
         assert!(filtered[1].label.to_lowercase().starts_with("split"));
         assert!(filtered.iter().any(|i| i.label == "Split Horizontal"));
         assert!(filtered.iter().any(|i| i.label == "Split Vertical"));
 
-        let fuzzy = filter_palette_items(build_palette_items(&manager, &shells, &[]), "thppr");
+        let fuzzy = filter_palette_items(&items, "thppr");
         assert!(fuzzy.iter().any(|i| i.label == "Theme: Paper Light"));
     }
 

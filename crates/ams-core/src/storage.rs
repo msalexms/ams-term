@@ -303,7 +303,7 @@ impl SessionStore {
             std::fs::create_dir_all(parent)?;
         }
         let text = toml::to_string_pretty(self)?;
-        let tmp = path.with_extension("toml.tmp");
+        let tmp = unique_temp_path(path);
         std::fs::write(&tmp, text)?;
         std::fs::rename(tmp, path)?;
         Ok(())
@@ -732,7 +732,7 @@ impl AppSettings {
             std::fs::create_dir_all(parent)?;
         }
         let text = toml::to_string_pretty(self)?;
-        let tmp = path.with_extension("toml.tmp");
+        let tmp = unique_temp_path(path);
         std::fs::write(&tmp, text)?;
         std::fs::rename(tmp, path)?;
         Ok(())
@@ -744,46 +744,149 @@ impl AppSettings {
 pub struct SettingsWriter {
     path: Option<PathBuf>,
     delay: std::time::Duration,
-    tx: parking_lot::Mutex<Option<std::sync::mpsc::Sender<Arc<AppSettings>>>>,
+    tx: parking_lot::Mutex<Option<std::sync::mpsc::Sender<WriterMsg>>>,
+    handle: parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+enum WriterMsg {
+    Save(Arc<AppSettings>),
+    Flush(std::sync::mpsc::SyncSender<()>),
 }
 
 impl SettingsWriter {
     /// `path = None` uses the default settings file.
     pub fn new(path: Option<PathBuf>, delay: std::time::Duration) -> Self {
-        Self { path, delay, tx: parking_lot::Mutex::new(None) }
+        Self {
+            path,
+            delay,
+            tx: parking_lot::Mutex::new(None),
+            handle: parking_lot::Mutex::new(None),
+        }
+    }
+
+    /// Returns the writer thread's sender, spawning the thread lazily on first use.
+    fn ensure_thread(&self) -> Option<std::sync::mpsc::Sender<WriterMsg>> {
+        let mut guard = self.tx.lock();
+        if let Some(tx) = guard.as_ref() {
+            return Some(tx.clone());
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<WriterMsg>();
+        let path = self.path.clone();
+        let delay = self.delay;
+        match std::thread::Builder::new()
+            .name("ams-settings-writer".into())
+            .spawn(move || writer_loop(rx, path, delay))
+        {
+            Ok(handle) => {
+                *self.handle.lock() = Some(handle);
+                *guard = Some(tx.clone());
+                Some(tx)
+            }
+            Err(_) => None,
+        }
     }
 
     pub fn submit(&self, snapshot: Arc<AppSettings>) {
-        let mut guard = self.tx.lock();
-        let tx = guard.get_or_insert_with(|| {
-            let (tx, rx) = std::sync::mpsc::channel::<Arc<AppSettings>>();
-            let path = self.path.clone();
-            let delay = self.delay;
-            let _ = std::thread::Builder::new()
-                .name("ams-settings-writer".into())
-                .spawn(move || {
-                    while let Ok(mut latest) = rx.recv() {
-                        std::thread::sleep(delay);
-                        while let Ok(newer) = rx.try_recv() {
-                            latest = newer;
-                        }
-                        let _ = match &path {
-                            Some(p) => latest.save_to_path(p),
-                            None => latest.save_default(),
-                        };
+        if let Some(tx) = self.ensure_thread() {
+            if tx.send(WriterMsg::Save(snapshot)).is_err() {
+                // Writer thread is gone; the next submit starts a new one.
+                *self.tx.lock() = None;
+            }
+        }
+    }
+
+    /// Blocks until any pending debounced write has hit the disk (bounded by a timeout).
+    pub fn flush(&self) {
+        if let Some(tx) = self.ensure_thread() {
+            let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            if tx.send(WriterMsg::Flush(ack_tx)).is_ok() {
+                let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(5));
+            }
+        }
+    }
+}
+
+fn writer_loop(
+    rx: std::sync::mpsc::Receiver<WriterMsg>,
+    path: Option<PathBuf>,
+    delay: std::time::Duration,
+) {
+    loop {
+        let first = match rx.recv() {
+            Ok(msg) => msg,
+            Err(_) => break, // channel disconnected
+        };
+        let mut latest = match first {
+            WriterMsg::Save(s) => Some(s),
+            WriterMsg::Flush(ack) => {
+                let _ = ack.send(());
+                continue;
+            }
+        };
+        // Debounce: keep replacing `latest` until `delay` of silence, or a flush forces a write.
+        loop {
+            match rx.recv_timeout(delay) {
+                Ok(WriterMsg::Save(s)) => latest = Some(s),
+                Ok(WriterMsg::Flush(ack)) => {
+                    if let Some(s) = latest.take() {
+                        let _ = write_snapshot(&s, &path);
                     }
-                });
-            tx
-        });
-        if tx.send(snapshot).is_err() {
-            // Writer thread is gone; the next submit starts a new one.
-            *guard = None;
+                    let _ = ack.send(());
+                    break;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(s) = latest.take() {
+                        let _ = write_snapshot(&s, &path);
+                    }
+                    break;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    if let Some(s) = latest.take() {
+                        let _ = write_snapshot(&s, &path);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn write_snapshot(s: &AppSettings, path: &Option<PathBuf>) -> anyhow::Result<()> {
+    match path {
+        Some(p) => s.save_to_path(p),
+        None => s.save_default(),
+    }
+}
+
+impl Drop for SettingsWriter {
+    fn drop(&mut self) {
+        // Disconnect the channel so the writer thread flushes any pending write and exits,
+        // then join it so the settings are guaranteed durable before the writer goes away.
+        *self.tx.lock() = None;
+        if let Some(handle) = self.handle.lock().take() {
+            let _ = handle.join();
         }
     }
 }
 
 pub fn config_dir() -> Option<PathBuf> {
     ProjectDirs::from("com", "amstech", "ams-term").map(|d| d.config_dir().to_path_buf())
+}
+
+/// Returns a unique sibling path in the same directory as `path`, so a later `rename` stays
+/// atomic on the same volume. Includes the process id and a UUID so concurrent writers never
+/// collide (the old fixed `.tmp` names could race each other).
+pub fn unique_temp_path(path: &Path) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let tmp_name = format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    );
+    path.with_file_name(tmp_name)
 }
 
 pub fn sessions_file_path() -> Option<PathBuf> {
@@ -954,8 +1057,11 @@ impl CredentialVault {
 
     pub fn delete_secret(key: &str) -> anyhow::Result<()> {
         let entry = keyring::Entry::new(Self::SERVICE, key)?;
-        let _ = entry.delete_credential();
-        Ok(())
+        match entry.delete_credential() {
+            // Deleting a secret that doesn't exist is a success, not an error.
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(err) => Err(err.into()),
+        }
     }
 }
 
@@ -997,6 +1103,22 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(150));
         let text = std::fs::read_to_string(&path).expect("settings written");
         assert!(text.contains("font_size = 29"), "latest state wins: {text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_writer_flush_writes_pending_state_immediately() {
+        let dir = std::env::temp_dir().join(format!("ams-flush-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("settings.toml");
+        // A very long debounce: without flush the file would not exist yet.
+        let w = SettingsWriter::new(Some(path.clone()), std::time::Duration::from_secs(10));
+        let mut s = AppSettings::default();
+        s.font_size = 42.0;
+        w.submit(Arc::new(s));
+        w.flush();
+        let text = std::fs::read_to_string(&path).expect("settings written after flush");
+        assert!(text.contains("font_size = 42.0"), "flush persisted state: {text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

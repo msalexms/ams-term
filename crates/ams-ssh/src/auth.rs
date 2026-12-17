@@ -304,7 +304,29 @@ async fn try_password_auth(
             KeyboardInteractiveAuthResponse::Success => return Ok(true),
             KeyboardInteractiveAuthResponse::Failure { .. } => return Ok(false),
             KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
-                let responses = vec![password.to_string(); prompts.len()];
+                // Only fill prompts that actually ask for a password. Filling a
+                // one-time PIN/OTP prompt with the password repeatedly can lock
+                // the account out. For a single prompt we always answer; for
+                // several we answer the password prompts (or the first prompt
+                // when none obviously asks for a password) and leave the rest
+                // empty for the user/system to provide.
+                let responses = if prompts.len() == 1 {
+                    vec![password.to_string()]
+                } else {
+                    let mut first_password_idx = None;
+                    for (i, prompt) in prompts.iter().enumerate() {
+                        if prompt.prompt.to_ascii_lowercase().contains("pass") {
+                            first_password_idx = Some(i);
+                            break;
+                        }
+                    }
+                    let password_idx = first_password_idx.unwrap_or(0);
+                    prompts
+                        .iter()
+                        .enumerate()
+                        .map(|(i, _)| if i == password_idx { password.to_string() } else { String::new() })
+                        .collect()
+                };
                 response = handle
                     .authenticate_keyboard_interactive_respond(responses)
                     .await?;

@@ -34,6 +34,13 @@ impl Pen<'_> {
 
     /// Open polyline with round caps.
     fn line(&self, pts: &[(f32, f32)]) {
+        if pts.len() == 2 {
+            let a = self.p(pts[0].0, pts[0].1);
+            let b = self.p(pts[1].0, pts[1].1);
+            self.painter.line_segment([a, b], self.stroke);
+            self.caps(pts[0], pts[1]);
+            return;
+        }
         let v: Vec<Pos2> = pts.iter().map(|&(x, y)| self.p(x, y)).collect();
         self.painter.add(Shape::line(v, self.stroke));
         if let (Some(&a), Some(&b)) = (pts.first(), pts.last()) {

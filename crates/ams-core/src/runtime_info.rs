@@ -4,6 +4,8 @@ use chrono::Utc;
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
+use crate::storage::unique_temp_path;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeInfo {
     pub pid: u32,
@@ -38,7 +40,7 @@ pub fn write_runtime_info(info: &RuntimeInfo) -> anyhow::Result<PathBuf> {
         std::fs::create_dir_all(parent)?;
     }
     let json = serde_json::to_string_pretty(info)?;
-    let tmp = path.with_extension("json.tmp");
+    let tmp = unique_temp_path(&path);
     std::fs::write(&tmp, json)?;
     std::fs::rename(&tmp, &path)?;
     Ok(path)

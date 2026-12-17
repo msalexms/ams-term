@@ -634,22 +634,43 @@ pub async fn spawn_local_pty(
     let master = pair.master;
 
     let writer = Arc::new(Mutex::new(Some(raw_writer)));
+    let child = Arc::new(Mutex::new(child));
+    let master = Arc::new(Mutex::new(Some(master)));
 
-    let writer_for_terminal = writer.clone();
+    // Terminal reply writes are drained by a dedicated thread through a bounded channel so the
+    // callback (invoked while `TerminalState::feed_bytes` holds the processor/term locks) never
+    // does blocking I/O. `try_send` drops on a full channel (backpressure) instead of blocking.
+    let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
+    let writer_for_thread = writer.clone();
+    let writer_thread_name = format!("ams-pty-writer-{}", session.id);
+    std::thread::Builder::new()
+        .name(writer_thread_name)
+        .spawn(move || {
+            while let Ok(bytes) = reply_rx.recv() {
+                let mut guard = writer_for_thread.lock();
+                let Some(writer) = guard.as_mut() else {
+                    break;
+                };
+                if let Err(err) = writer.write_all(&bytes).and_then(|()| writer.flush()) {
+                    tracing::debug!("failed to write terminal reply to ConPTY: {err}");
+                }
+            }
+        })
+        .map_err(|err| {
+            let _ = child.lock().kill();
+            let _ = writer.lock().take();
+            let _ = master.lock().take();
+            anyhow::anyhow!("failed to spawn PTY writer thread: {err}")
+        })?;
+
+    let reply_tx_for_terminal = reply_tx.clone();
     session.terminal.set_pty_writer(Some(Arc::new(move |bytes| {
         if bytes.is_empty() {
             return;
         }
-        let mut guard = writer_for_terminal.lock();
-        if let Some(writer) = guard.as_mut()
-            && let Err(err) = writer.write_all(bytes).and_then(|()| writer.flush())
-        {
-            tracing::debug!("failed to write terminal reply to ConPTY: {err}");
-        }
+        // Never blocks under terminal locks; a full channel drops the reply.
+        let _ = reply_tx_for_terminal.try_send(bytes.to_vec());
     })));
-
-    let child = Arc::new(Mutex::new(child));
-    let master = Arc::new(Mutex::new(Some(master)));
 
     let session_for_reader = session.clone();
     let child_for_reader = child.clone();
@@ -665,8 +686,7 @@ pub async fn spawn_local_pty(
                     Ok(0) => break,
                     Ok(n) => {
                         let chunk = &buffer[..n];
-                        let snapshot = session_for_reader.terminal.snapshot_text(0);
-                        if snapshot.alt_screen {
+                        if session_for_reader.terminal.is_alt_screen() {
                             if pending.is_empty() {
                                 session_for_reader.feed_output(chunk);
                             } else {
@@ -683,12 +703,15 @@ pub async fn spawn_local_pty(
                             combined.extend_from_slice(chunk);
                             combined
                         };
+                        let (cursor_row, cursor_col) =
+                            session_for_reader.terminal.cursor_position();
+                        let (cols, rows) = session_for_reader.terminal.dimensions();
                         let (normalized, carry) = normalize_pty_output(
                             &combined,
-                            snapshot.cursor.row,
-                            snapshot.cursor.col,
-                            snapshot.cols,
-                            snapshot.rows,
+                            cursor_row,
+                            cursor_col,
+                            cols as usize,
+                            rows as usize,
                         );
                         pending = carry;
                         if !normalized.is_empty() {
