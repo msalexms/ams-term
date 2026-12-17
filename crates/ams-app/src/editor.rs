@@ -2066,6 +2066,83 @@ mod tests {
         assert_eq!((ed.docs[0].line_base, ed.docs[0].line_exact), (10_001, true));
     }
 
+    /// Dev benchmark: what one keystroke costs in a big window (highlight + layout).
+    /// Run with `cargo test --release -p ams-app keystroke_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn keystroke_cost_in_a_big_window() {
+        use std::time::Instant;
+        let ctx = egui::Context::default();
+        let theme = AppTheme::from_name(ams_core::ThemeName::default());
+        let pal = Palette::from_theme(&theme);
+        let line = "[17/12/2026 02:32:37][DEBUG][es.indra.mova.vfr.comm.bus.BusMQTTImpl] messageArrived (channel=io-00, topic=x/y/z) DATA - {id=IO-00_Relay1, intValue=0, floatValue=null, status=1}\n";
+        let mut text = line.repeat(262_144 / line.len());
+        let lang = syntax::detect("x.log", "auto", &text);
+        let font = FontId::monospace(14.0);
+        for (label, wrap_w) in [("wrap", 900.0f32), ("nowrap", f32::INFINITY)] {
+            let mut cache = None;
+            let mut run = |text: &str, label2: &str| {
+                let t0 = Instant::now();
+                let h = hash_str(text);
+                let t_hash = t0.elapsed();
+                let t1 = Instant::now();
+                let job = syntax::highlight_doc(&mut cache, text, "x.log", lang, false, &pal, font.clone(), wrap_w);
+                let t_hl = t1.elapsed();
+                let t2 = Instant::now();
+                let job2 = job.clone();
+                let t_clone = t2.elapsed();
+                let t3 = Instant::now();
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let g = ui.fonts_mut(|f| f.layout_job(job2.clone()));
+                    std::hint::black_box((g.rows.len(), h));
+                });
+                let t_layout = t3.elapsed();
+                out.textures_delta.clear();
+                println!(
+                    "{label} {label2:>8}: hash {:?}  highlight {:?}  job-clone {:?}  layout {:?}  (sections {})",
+                    t_hash, t_hl, t_clone, t_layout, job.sections.len()
+                );
+            };
+            // Reference points: one section for the whole text, and ~3 sections per line.
+            for (name, plain) in [("plain", true), ("per-line", false)] {
+                let mut job = if plain {
+                    syntax::plain_job(&text, &pal, font.clone(), wrap_w)
+                } else {
+                    let mut j = egui::text::LayoutJob::default();
+                    j.wrap.max_width = wrap_w;
+                    for l in text.split_inclusive('\n') {
+                        let (a, b) = l.split_at(l.len().min(30));
+                        j.append(a, 0.0, egui::TextFormat::simple(font.clone(), pal.fg));
+                        j.append(b, 0.0, egui::TextFormat::simple(font.clone(), pal.fg));
+                    }
+                    j
+                };
+                job.break_on_newline = true;
+                for i in 0..3 {
+                    let mut j = job.clone();
+                    if i > 0 {
+                        j.text.insert(j.text.len() / 2, 'q');
+                        if let Some(sec) = j.sections.last_mut() { sec.byte_range.end += 1; }
+                    }
+                    let t = Instant::now();
+                    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                        let g = ui.fonts_mut(|f| f.layout_job(j.clone()));
+                        std::hint::black_box(g.rows.len());
+                    });
+                    out.textures_delta.clear();
+                    println!("{label} {name} layout #{i}: {:?} (sections {})", t.elapsed(), job.sections.len());
+                }
+            }
+            run(&text, "first");
+            text.insert(text.len() / 2, 'x');
+            run(&text, "edit mid");
+            text.insert(text.len() / 2, 'y');
+            run(&text, "edit mid");
+            text.insert(10, 'z');
+            run(&text, "edit top");
+        }
+    }
+
     #[test]
     fn crlf_roundtrip_and_save_rules() {
         let mut ed = EditorState::default();

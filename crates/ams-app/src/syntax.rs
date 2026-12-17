@@ -608,7 +608,78 @@ pub fn highlight_doc(
         return syntect_job(c, text, pal, font, wrap_width);
     }
     *cache = None;
+    if matches!(lang.kind, Kind::Log) && text.len() > LIGHT_LOG_BYTES {
+        return highlight_log_light(text, pal, font, wrap_width);
+    }
     highlight(text, lang, pal, font, wrap_width)
+}
+
+/// Logs bigger than this get the lighter colouring below: the text layout cost grows with the
+/// number of colour runs, and every keystroke in a big window pays it again.
+pub const LIGHT_LOG_BYTES: usize = 96 * 1024;
+
+/// Log colouring with far fewer colour runs (timestamps, `[tags]`, levels, `key=value` and
+/// level words; punctuation and quoted strings stay plain), so typing in a big log stays snappy.
+pub fn highlight_log_light(text: &str, pal: &Palette, font: FontId, wrap_width: f32) -> LayoutJob {
+    let mut runs = Runs { text, sections: Vec::with_capacity(text.len() / 24 + 4), font: font.clone() };
+    scan_log_light(&mut runs, pal);
+    let mut job = LayoutJob { text: text.to_string(), sections: runs.sections, ..Default::default() };
+    job.wrap.max_width = wrap_width;
+    if job.sections.is_empty() {
+        job.sections.push(LayoutSection {
+            leading_space: 0.0,
+            wrap_indent: 0.0,
+            byte_range: egui::text::ByteIndex(0)..egui::text::ByteIndex(text.len()),
+            format: TextFormat::simple(font, pal.fg),
+        });
+    }
+    job
+}
+
+fn scan_log_light(runs: &mut Runs, pal: &Palette) {
+    let text = runs.text;
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let mut i = 0;
+    while i < n {
+        let b = bytes[i];
+        if let Some(e) = log_timestamp_end(bytes, i) {
+            runs.push(i, e, pal.comment);
+            i = e;
+            continue;
+        }
+        if b == b'[' {
+            let limit = (i + 48).min(n);
+            if let Some(off) = bytes[i + 1..limit].iter().position(|&c| c == b']' || c == b'\n')
+                && bytes[i + 1 + off] == b']'
+            {
+                let e = i + 1 + off + 1;
+                let color = log_word_color(text[i + 1..e - 1].trim(), pal).unwrap_or(pal.ty);
+                runs.push(i, e, color);
+                i = e;
+                continue;
+            }
+        }
+        if is_log_token_byte(b) {
+            let s = i;
+            while i < n && is_log_token_byte(bytes[i]) {
+                i += 1;
+            }
+            let tok = &text[s..i];
+            match log_word_color(tok, pal) {
+                Some(c) => runs.push(s, i, c),
+                None => runs.push(s, i, pal.fg),
+            }
+            continue;
+        }
+        // Whitespace, punctuation, anything else: plain, merged into the neighbouring run.
+        let mut e = i + 1;
+        while e < n && (bytes[e] & 0xC0) == 0x80 {
+            e += 1;
+        }
+        runs.push(i, e, pal.fg);
+        i = e;
+    }
 }
 
 /// Lines between parser checkpoints.
@@ -1245,6 +1316,20 @@ fn scan_markup(runs: &mut Runs, lang: &Lang, pal: &Palette) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn light_log_colouring_is_lossless_and_much_coarser() {
+        let pal = Palette::from_theme(&crate::theme::AppTheme::from_name(ams_core::ThemeName::default()));
+        let line = "[17/12/2026 02:32:37][ERROR][es.x.Y] failed (id=IO-00, intValue=0, status=1) {a=b, c=d}\n";
+        let text = line.repeat(200);
+        let font = egui::FontId::monospace(13.0);
+        let light = highlight_log_light(&text, &pal, font.clone(), f32::INFINITY);
+        let full = highlight(&text, &LANGS.iter().find(|l| l.id == "log").unwrap_or(&LANGS[0]), &pal, font, f32::INFINITY);
+        assert_eq!(light.text, text);
+        let covered: usize = light.sections.iter().map(|s| s.byte_range.end.0 - s.byte_range.start.0).sum();
+        assert_eq!(covered, text.len(), "every byte must belong to exactly one run");
+        assert!(light.sections.len() * 2 < full.sections.len(), "{} vs {}", light.sections.len(), full.sections.len());
+    }
+
     use super::*;
 
     fn pal() -> Palette {
