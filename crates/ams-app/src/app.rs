@@ -4377,6 +4377,8 @@ impl eframe::App for AmsTermApp {
                         copy_on_select: settings.copy_on_select,
                         right_click_paste: settings.right_click_paste,
                         allow_keyboard_capture: allow_kbd,
+                        cursor_style: settings.cursor_style,
+                        cursor_smooth: settings.cursor_smooth,
                     };
 
                     let wres = render_terminal_pane(

@@ -457,6 +457,16 @@ pub enum IslandSide {
     Right,
 }
 
+/// Look of the terminal's text cursor (programs that ask for a specific shape still win).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CursorStyle {
+    #[default]
+    Bar,
+    Block,
+    Underline,
+}
+
 /// One terminal tab remembered between runs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
@@ -497,6 +507,9 @@ pub struct AppSettings {
     pub editor_rules: Vec<EditorRule>,
     /// Reopen the tabs and local files from the last session at startup.
     pub restore_tabs: bool,
+    pub cursor_style: CursorStyle,
+    /// Gliding cursor with a smooth blink (VS Code style).
+    pub cursor_smooth: bool,
     pub sidebar_side: IslandSide,
     /// Opacity of the big background surfaces (window, islands, terminal); 1.0 = solid.
     pub ui_opacity: f32,
@@ -558,6 +571,8 @@ impl Default for AppSettings {
             editor_line_numbers: true,
             editor_rules: default_editor_rules(),
             restore_tabs: true,
+            cursor_style: CursorStyle::Bar,
+            cursor_smooth: true,
             sidebar_side: IslandSide::Left,
             ui_opacity: 1.0,
             frosted_glass: true,

@@ -20,7 +20,7 @@ pub use sftp::{Progress, SftpClient, SftpEntry};
 pub use snippets::{SavedSnippet, SnippetStore};
 pub use storage::{
     AppSettings, AuthMethod, CredentialVault, EditorRule, IconPack, SavedProtocol, SavedSession, SessionStore,
-    IslandSide, ThemeName, WorkspaceEntry, default_editor_rules, import_ssh_config,
+    CursorStyle, IslandSide, ThemeName, WorkspaceEntry, default_editor_rules, import_ssh_config,
 };
 pub use terminal::{ScreenSnapshot, SearchMatch, TerminalState};
 pub use tunnel::{TunnelController, TunnelInfo};

@@ -39,6 +39,11 @@ pub struct TerminalViewState {
     click_streak: u8,
     scrollbar_drag: Option<ScrollbarDrag>,
     copied_flash_at: Option<Instant>,
+    /// Gliding cursor: where it is drawn now, where it should be, and animation clocks.
+    cursor_pos: Option<Pos2>,
+    cursor_target: Pos2,
+    last_cursor_move: Option<Instant>,
+    last_cursor_anim: Option<Instant>,
 }
 
 pub struct TerminalPaneOpts<'a> {
@@ -52,6 +57,8 @@ pub struct TerminalPaneOpts<'a> {
     pub copy_on_select: bool,
     pub right_click_paste: bool,
     pub allow_keyboard_capture: bool,
+    pub cursor_style: ams_core::CursorStyle,
+    pub cursor_smooth: bool,
 }
 
 pub struct TerminalWidgetResult {
@@ -690,38 +697,94 @@ pub fn render_terminal_pane(
             let cur_col = cursor.point.column.0.min(cols.saturating_sub(1));
             let cx = inner.min.x + cur_col as f32 * cell_w;
             let cy = inner.min.y + cur_row as f32 * cell_h;
-            let cursor_rect = Rect::from_min_size(Pos2::new(cx, cy), Vec2::new(cell_w, cell_h));
+            let now = Instant::now();
+            let target = Pos2::new(cx, cy);
+            if view_state.cursor_target != target {
+                view_state.cursor_target = target;
+                view_state.last_cursor_move = Some(now);
+            }
+            // Glide toward the target (snap for big jumps like clear-screen or a new prompt).
+            let mut pos = target;
+            if opts.cursor_smooth {
+                let prev = view_state.cursor_pos.unwrap_or(target);
+                let dt = view_state
+                    .last_cursor_anim
+                    .map(|t| now.duration_since(t).as_secs_f32())
+                    .unwrap_or(0.016)
+                    .min(0.05);
+                let d = target - prev;
+                if d.x.abs() <= cell_w * 10.0 && d.y.abs() <= cell_h * 3.0 {
+                    let k = 1.0 - (-dt / 0.05).exp();
+                    pos = prev + d * k;
+                    if (target - pos).length() < 0.4 {
+                        pos = target;
+                    } else {
+                        ui.ctx().request_repaint();
+                    }
+                }
+                view_state.cursor_pos = Some(pos);
+                view_state.last_cursor_anim = Some(now);
+            }
 
-            match cursor.shape {
+            // Blink: solid while you type, then it shrinks in from its ends and grows back.
+            let mut open = 1.0_f32;
+            if capture_keys && opts.cursor_smooth {
+                let since = view_state
+                    .last_cursor_move
+                    .map(|t| now.duration_since(t).as_secs_f32())
+                    .unwrap_or(0.0);
+                if (0.6..45.0).contains(&since) {
+                    let phase = ((since - 0.6) / 1.1).fract();
+                    let wave = 0.5 + 0.5 * (phase * std::f32::consts::TAU).cos();
+                    open = wave * wave * (3.0 - 2.0 * wave);
+                    ui.ctx().request_repaint_after(Duration::from_millis(33));
+                } else if since < 0.6 {
+                    ui.ctx().request_repaint_after(Duration::from_millis(((0.6 - since) * 1000.0) as u64 + 5));
+                }
+            }
+
+            let shape = match cursor.shape {
+                CursorShape::Block => match opts.cursor_style {
+                    ams_core::CursorStyle::Bar => CursorShape::Beam,
+                    ams_core::CursorStyle::Block => CursorShape::Block,
+                    ams_core::CursorStyle::Underline => CursorShape::Underline,
+                },
+                other => other,
+            };
+            let cursor_rect = Rect::from_min_size(pos, Vec2::new(cell_w, cell_h));
+            let col = theme.cursor_bg;
+            match shape {
                 CursorShape::Beam => {
-                    painter.rect_filled(
-                        Rect::from_min_size(Pos2::new(cx, cy), Vec2::new(2.0, cell_h)),
-                        0.0,
-                        theme.cursor_bg,
+                    let w = 1.6;
+                    let h = cell_h * open.max(0.001);
+                    let r = Rect::from_min_size(
+                        Pos2::new(pos.x, pos.y + (cell_h - h) * 0.5),
+                        Vec2::new(w, h),
                     );
+                    let c = if capture_keys { col } else { col.gamma_multiply(0.55) };
+                    painter.rect_filled(r, CornerRadius::same(1), c);
                 }
                 CursorShape::Underline => {
-                    painter.rect_filled(
-                        Rect::from_min_size(
-                            Pos2::new(cx, cy + cell_h - 2.0),
-                            Vec2::new(cell_w, 2.0),
-                        ),
-                        0.0,
-                        theme.cursor_bg,
+                    let w = cell_w * open.max(0.001);
+                    let r = Rect::from_min_size(
+                        Pos2::new(pos.x + (cell_w - w) * 0.5, pos.y + cell_h - 2.0),
+                        Vec2::new(w, 2.0),
                     );
+                    painter.rect_filled(r, CornerRadius::ZERO, col);
                 }
                 CursorShape::HollowBlock => {
                     painter.rect_stroke(
                         cursor_rect,
                         0.0,
-                        Stroke::new(1.2, theme.cursor_bg),
+                        Stroke::new(1.2, col),
                         egui::StrokeKind::Inside,
                     );
                 }
                 CursorShape::Hidden => {}
                 CursorShape::Block => {
                     if capture_keys {
-                        painter.rect_filled(cursor_rect, CornerRadius::same(8), theme.cursor_bg);
+                        let r = cursor_rect.scale_from_center(open.sqrt().max(0.001));
+                        painter.rect_filled(r, CornerRadius::same(3), col);
                         let cursor_cell = &grid[cursor.point];
                         let cursor_ch = if cursor_cell
                             .flags
@@ -731,7 +794,7 @@ pub fn render_terminal_pane(
                         } else {
                             cursor_cell.c
                         };
-                        if cursor_ch != ' ' && !cursor_ch.is_control() {
+                        if open > 0.6 && cursor_ch != ' ' && !cursor_ch.is_control() {
                             let mut ch_buf = [0u8; 4];
                             let ch_str = cursor_ch.encode_utf8(&mut ch_buf);
                             let mut job = LayoutJob::default();
@@ -751,8 +814,8 @@ pub fn render_terminal_pane(
                     } else {
                         painter.rect_stroke(
                             cursor_rect,
-                            CornerRadius::same(8),
-                            Stroke::new(1.2, theme.cursor_bg.gamma_multiply(0.75)),
+                            CornerRadius::same(3),
+                            Stroke::new(1.2, col.gamma_multiply(0.75)),
                             egui::StrokeKind::Inside,
                         );
                     }
@@ -1702,6 +1765,8 @@ mod tests {
                         copy_on_select: false,
                         right_click_paste: false,
                         allow_keyboard_capture: allow_kbd,
+                        cursor_style: ams_core::CursorStyle::Bar,
+                        cursor_smooth: false,
                     },
                     &mut actions,
                 );

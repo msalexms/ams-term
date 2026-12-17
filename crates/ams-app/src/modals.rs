@@ -1982,6 +1982,38 @@ fn settings_section_body(
             ui.add_space(6.0);
         }
         SettingsTab::Terminal => {
+            section_heading(ui, "Cursor", theme);
+            let cur = match settings.cursor_style {
+                ams_core::CursorStyle::Bar => 0,
+                ams_core::CursorStyle::Block => 1,
+                ams_core::CursorStyle::Underline => 2,
+            };
+            if let Some(i) = settings_choice_row(
+                ui,
+                "Cursor shape",
+                Some("Programs like vim can still switch it while they run."),
+                &["Bar", "Block", "Underline"],
+                cur,
+                theme,
+            ) {
+                manager.update_settings(|s| {
+                    s.cursor_style = [
+                        ams_core::CursorStyle::Bar,
+                        ams_core::CursorStyle::Block,
+                        ams_core::CursorStyle::Underline,
+                    ][i]
+                });
+            }
+            if let Some(v) = settings_toggle_row(
+                ui,
+                "Smooth cursor",
+                Some("Glides as you type and blinks by shrinking in from its ends."),
+                settings.cursor_smooth,
+                theme,
+            ) {
+                manager.update_settings(|s| s.cursor_smooth = v);
+            }
+            ui.add_space(10.0);
             section_heading(ui, "Text", theme);
             let d = settings_stepper_row(
                 ui,
@@ -2420,6 +2452,38 @@ fn settings_nav_item(
         if selected { theme.fg_primary } else { theme.fg_muted },
     );
     response.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// Row with a title and a few mutually exclusive choices. Returns the picked index.
+fn settings_choice_row(
+    ui: &mut Ui,
+    title: &str,
+    desc: Option<&str>,
+    options: &[&str],
+    current: usize,
+    theme: &AppTheme,
+) -> Option<usize> {
+    let mut picked = None;
+    ui.horizontal(|ui| {
+        ui.add_space(10.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.label(RichText::new(title).size(12.5).color(theme.fg_primary));
+            if let Some(d) = desc {
+                ui.label(RichText::new(d).size(10.5).color(theme.fg_muted));
+            }
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_space(10.0);
+            for (i, label) in options.iter().enumerate().rev() {
+                if mini_button(ui, label, 70.0, i == current, theme).clicked() {
+                    picked = Some(i);
+                }
+            }
+        });
+    });
+    ui.add_space(6.0);
+    picked
 }
 
 /// Row with a title, optional description and a percentage slider. Returns the new value when changed.
