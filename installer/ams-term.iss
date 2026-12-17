@@ -1,7 +1,7 @@
 ; Inno Setup 6 installer script for ams-term
 
 #define MyAppName "ams-term"
-#define MyAppVersion "0.5.2"
+#define MyAppVersion "0.5.3"
 #define MyAppPublisher "AmsTech"
 #define MyAppExeName "ams-term.exe"
 #define MyMcpExeName "ams-term-mcp.exe"

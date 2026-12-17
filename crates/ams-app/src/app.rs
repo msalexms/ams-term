@@ -282,18 +282,23 @@ struct IslandDrag {
 /// Height of the title row (icon, title, subtitle) that doubles as a drag handle. Everything
 /// below it — path bars, filters, lists — must never start a drag.
 const ISLAND_HEADER_H: f32 = 34.0;
+/// Width reserved on the right side of an island's title row for its collapse/close button,
+/// kept completely outside the drag handle so clicking it never starts a panel drag.
+const ISLAND_HEADER_ACTION_W: f32 = 44.0;
 
 /// `(header, top strip)` grab rectangles for an island whose outer rect is `outer` and whose
 /// padded content starts at `inner`.
 fn island_grab_zones(outer: Rect, inner: Rect) -> (Rect, Rect) {
+    let grab_right = (inner.right() - ISLAND_HEADER_ACTION_W).max(inner.left());
     (
-        Rect::from_min_size(inner.min, Vec2::new(inner.width(), ISLAND_HEADER_H)),
-        Rect::from_min_size(outer.min, Vec2::new(outer.width(), 16.0)),
+        Rect::from_min_max(inner.min, Pos2::new(grab_right, inner.top() + ISLAND_HEADER_H)),
+        Rect::from_min_max(outer.min, Pos2::new(grab_right.max(outer.left()), outer.top() + 16.0)),
     )
 }
 
 /// Invisible grab areas on an island: the strip along its top edge (always free of widgets) and
-/// the header. Returns true on the frame a drag begins.
+/// the header (excluding the top-right collapse/close button). Returns true once the pointer
+/// has actually moved past the drag threshold so a plain click never picks up the island.
 fn island_grab(ui: &mut egui::Ui, outer: Rect, id: &str, theme: &AppTheme) -> bool {
     let r = ui.available_rect_before_wrap();
     let (header, strip) = island_grab_zones(outer, r);
@@ -310,7 +315,7 @@ fn island_grab(ui: &mut egui::Ui, outer: Rect, id: &str, theme: &AppTheme) -> bo
     if strip_resp.hovered() || resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
-    resp.drag_started() || strip_resp.drag_started()
+    (resp.dragged() || strip_resp.dragged()) && ui.input(|i| i.pointer.is_decidedly_dragging())
 }
 
 thread_local! {
@@ -6820,6 +6825,9 @@ mod tests {
         let x = 500.0;
         assert!(grab_cursor_at(Pos2::new(x, 56.0)), "the top strip must be a handle");
         assert!(grab_cursor_at(Pos2::new(x, 50.0 + 13.0 + 10.0)), "the title row must be a handle");
+        // The top-right collapse/close button area must never be a drag handle.
+        assert!(!grab_cursor_at(Pos2::new(730.0, 50.0 + 13.0 + 10.0)), "top-right button must not be a drag handle");
+        assert!(!grab_cursor_at(Pos2::new(730.0, 56.0)), "top-right strip above button must not be a drag handle");
         // The path bar, filter box and file list sit below: hovering there must not look draggable.
         for dy in [58.0, 70.0, 90.0, 120.0, 200.0, 400.0, 700.0] {
             assert!(!grab_cursor_at(Pos2::new(x, 50.0 + dy)), "grab cursor leaked {dy}px down the island");

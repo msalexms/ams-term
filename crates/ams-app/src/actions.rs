@@ -55,6 +55,8 @@ pub struct SftpBrowserState {
     pub loading: bool,
     pub error: Option<String>,
     pub pending_delete: Option<(String, bool)>,
+    /// Explicit multi-select mode (checkboxes visible); off by default until toggled or selected.
+    pub select_mode: bool,
     /// Ctrl/Shift-click selection of several entries (full remote paths).
     pub selected: std::collections::HashSet<String>,
     /// Where Shift-click ranges start from.

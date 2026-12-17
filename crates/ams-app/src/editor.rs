@@ -1159,193 +1159,15 @@ pub fn render_editor(
     );
 
     // ── Header: document tabs + actions ──
-    ui.scope_builder(egui::UiBuilder::new().max_rect(header.shrink2(Vec2::new(10.0, 0.0))), |ui| {
-        ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            if ed.can_split {
-                // Grip: pick the whole editor up and drop it anywhere between the other columns.
-                let (grip, resp) = ui.allocate_exact_size(Vec2::new(16.0, 26.0), egui::Sense::drag());
-                let a = if resp.hovered() || resp.dragged() { 0.6 } else { 0.25 };
-                for dx in [-2.5f32, 2.5] {
-                    for dy in [-6.0f32, 0.0, 6.0] {
-                        ui.painter().circle_filled(grip.center() + Vec2::new(dx, dy), 1.4, alpha(theme.fg_muted, a));
-                    }
-                }
-                if resp.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-                }
-                let resp = resp.on_hover_text("Drag to move the editor to another place");
-                if resp.drag_started() {
-                    ed.grab = true;
-                }
-            }
-            let windowed = ed.docs.get(ed.active).is_some_and(|d| d.tail_of.is_some());
-            let actions_w = (if ed.can_split { 372.0 } else { 250.0 }) + if windowed { 250.0 } else { 0.0 };
-            let tabs_w = (ui.available_width() - actions_w - 16.0).max(120.0);
-            egui::ScrollArea::horizontal()
-                .id_salt("ams_editor_tabs")
-                .max_width(tabs_w)
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                .show(ui, |ui| {
-                    ui.horizontal_centered(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        let mut switch_to = None;
-                        let mut rects: Vec<Rect> = Vec::new();
-                        let mut drag_from: Option<usize> = None;
-                        let mut dropped: Option<usize> = None;
-                        for (idx, d) in ed.docs.iter().enumerate() {
-                            let is_active = idx == ed.active;
-                            let galley = ui.painter().layout_no_wrap(
-                                d.name.clone(),
-                                FontId::proportional(12.5),
-                                if is_active { theme.fg_primary } else { theme.fg_muted },
-                            );
-                            let ocol = origin_color(theme, d);
-                            let w = galley.size().x + 62.0;
-                            let (r, resp) =
-                                ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click_and_drag());
-                            rects.push(r);
-                            if resp.drag_started() {
-                                switch_to = Some(idx);
-                            }
-                            if resp.dragged() {
-                                drag_from = Some(idx);
-                            }
-                            if resp.drag_stopped() {
-                                dropped = Some(idx);
-                            }
-                            let p = ui.painter();
-                            if is_active {
-                                p.rect_filled(r, CornerRadius::same(8), alpha(theme.fg_primary, 0.09));
-                            } else if resp.hovered() {
-                                p.rect_filled(r, CornerRadius::same(8), alpha(theme.fg_primary, 0.05));
-                            }
-                            atlas.paint_colored(
-                                p,
-                                PixelIcon::FileCode,
-                                Rect::from_center_size(Pos2::new(r.left() + 16.0, r.center().y), Vec2::splat(14.0)),
-                                if d.session_id.is_empty() {
-                                    if is_active { theme.fg_primary } else { theme.fg_muted }
-                                } else {
-                                    ocol
-                                },
-                            );
-                            p.galley_with_override_text_color(
-                                Pos2::new(r.left() + 30.0, r.center().y - galley.size().y * 0.5),
-                                galley,
-                                if is_active { theme.fg_primary } else { theme.fg_muted },
-                            );
-                            p.rect_filled(
-                                Rect::from_min_max(
-                                    Pos2::new(r.left() + 9.0, r.bottom() - 2.5),
-                                    Pos2::new(r.right() - 9.0, r.bottom() - 0.5),
-                                ),
-                                CornerRadius::same(1),
-                                alpha(ocol, if is_active { 0.95 } else { 0.4 }),
-                            );
-                            let close_rect = Rect::from_center_size(
-                                Pos2::new(r.right() - 14.0, r.center().y),
-                                Vec2::splat(18.0),
-                            );
-                            let close_hover = ui.rect_contains_pointer(close_rect);
-                            if d.dirty && !close_hover {
-                                p.circle_filled(close_rect.center(), 3.5, theme.status_warn);
-                            } else if is_active || resp.hovered() || close_hover {
-                                if close_hover {
-                                    p.rect_filled(close_rect, CornerRadius::same(5), alpha(theme.fg_primary, 0.12));
-                                }
-                                atlas.paint_colored(p, PixelIcon::Close, close_rect.shrink(4.0), theme.fg_muted);
-                            }
-                            if !d.session_id.is_empty() {
-                                resp.clone().on_hover_text(format!("{} · {}\n{}", d.origin, d.origin_detail, d.path));
-                            } else {
-                                resp.clone().on_hover_text(d.path.clone());
-                            }
-                            if resp.clicked() {
-                                if close_hover {
-                                    if d.dirty {
-                                        ed.confirm_close = Some(d.id);
-                                    } else {
-                                        actions.push(AppAction::EditorClose(d.id));
-                                    }
-                                } else {
-                                    switch_to = Some(idx);
-                                }
-                            } else if resp.middle_clicked() {
-                                if d.dirty {
-                                    ed.confirm_close = Some(d.id);
-                                } else {
-                                    actions.push(AppAction::EditorClose(d.id));
-                                }
-                            }
-                            let many = ed.docs.len() > 1;
-                            resp.clone().context_menu(|ui| {
-                                if ui.button("Close").clicked() {
-                                    if d.dirty {
-                                        ed.confirm_close = Some(d.id);
-                                    } else {
-                                        actions.push(AppAction::EditorClose(d.id));
-                                    }
-                                    ui.close();
-                                }
-                                if many && ui.button("Close others").clicked() {
-                                    actions.push(AppAction::EditorCloseOthers { keep: d.id, right_only: false });
-                                    ui.close();
-                                }
-                                if many && ui.button("Close to the right").clicked() {
-                                    actions.push(AppAction::EditorCloseOthers { keep: d.id, right_only: true });
-                                    ui.close();
-                                }
-                                ui.separator();
-                                if !d.path.starts_with("filter://") && ui.button("Copy path").clicked() {
-                                    ui.ctx().copy_text(d.path.clone());
-                                    ui.close();
-                                }
-                                if !d.session_id.is_empty() && ui.button("Go to its terminal").clicked() {
-                                    actions.push(AppAction::EditorGotoSession(d.session_id.clone()));
-                                    ui.close();
-                                }
-                            });
-                            let where_ = if d.session_id.is_empty() {
-                                "On this PC".to_string()
-                            } else {
-                                format!("On {} ({})", d.origin, d.origin_detail)
-                            };
-                            resp.on_hover_text(format!(
-                                "{where_}\n{}\nCtrl+S save · Ctrl+W close",
-                                d.path
-                            ));
-                        }
-                        if let Some(i) = switch_to {
-                            ed.active = i;
-                            ed.docs[i].want_focus = true;
-                        }
-                        // Drag a tab to reorder: show where it will land, move it on release.
-                        if let (Some(_), Some(pos)) = (drag_from.or(dropped), ui.input(|i| i.pointer.interact_pos()))
-                            && let (Some(first), Some(last)) = (rects.first(), rects.last())
-                        {
-                            let target = rects.iter().position(|r| pos.x < r.center().x).unwrap_or(rects.len());
-                            if drag_from.is_some() {
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                                let x = if target < rects.len() { rects[target].left() - 2.0 } else { last.right() + 2.0 };
-                                ui.painter().rect_filled(
-                                    Rect::from_min_max(Pos2::new(x - 1.0, first.top() + 2.0), Pos2::new(x + 1.0, first.bottom() - 2.0)),
-                                    CornerRadius::same(1),
-                                    theme.accent,
-                                );
-                            } else if let Some(from) = dropped {
-                                let to = if target > from { target - 1 } else { target };
-                                if to != from && from < ed.docs.len() {
-                                    let active_id = ed.docs[ed.active].id;
-                                    let doc = ed.docs.remove(from);
-                                    ed.docs.insert(to.min(ed.docs.len()), doc);
-                                    ed.active = ed.docs.iter().position(|d| d.id == active_id).unwrap_or(0);
-                                }
-                            }
-                        }
-                    });
-                });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    // Lay out the right-hand actions first and measure their exact width so the tab strip
+    // gets the exact remaining space and can never overlap the action buttons.
+    let header_inner = header.shrink2(Vec2::new(10.0, 0.0));
+    let right_rect = ui
+        .scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(header_inner)
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+            |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if text_button(ui, "Terminal  Esc", false, true, theme) {
                     actions.push(AppAction::EditorHide);
@@ -1406,9 +1228,206 @@ pub fn render_editor(
                 {
                     actions.push(AppAction::EditorToggleSplit);
                 }
+            },
+        )
+        .response
+        .rect;
+
+    let left_rect = Rect::from_min_max(
+        header_inner.min,
+        Pos2::new((right_rect.left() - 10.0).max(header_inner.left()), header_inner.bottom()),
+    );
+    if left_rect.width() > 4.0 {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
+            ui.set_clip_rect(left_rect);
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if ed.can_split {
+                    // Grip: pick the whole editor up and drop it anywhere between the other columns.
+                    let (grip, resp) = ui.allocate_exact_size(Vec2::new(16.0, 26.0), egui::Sense::drag());
+                    let a = if resp.hovered() || resp.dragged() { 0.6 } else { 0.25 };
+                    for dx in [-2.5f32, 2.5] {
+                        for dy in [-6.0f32, 0.0, 6.0] {
+                            ui.painter().circle_filled(grip.center() + Vec2::new(dx, dy), 1.4, alpha(theme.fg_muted, a));
+                        }
+                    }
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                    }
+                    let resp = resp.on_hover_text("Drag to move the editor to another place");
+                    if resp.drag_started() {
+                        ed.grab = true;
+                    }
+                }
+                let tabs_w = ui.available_width().max(0.0);
+                if tabs_w > 0.0 {
+                    egui::ScrollArea::horizontal()
+                        .id_salt("ams_editor_tabs")
+                        .max_width(tabs_w)
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        .show(ui, |ui| {
+                            ui.horizontal_centered(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                let mut switch_to = None;
+                                let mut rects: Vec<Rect> = Vec::new();
+                                let mut drag_from: Option<usize> = None;
+                                let mut dropped: Option<usize> = None;
+                                for (idx, d) in ed.docs.iter().enumerate() {
+                                    let is_active = idx == ed.active;
+                                    let galley = ui.painter().layout_no_wrap(
+                                        d.name.clone(),
+                                        FontId::proportional(12.5),
+                                        if is_active { theme.fg_primary } else { theme.fg_muted },
+                                    );
+                                    let ocol = origin_color(theme, d);
+                                    let w = galley.size().x + 62.0;
+                                    let (r, resp) =
+                                        ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click_and_drag());
+                                    rects.push(r);
+                                    if resp.drag_started() {
+                                        switch_to = Some(idx);
+                                    }
+                                    if resp.dragged() {
+                                        drag_from = Some(idx);
+                                    }
+                                    if resp.drag_stopped() {
+                                        dropped = Some(idx);
+                                    }
+                                    let p = ui.painter();
+                                    if is_active {
+                                        p.rect_filled(r, CornerRadius::same(8), alpha(theme.fg_primary, 0.09));
+                                    } else if resp.hovered() {
+                                        p.rect_filled(r, CornerRadius::same(8), alpha(theme.fg_primary, 0.05));
+                                    }
+                                    atlas.paint_colored(
+                                        p,
+                                        PixelIcon::FileCode,
+                                        Rect::from_center_size(Pos2::new(r.left() + 16.0, r.center().y), Vec2::splat(14.0)),
+                                        if d.session_id.is_empty() {
+                                            if is_active { theme.fg_primary } else { theme.fg_muted }
+                                        } else {
+                                            ocol
+                                        },
+                                    );
+                                    p.galley_with_override_text_color(
+                                        Pos2::new(r.left() + 30.0, r.center().y - galley.size().y * 0.5),
+                                        galley,
+                                        if is_active { theme.fg_primary } else { theme.fg_muted },
+                                    );
+                                    p.rect_filled(
+                                        Rect::from_min_max(
+                                            Pos2::new(r.left() + 9.0, r.bottom() - 2.5),
+                                            Pos2::new(r.right() - 9.0, r.bottom() - 0.5),
+                                        ),
+                                        CornerRadius::same(1),
+                                        alpha(ocol, if is_active { 0.95 } else { 0.4 }),
+                                    );
+                                    let close_rect = Rect::from_center_size(
+                                        Pos2::new(r.right() - 14.0, r.center().y),
+                                        Vec2::splat(18.0),
+                                    );
+                                    let close_hover = ui.rect_contains_pointer(close_rect);
+                                    if d.dirty && !close_hover {
+                                        p.circle_filled(close_rect.center(), 3.5, theme.status_warn);
+                                    } else if is_active || resp.hovered() || close_hover {
+                                        if close_hover {
+                                            p.rect_filled(close_rect, CornerRadius::same(5), alpha(theme.fg_primary, 0.12));
+                                        }
+                                        atlas.paint_colored(p, PixelIcon::Close, close_rect.shrink(4.0), theme.fg_muted);
+                                    }
+                                    if !d.session_id.is_empty() {
+                                        resp.clone().on_hover_text(format!("{} · {}\n{}", d.origin, d.origin_detail, d.path));
+                                    } else {
+                                        resp.clone().on_hover_text(d.path.clone());
+                                    }
+                                    if resp.clicked() {
+                                        if close_hover {
+                                            if d.dirty {
+                                                ed.confirm_close = Some(d.id);
+                                            } else {
+                                                actions.push(AppAction::EditorClose(d.id));
+                                            }
+                                        } else {
+                                            switch_to = Some(idx);
+                                        }
+                                    } else if resp.middle_clicked() {
+                                        if d.dirty {
+                                            ed.confirm_close = Some(d.id);
+                                        } else {
+                                            actions.push(AppAction::EditorClose(d.id));
+                                        }
+                                    }
+                                    let many = ed.docs.len() > 1;
+                                    resp.clone().context_menu(|ui| {
+                                        if ui.button("Close").clicked() {
+                                            if d.dirty {
+                                                ed.confirm_close = Some(d.id);
+                                            } else {
+                                                actions.push(AppAction::EditorClose(d.id));
+                                            }
+                                            ui.close();
+                                        }
+                                        if many && ui.button("Close others").clicked() {
+                                            actions.push(AppAction::EditorCloseOthers { keep: d.id, right_only: false });
+                                            ui.close();
+                                        }
+                                        if many && ui.button("Close to the right").clicked() {
+                                            actions.push(AppAction::EditorCloseOthers { keep: d.id, right_only: true });
+                                            ui.close();
+                                        }
+                                        ui.separator();
+                                        if !d.path.starts_with("filter://") && ui.button("Copy path").clicked() {
+                                            ui.ctx().copy_text(d.path.clone());
+                                            ui.close();
+                                        }
+                                        if !d.session_id.is_empty() && ui.button("Go to its terminal").clicked() {
+                                            actions.push(AppAction::EditorGotoSession(d.session_id.clone()));
+                                            ui.close();
+                                        }
+                                    });
+                                    let where_ = if d.session_id.is_empty() {
+                                        "On this PC".to_string()
+                                    } else {
+                                        format!("On {} ({})", d.origin, d.origin_detail)
+                                    };
+                                    resp.on_hover_text(format!(
+                                        "{where_}\n{}\nCtrl+S save · Ctrl+W close",
+                                        d.path
+                                    ));
+                                }
+                                if let Some(i) = switch_to {
+                                    ed.active = i;
+                                    ed.docs[i].want_focus = true;
+                                }
+                                // Drag a tab to reorder: show where it will land, move it on release.
+                                if let (Some(_), Some(pos)) = (drag_from.or(dropped), ui.input(|i| i.pointer.interact_pos()))
+                                    && let (Some(first), Some(last)) = (rects.first(), rects.last())
+                                {
+                                    let target = rects.iter().position(|r| pos.x < r.center().x).unwrap_or(rects.len());
+                                    if drag_from.is_some() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                                        let x = if target < rects.len() { rects[target].left() - 2.0 } else { last.right() + 2.0 };
+                                        ui.painter().rect_filled(
+                                            Rect::from_min_max(Pos2::new(x - 1.0, first.top() + 2.0), Pos2::new(x + 1.0, first.bottom() - 2.0)),
+                                            CornerRadius::same(1),
+                                            theme.accent,
+                                        );
+                                    } else if let Some(from) = dropped {
+                                        let to = if target > from { target - 1 } else { target };
+                                        if to != from && from < ed.docs.len() {
+                                            let active_id = ed.docs[ed.active].id;
+                                            let doc = ed.docs.remove(from);
+                                            ed.docs.insert(to.min(ed.docs.len()), doc);
+                                            ed.active = ed.docs.iter().position(|d| d.id == active_id).unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                }
             });
         });
-    });
+    }
 
     // ── Confirm-close / find / goto bar ──
     if bar_h > 0.0 {

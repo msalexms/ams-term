@@ -1858,6 +1858,14 @@ fn render_sftp_tab(
                 if ui.checkbox(&mut show, "Show hidden files").on_hover_text("Names that start with a dot").changed() {
                     state.sftp.hide_hidden = !show;
                 }
+                let mut select_mode = state.sftp.select_mode || !state.sftp.selected.is_empty();
+                if ui.checkbox(&mut select_mode, "Select files").on_hover_text("Show checkboxes to pick multiple files").changed() {
+                    state.sftp.select_mode = select_mode;
+                    if !select_mode {
+                        state.sftp.selected.clear();
+                        state.sftp.sel_anchor = None;
+                    }
+                }
                 if let Some(cwd) = session.detected_cwd() {
                     ui.separator();
                     if ui.button("Go to the terminal's folder now").on_hover_text(cwd).clicked() {
@@ -1927,33 +1935,6 @@ fn render_sftp_tab(
         ui.colored_label(theme.status_err, RichText::new(err).size(11.5));
     }
 
-    if let Some((del_path, is_dir)) = state.sftp.pending_delete.clone() {
-        bar(ui, theme.status_warn, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                ui.label(
-                    RichText::new(if is_dir {
-                        format!("Delete {del_path} and everything in it?")
-                    } else {
-                        format!("Delete {del_path}?")
-                    })
-                    .size(11.5)
-                    .color(theme.fg_primary),
-                );
-                if tool_button(ui, atlas, Glyph::None, Some("Delete"), false, BtnKind::Danger, true, "Confirm", theme).clicked() {
-                    actions.push(AppAction::SftpOp {
-                        session_id: sid.to_string(),
-                        op: SftpOp::Delete { items: vec![(del_path.clone(), is_dir)] },
-                    });
-                    state.sftp.pending_delete = None;
-                }
-                if tool_button(ui, atlas, Glyph::None, Some("Cancel"), false, BtnKind::Normal, true, "Keep it", theme).clicked() {
-                    state.sftp.pending_delete = None;
-                }
-            });
-        });
-    }
-
     // Rename: an inline field under the toolbar.
     if state.sftp.renaming.is_some() {
         let mut outcome: Option<bool> = None;
@@ -2003,86 +1984,25 @@ fn render_sftp_tab(
         }
     }
 
-    // Several entries selected: "N selected" with the quick actions.
-    let sel_n = state.sftp.selected.len();
-    if let Some(items) = state.sftp.pending_delete_many.clone() {
-        bar(ui, theme.status_warn, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                ui.label(
-                    RichText::new(format!("Delete {} items (folders with everything inside)?", items.len()))
-                        .size(11.5)
-                        .color(theme.fg_primary),
-                );
-                if tool_button(ui, atlas, Glyph::None, Some("Delete"), false, BtnKind::Danger, true, "Confirm", theme).clicked() {
-                    actions.push(AppAction::SftpOp { session_id: sid.to_string(), op: SftpOp::Delete { items: items.clone() } });
-                    state.sftp.selected.clear();
-                    state.sftp.pending_delete_many = None;
-                } else if tool_button(ui, atlas, Glyph::None, Some("Cancel"), false, BtnKind::Normal, true, "Keep them", theme).clicked() {
-                    state.sftp.pending_delete_many = None;
-                }
-            });
-        });
-    } else if sel_n > 0 {
-        let picked: Vec<_> = state.sftp.entries.iter().filter(|e| state.sftp.selected.contains(&e.path)).cloned().collect();
-        bar(ui, neutral(theme), |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-                let (r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-                paint_check(ui.painter(), Rect::from_center_size(r.center(), Vec2::splat(16.0)), true, theme);
-                ui.label(RichText::new(format!("{sel_n} selected")).size(12.0).strong().color(theme.fg_primary));
-                ui.add_space(4.0);
-                if tool_button(ui, atlas, Glyph::Icon(PixelIcon::Download), Some("Download"), false, BtnKind::Normal, true, "Download the selection (folders too) into a folder you choose", theme).clicked() {
-                    actions.push(AppAction::SftpOp {
-                        session_id: sid.to_string(),
-                        op: SftpOp::Download { items: picked.iter().map(|e| (e.path.clone(), e.name.clone(), e.is_dir)).collect() },
-                    });
-                }
-                if tool_button(ui, atlas, Glyph::None, Some("Cut"), false, BtnKind::Normal, true, "Then open a folder and press Paste", theme).clicked() {
-                    state.sftp.clipboard = Some((picked.iter().map(|e| (e.path.clone(), e.is_dir)).collect(), true));
-                }
-                if tool_button(ui, atlas, Glyph::Icon(PixelIcon::Copy), Some("Copy"), false, BtnKind::Normal, true, "Then open a folder and press Paste", theme).clicked() {
-                    state.sftp.clipboard = Some((picked.iter().map(|e| (e.path.clone(), e.is_dir)).collect(), false));
-                }
-                if tool_button(ui, atlas, Glyph::Icon(PixelIcon::Trash), Some("Delete"), false, BtnKind::Danger, true, "Delete everything selected", theme).clicked() {
-                    state.sftp.pending_delete_many = Some(picked.iter().map(|e| (e.path.clone(), e.is_dir)).collect());
-                }
-                if tool_button(ui, atlas, Glyph::Icon(PixelIcon::Close), None, false, BtnKind::Normal, true, "Clear the selection", theme).clicked() {
-                    state.sftp.selected.clear();
-                }
-            });
-        });
-    }
-    if let Some((items, cut)) = state.sftp.clipboard.clone() {
-        bar(ui, neutral(theme), |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-                ui.label(
-                    RichText::new(format!("{} {} item(s) here?", if cut { "Move" } else { "Copy" }, items.len()))
-                        .size(12.0)
-                        .strong()
-                        .color(theme.fg_primary),
-                );
-                if tool_button(ui, atlas, Glyph::None, Some("Paste here"), false, BtnKind::Primary, true, "Into the folder that is open", theme).clicked() {
-                    let to_dir = state.sftp.current_path.clone();
-                    actions.push(AppAction::SftpOp {
-                        session_id: sid.to_string(),
-                        op: if cut {
-                            SftpOp::Move { items: items.iter().map(|(p, _)| p.clone()).collect(), to_dir }
-                        } else {
-                            SftpOp::Copy { items: items.clone(), to_dir }
-                        },
-                    });
-                    state.sftp.clipboard = None;
-                }
-                if tool_button(ui, atlas, Glyph::None, Some("Cancel"), false, BtnKind::Normal, true, "Forget what was cut or copied", theme).clicked() {
-                    state.sftp.clipboard = None;
-                }
-            });
-        });
+    ui.separator();
+
+    // Esc leaves selection mode when no inline input or dialog is open.
+    if (state.sftp.select_mode || !state.sftp.selected.is_empty())
+        && state.sftp.new_entry.is_none()
+        && state.sftp.renaming.is_none()
+        && state.sftp.chmod.is_none()
+        && state.sftp.props.is_none()
+        && ui.input(|i| i.key_pressed(egui::Key::Escape))
+    {
+        state.sftp.select_mode = false;
+        state.sftp.selected.clear();
+        state.sftp.sel_anchor = None;
     }
 
-    ui.separator();
+    // Borrowed out of the state for the frame (put back below) instead of cloned every frame.
+    let mut entries = std::mem::take(&mut state.sftp.entries);
+    state.sftp.selected.retain(|p| entries.iter().any(|e| &e.path == p));
+    let in_select_mode = state.sftp.select_mode || !state.sftp.selected.is_empty();
 
     // Table sub-header: click a column to sort by it.
     let (header_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), Sense::hover());
@@ -2114,12 +2034,13 @@ fn render_sftp_tab(
                     state.sftp.sort = key;
                     state.sftp.sort_desc = key != SortKey::Name;
                 }
-                crate::sftp_view::sort_entries(&mut state.sftp.entries, state.sftp.sort, state.sftp.sort_desc);
+                crate::sftp_view::sort_entries(&mut entries, state.sftp.sort, state.sftp.sort_desc);
             }
         };
         let y = header_rect.center().y;
-        let name_r = Rect::from_min_size(Pos2::new(header_rect.left() + 40.0, header_rect.top()), Vec2::new(60.0, 18.0));
-        head(ui, SortKey::Name, "Name", name_r, Align2::LEFT_CENTER, Pos2::new(header_rect.left() + 44.0, y));
+        let name_x = if in_select_mode { 44.0 } else { 28.0 };
+        let name_r = Rect::from_min_size(Pos2::new(header_rect.left() + name_x - 4.0, header_rect.top()), Vec2::new(60.0, 18.0));
+        head(ui, SortKey::Name, "Name", name_r, Align2::LEFT_CENTER, Pos2::new(header_rect.left() + name_x, y));
         let size_r = Rect::from_min_max(Pos2::new(size_right - 56.0, header_rect.top()), Pos2::new(size_right + 6.0, header_rect.bottom()));
         head(ui, SortKey::Size, "Size", size_r, Align2::RIGHT_CENTER, Pos2::new(size_right, y));
         if show_date {
@@ -2134,245 +2055,396 @@ fn render_sftp_tab(
     );
 
     let file_filter = state.sftp.filter.trim().to_lowercase();
-    // Borrowed out of the state for the frame (put back below) instead of cloned every frame.
-    let entries = std::mem::take(&mut state.sftp.entries);
-    state.sftp.selected.retain(|p| entries.iter().any(|e| &e.path == p));
     let hide_hidden = state.sftp.hide_hidden;
     let cur_dir = state.sftp.current_path.clone();
     let mut row_rects: Vec<(String, Rect)> = Vec::new();
     let mut ghost: Option<Pos2> = None;
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .id_salt("sftp_file_list")
-        .show(ui, |ui| {
-            let visible: Vec<_> = entries
-                .iter()
-                .filter(|entry| {
-                    entry.name == ".."
-                        || ((file_filter.is_empty() || entry.name.to_lowercase().contains(&file_filter))
-                            && !(hide_hidden && crate::sftp_view::is_hidden(entry)))
-                })
-                .collect();
-            let order: Vec<String> = visible.iter().filter(|e| e.name != "..").map(|e| e.path.clone()).collect();
-            if visible.is_empty() {
-                ui.add_space(4.0);
-                ui.label(RichText::new("No files match this filter.").size(11.5).color(theme.fg_muted));
-            }
-            let mods = ui.input(|i| i.modifiers);
-            let any_selected = !state.sftp.selected.is_empty();
-            for entry in visible {
-                let (row_id, rect) = ui.allocate_space(Vec2::new(ui.available_width(), FILE_ROW_HEIGHT));
-                if entry.name != ".." {
-                    row_rects.push((entry.path.clone(), rect));
-                }
-                // Rows scrolled out of view cost nothing: big folders stay smooth.
-                if !ui.is_rect_visible(rect) {
-                    continue;
-                }
-                let response = ui.interact(rect, row_id, Sense::click_and_drag());
-                let dragging_any = ui.input(|i| i.pointer.any_down());
-                let response = response.on_hover_cursor(CursorIcon::PointingHand);
-                let response = if dragging_any {
-                    response
-                } else {
-                    response.on_hover_ui(|ui| entry_card(ui, entry, theme))
-                };
-                // `contains_pointer`, not `hovered`: the row's own buttons sit on top and would steal
-                // hover, making them vanish as soon as the pointer reaches them.
-                let row_hovered = response.contains_pointer();
-                let is_selected = state.sftp.selected.contains(&entry.path);
-                let rr = CornerRadius::same(8);
-                let drop_target = entry.is_dir
-                    && response.dnd_hover_payload::<Vec<String>>().is_some_and(|p| !p.contains(&entry.path));
-                if drop_target {
-                    ui.painter().rect_filled(rect, rr, alpha_c(neutral(theme), 36));
-                    ui.painter().rect_stroke(rect, rr, Stroke::new(1.5, neutral(theme)), StrokeKind::Inside);
-                } else if is_selected {
-                    ui.painter().rect_filled(rect, rr, alpha_c(neutral(theme), 24));
-                    ui.painter().rect_filled(
-                        Rect::from_min_size(Pos2::new(rect.left(), rect.top() + 5.0), Vec2::new(2.5, rect.height() - 10.0)),
-                        CornerRadius::same(2),
-                        neutral(theme),
-                    );
-                } else if row_hovered {
-                    ui.painter().rect_filled(rect, rr, theme.bg_hover);
-                }
-                let (icon, tint) = file_style(&entry.name, entry.is_dir, theme);
-                let icon_rect = Rect::from_min_size(Pos2::new(rect.left() + 28.0, rect.center().y - 7.5), Vec2::splat(15.0));
-                atlas.paint_tinted(ui.painter(), icon, icon_rect, tint);
-                // Selection check box: on hover, and on every row while something is selected.
-                let cb_rect = Rect::from_center_size(Pos2::new(rect.left() + 15.0, rect.center().y), Vec2::splat(16.0));
-                let cb_response = (entry.name != "..").then(|| {
-                    ui.interact(cb_rect.expand(4.0), row_id.with("check"), Sense::click())
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                });
-                let cb_clicked = cb_response.as_ref().is_some_and(|r| r.clicked());
-                if entry.name != ".." && (row_hovered || is_selected || any_selected) {
-                    paint_check(ui.painter(), cb_rect, is_selected, theme);
-                }
 
-                let del_rect = Rect::from_center_size(
-                    Pos2::new(rect.right() - 2.0 - ROW_TRIGGER_SIZE * 0.5, rect.center().y),
-                    Vec2::splat(ROW_TRIGGER_SIZE),
-                );
-                let dl_rect = Rect::from_center_size(
-                    Pos2::new(del_rect.left() - 2.0 - ROW_TRIGGER_SIZE * 0.5, rect.center().y),
-                    Vec2::splat(ROW_TRIGGER_SIZE),
-                );
-                let is_parent = entry.name == "..";
-                let del_response = (!is_parent).then(|| {
-                    ui.interact(del_rect, row_id.with("delete"), Sense::click())
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text("Delete")
-                });
-                let dl_response = (!is_parent).then(|| {
-                    ui.interact(dl_rect, row_id.with("download"), Sense::click())
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text(if entry.is_dir { "Download folder" } else { "Download" })
-                });
-                let del_hovered = del_response.as_ref().is_some_and(|r| r.hovered());
-                let del_clicked = del_response.as_ref().is_some_and(|r| r.clicked());
-                let dl_hovered = dl_response.as_ref().is_some_and(|r| r.hovered());
-                let dl_clicked = dl_response.as_ref().is_some_and(|r| r.clicked());
-
-                let reserved_right = ROW_TRIGGER_SIZE * 2.0 + 6.0;
-                let size_right = rect.right() - reserved_right;
-                if !entry.is_dir {
-                    paint_text_right(ui.painter(), size_right, rect.center().y, 52.0, &format_bytes(entry.size), FontId::monospace(10.0), theme.fg_muted);
-                }
-                let mut name_right = size_right - 56.0;
-                if show_date && let Some(m) = entry.modified_unix {
-                    paint_text_right(ui.painter(), size_right - 66.0, rect.center().y, 100.0, &fmt_modified(m), FontId::monospace(10.0), theme.fg_muted);
-                    name_right = size_right - 66.0 - 104.0;
-                }
-                let name_x = icon_rect.right() + 5.0;
-                let name_color = if entry.is_dir {
-                    theme.fg_primary
-                } else {
-                    let hidden = entry.name.starts_with('.');
-                    let base = mix(theme.fg_primary, tint, 0.3);
-                    if hidden { base.gamma_multiply(0.8) } else { base }
-                };
-                paint_text_left(ui.painter(), name_x, rect.center().y, (name_right - name_x).max(20.0), &entry.name, FontId::proportional(12.0), name_color);
-
-                if row_hovered && !is_parent && !dragging_any {
-                    paint_compact_trigger(ui, atlas, dl_rect, PixelIcon::Download, 12.0, dl_hovered, theme);
-                    paint_compact_trigger(ui, atlas, del_rect, PixelIcon::Trash, 12.0, del_hovered, theme);
-                }
-
-                // Dragging: from a selected row it moves the selection (drop on a folder);
-                // from any other row it sweeps a selection across the rows it passes.
-                if response.drag_started() && !is_parent {
-                    if is_selected && !mods.command {
-                        let items: Vec<String> = state.sftp.selected.iter().cloned().collect();
-                        response.dnd_set_drag_payload(items);
-                    } else {
-                        let base = if mods.command { state.sftp.selected.clone() } else { Default::default() };
-                        let mut now = base.clone();
-                        now.insert(entry.path.clone());
-                        state.sftp.selected = now;
-                        state.sftp.sweep = Some((base, entry.path.clone()));
-                        state.sftp.sel_anchor = Some(entry.path.clone());
-                    }
-                }
-                if entry.is_dir && let Some(payload) = response.dnd_release_payload::<Vec<String>>() {
-                    let items: Vec<String> = payload.iter().filter(|p| **p != entry.path).cloned().collect();
-                    if !items.is_empty() {
-                        actions.push(AppAction::SftpOp {
-                            session_id: sid.to_string(),
-                            op: SftpOp::Move { items, to_dir: entry.path.clone() },
-                        });
-                        state.sftp.selected.clear();
-                    }
-                }
-
-                if del_clicked {
-                    state.sftp.pending_delete = Some((entry.path.clone(), entry.is_dir));
-                } else if dl_clicked {
-                    actions.push(AppAction::SftpOp {
-                        session_id: sid.to_string(),
-                        op: SftpOp::Download { items: vec![(entry.path.clone(), entry.name.clone(), entry.is_dir)] },
+    // Dock action bars (selection, clipboard, delete confirmation) at the BOTTOM so the
+    // file list stays anchored at the top and never jumps under the pointer.
+    let area_rect = ui.available_rect_before_wrap();
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(area_rect)
+            .layout(egui::Layout::bottom_up(egui::Align::LEFT)),
+        |ui| {
+            if let Some((items, cut)) = state.sftp.clipboard.clone() {
+                bar(ui, neutral(theme), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                        ui.label(
+                            RichText::new(format!("{} {} item(s) here?", if cut { "Move" } else { "Copy" }, items.len()))
+                                .size(12.0)
+                                .strong()
+                                .color(theme.fg_primary),
+                        );
+                        if tool_button(ui, atlas, Glyph::None, Some("Paste here"), false, BtnKind::Primary, true, "Into the folder that is open", theme).clicked() {
+                            let to_dir = state.sftp.current_path.clone();
+                            actions.push(AppAction::SftpOp {
+                                session_id: sid.to_string(),
+                                op: if cut {
+                                    SftpOp::Move { items: items.iter().map(|(p, _)| p.clone()).collect(), to_dir }
+                                } else {
+                                    SftpOp::Copy { items: items.clone(), to_dir }
+                                },
+                            });
+                            state.sftp.clipboard = None;
+                        }
+                        if tool_button(ui, atlas, Glyph::None, Some("Cancel"), false, BtnKind::Normal, true, "Forget what was cut or copied", theme).clicked() {
+                            state.sftp.clipboard = None;
+                        }
                     });
-                } else if cb_clicked {
-                    let shift = ui.input(|i| i.modifiers.shift);
-                    select_click(&mut state.sftp.selected, &mut state.sftp.sel_anchor, &order, &entry.path, !shift, shift);
-                } else if response.clicked()
-                    && !is_parent
-                    && let (ctrl, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift))
-                    && (ctrl || shift)
-                {
-                    select_click(&mut state.sftp.selected, &mut state.sftp.sel_anchor, &order, &entry.path, ctrl, shift);
-                } else if response.clicked() || response.double_clicked() {
-                    state.sftp.selected.clear();
-                    state.sftp.sel_anchor = None;
-                    if entry.is_dir {
-                        actions.push(AppAction::SftpNavigate { session_id: sid.to_string(), path: entry.path.clone() });
-                    } else {
-                        actions.push(AppAction::SftpOpenPreview {
-                            session_id: sid.to_string(),
-                            remote_path: entry.path.clone(),
-                            file_name: entry.name.clone(),
-                        });
-                    }
-                }
+                });
+            }
 
-                // Right-click: like a file manager, acts on the selection if the row is in it,
-                // otherwise on this row alone.
-                if !is_parent {
-                    if response.secondary_clicked() && !state.sftp.selected.contains(&entry.path) {
-                        state.sftp.selected.clear();
-                        state.sftp.selected.insert(entry.path.clone());
-                        state.sftp.sel_anchor = Some(entry.path.clone());
-                    }
-                    response.context_menu(|ui| {
-                        sftp_context_menu(ui, state, entry, &entries, sid, &host_key, &cur_dir, actions);
+            if let Some((del_path, is_dir)) = state.sftp.pending_delete.clone() {
+                bar(ui, theme.status_warn, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                        ui.label(
+                            RichText::new(if is_dir {
+                                format!("Delete {del_path} and everything in it?")
+                            } else {
+                                format!("Delete {del_path}?")
+                            })
+                            .size(11.5)
+                            .color(theme.fg_primary),
+                        );
+                        if tool_button(ui, atlas, Glyph::None, Some("Delete"), false, BtnKind::Danger, true, "Confirm", theme).clicked() {
+                            actions.push(AppAction::SftpOp {
+                                session_id: sid.to_string(),
+                                op: SftpOp::Delete { items: vec![(del_path.clone(), is_dir)] },
+                            });
+                            state.sftp.pending_delete = None;
+                        }
+                        if tool_button(ui, atlas, Glyph::None, Some("Cancel"), false, BtnKind::Normal, true, "Keep it", theme).clicked() {
+                            state.sftp.pending_delete = None;
+                        }
                     });
-                }
+                });
+            } else if let Some(items) = state.sftp.pending_delete_many.clone() {
+                bar(ui, theme.status_warn, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                        ui.label(
+                            RichText::new(format!("Delete {} items (folders with everything inside)?", items.len()))
+                                .size(11.5)
+                                .color(theme.fg_primary),
+                        );
+                        if tool_button(ui, atlas, Glyph::None, Some("Delete"), false, BtnKind::Danger, true, "Confirm", theme).clicked() {
+                            actions.push(AppAction::SftpOp { session_id: sid.to_string(), op: SftpOp::Delete { items: items.clone() } });
+                            state.sftp.selected.clear();
+                            state.sftp.sel_anchor = None;
+                            state.sftp.select_mode = false;
+                            state.sftp.pending_delete_many = None;
+                        } else if tool_button(ui, atlas, Glyph::None, Some("Cancel"), false, BtnKind::Normal, true, "Keep them", theme).clicked() {
+                            state.sftp.pending_delete_many = None;
+                        }
+                    });
+                });
+            } else if in_select_mode {
+                let sel_n = state.sftp.selected.len();
+                let picked: Vec<_> = entries.iter().filter(|e| state.sftp.selected.contains(&e.path)).cloned().collect();
+                bar(ui, neutral(theme), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                        paint_check(ui.painter(), Rect::from_center_size(r.center(), Vec2::splat(16.0)), sel_n > 0, theme);
+                        ui.label(
+                            RichText::new(if sel_n > 0 { format!("{sel_n} selected") } else { "Select files".to_string() })
+                                .size(12.0)
+                                .strong()
+                                .color(theme.fg_primary),
+                        );
+                        ui.add_space(4.0);
+                        if sel_n > 0 {
+                            if tool_button(ui, atlas, Glyph::Icon(PixelIcon::Download), Some("Download"), false, BtnKind::Normal, true, "Download the selection (folders too) into a folder you choose", theme).clicked() {
+                                actions.push(AppAction::SftpOp {
+                                    session_id: sid.to_string(),
+                                    op: SftpOp::Download { items: picked.iter().map(|e| (e.path.clone(), e.name.clone(), e.is_dir)).collect() },
+                                });
+                            }
+                            if tool_button(ui, atlas, Glyph::None, Some("Cut"), false, BtnKind::Normal, true, "Then open a folder and press Paste", theme).clicked() {
+                                state.sftp.clipboard = Some((picked.iter().map(|e| (e.path.clone(), e.is_dir)).collect(), true));
+                            }
+                            if tool_button(ui, atlas, Glyph::Icon(PixelIcon::Copy), Some("Copy"), false, BtnKind::Normal, true, "Then open a folder and press Paste", theme).clicked() {
+                                state.sftp.clipboard = Some((picked.iter().map(|e| (e.path.clone(), e.is_dir)).collect(), false));
+                            }
+                            if tool_button(ui, atlas, Glyph::Icon(PixelIcon::Trash), Some("Delete"), false, BtnKind::Danger, true, "Delete everything selected", theme).clicked() {
+                                state.sftp.pending_delete_many = Some(picked.iter().map(|e| (e.path.clone(), e.is_dir)).collect());
+                            }
+                        }
+                        if tool_button(ui, atlas, Glyph::Icon(PixelIcon::Close), None, false, BtnKind::Normal, true, "Exit selection mode (Esc)", theme).clicked() {
+                            state.sftp.selected.clear();
+                            state.sftp.sel_anchor = None;
+                            state.sftp.select_mode = false;
+                        }
+                    });
+                });
             }
 
-            // Sweep-select: rows between where the drag began and the pointer.
-            if let Some((base, anchor)) = state.sftp.sweep.clone() {
-                let (down, pos) = ui.input(|i| (i.pointer.primary_down(), i.pointer.interact_pos()));
-                if !down {
-                    state.sftp.sweep = None;
-                } else if let Some(p) = pos
-                    && let Some(ai) = row_rects.iter().position(|(path, _)| *path == anchor)
-                    && !row_rects.is_empty()
-                {
-                    let bi = if p.y <= row_rects[0].1.top() {
-                        0
-                    } else if p.y >= row_rects[row_rects.len() - 1].1.bottom() {
-                        row_rects.len() - 1
-                    } else {
-                        row_rects.iter().position(|(_, r)| p.y >= r.top() && p.y < r.bottom()).unwrap_or(ai)
-                    };
-                    let mut sel = base;
-                    sel.extend(row_rects[ai.min(bi)..=ai.max(bi)].iter().map(|(path, _)| path.clone()));
-                    state.sftp.selected = sel;
-                    let clip = ui.clip_rect();
-                    if p.y < clip.top() + 14.0 {
-                        ui.scroll_with_delta(Vec2::new(0.0, 14.0));
-                    } else if p.y > clip.bottom() - 14.0 {
-                        ui.scroll_with_delta(Vec2::new(0.0, -14.0));
-                    }
-                    ui.ctx().request_repaint();
-                }
-            }
-            if let Some(p) = ui.input(|i| i.pointer.interact_pos())
-                && egui::DragAndDrop::has_payload_of_type::<Vec<String>>(ui.ctx())
-            {
-                ghost = Some(p);
-            }
+            let list_rect = ui.available_rect_before_wrap();
+            if list_rect.height() > 8.0 {
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(list_rect)
+                        .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                    |ui| {
+                        ui.set_clip_rect(list_rect);
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .id_salt("sftp_file_list")
+                            .show(ui, |ui| {
+                                let visible: Vec<_> = entries
+                                    .iter()
+                                    .filter(|entry| {
+                                        entry.name == ".."
+                                            || ((file_filter.is_empty() || entry.name.to_lowercase().contains(&file_filter))
+                                                && !(hide_hidden && crate::sftp_view::is_hidden(entry)))
+                                    })
+                                    .collect();
+                                let order: Vec<String> = visible.iter().filter(|e| e.name != "..").map(|e| e.path.clone()).collect();
+                                if visible.is_empty() {
+                                    ui.add_space(4.0);
+                                    ui.label(RichText::new("No files match this filter.").size(11.5).color(theme.fg_muted));
+                                }
+                                let mods = ui.input(|i| i.modifiers);
+                                for entry in visible {
+                                    let (row_id, rect) = ui.allocate_space(Vec2::new(ui.available_width(), FILE_ROW_HEIGHT));
+                                    if entry.name != ".." {
+                                        row_rects.push((entry.path.clone(), rect));
+                                    }
+                                    // Rows scrolled out of view cost nothing: big folders stay smooth.
+                                    if !ui.is_rect_visible(rect) {
+                                        continue;
+                                    }
+                                    let response = ui.interact(rect, row_id, Sense::click_and_drag());
+                                    let dragging_any = ui.input(|i| i.pointer.any_down());
+                                    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+                                    let response = if dragging_any {
+                                        response
+                                    } else {
+                                        response.on_hover_ui(|ui| entry_card(ui, entry, theme))
+                                    };
+                                    // `contains_pointer`, not `hovered`: the row's own buttons sit on top and would steal
+                                    // hover, making them vanish as soon as the pointer reaches them.
+                                    let row_hovered = response.contains_pointer();
+                                    let is_selected = state.sftp.selected.contains(&entry.path);
+                                    let rr = CornerRadius::same(8);
+                                    let drop_target = entry.is_dir
+                                        && response.dnd_hover_payload::<Vec<String>>().is_some_and(|p| !p.contains(&entry.path));
+                                    if drop_target {
+                                        ui.painter().rect_filled(rect, rr, alpha_c(neutral(theme), 36));
+                                        ui.painter().rect_stroke(rect, rr, Stroke::new(1.5, neutral(theme)), StrokeKind::Inside);
+                                    } else if is_selected {
+                                        ui.painter().rect_filled(rect, rr, alpha_c(neutral(theme), 24));
+                                        ui.painter().rect_filled(
+                                            Rect::from_min_size(Pos2::new(rect.left(), rect.top() + 5.0), Vec2::new(2.5, rect.height() - 10.0)),
+                                            CornerRadius::same(2),
+                                            neutral(theme),
+                                        );
+                                    } else if row_hovered {
+                                        ui.painter().rect_filled(rect, rr, theme.bg_hover);
+                                    }
+                                    let (icon, tint) = file_style(&entry.name, entry.is_dir, theme);
+                                    let icon_left = if in_select_mode { 28.0 } else { 8.0 };
+                                    let icon_rect = Rect::from_min_size(Pos2::new(rect.left() + icon_left, rect.center().y - 7.5), Vec2::splat(15.0));
+                                    atlas.paint_tinted(ui.painter(), icon, icon_rect, tint);
+                                    // Selection check box: shown only when selection mode is explicitly active.
+                                    let cb_clicked = if in_select_mode && entry.name != ".." {
+                                        let cb_rect = Rect::from_center_size(Pos2::new(rect.left() + 15.0, rect.center().y), Vec2::splat(16.0));
+                                        let cb_response = ui
+                                            .interact(cb_rect.expand(4.0), row_id.with("check"), Sense::click())
+                                            .on_hover_cursor(CursorIcon::PointingHand);
+                                        paint_check(ui.painter(), cb_rect, is_selected, theme);
+                                        cb_response.clicked()
+                                    } else {
+                                        false
+                                    };
 
-            // Empty space under the rows: click to deselect, right-click for folder actions.
-            let rest = ui.allocate_exact_size(Vec2::new(ui.available_width(), ui.available_height().max(24.0)), Sense::click());
-            if rest.1.clicked() {
-                state.sftp.selected.clear();
+                                    let del_rect = Rect::from_center_size(
+                                        Pos2::new(rect.right() - 2.0 - ROW_TRIGGER_SIZE * 0.5, rect.center().y),
+                                        Vec2::splat(ROW_TRIGGER_SIZE),
+                                    );
+                                    let dl_rect = Rect::from_center_size(
+                                        Pos2::new(del_rect.left() - 2.0 - ROW_TRIGGER_SIZE * 0.5, rect.center().y),
+                                        Vec2::splat(ROW_TRIGGER_SIZE),
+                                    );
+                                    let is_parent = entry.name == "..";
+                                    let del_response = (!is_parent).then(|| {
+                                        ui.interact(del_rect, row_id.with("delete"), Sense::click())
+                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                            .on_hover_text("Delete")
+                                    });
+                                    let dl_response = (!is_parent).then(|| {
+                                        ui.interact(dl_rect, row_id.with("download"), Sense::click())
+                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                            .on_hover_text(if entry.is_dir { "Download folder" } else { "Download" })
+                                    });
+                                    let del_hovered = del_response.as_ref().is_some_and(|r| r.hovered());
+                                    let del_clicked = del_response.as_ref().is_some_and(|r| r.clicked());
+                                    let dl_hovered = dl_response.as_ref().is_some_and(|r| r.hovered());
+                                    let dl_clicked = dl_response.as_ref().is_some_and(|r| r.clicked());
+
+                                    let reserved_right = ROW_TRIGGER_SIZE * 2.0 + 6.0;
+                                    let size_right = rect.right() - reserved_right;
+                                    if !entry.is_dir {
+                                        paint_text_right(ui.painter(), size_right, rect.center().y, 52.0, &format_bytes(entry.size), FontId::monospace(10.0), theme.fg_muted);
+                                    }
+                                    let mut name_right = size_right - 56.0;
+                                    if show_date && let Some(m) = entry.modified_unix {
+                                        paint_text_right(ui.painter(), size_right - 66.0, rect.center().y, 100.0, &fmt_modified(m), FontId::monospace(10.0), theme.fg_muted);
+                                        name_right = size_right - 66.0 - 104.0;
+                                    }
+                                    let name_x = icon_rect.right() + 5.0;
+                                    let name_color = if entry.is_dir {
+                                        theme.fg_primary
+                                    } else {
+                                        let hidden = entry.name.starts_with('.');
+                                        let base = mix(theme.fg_primary, tint, 0.3);
+                                        if hidden { base.gamma_multiply(0.8) } else { base }
+                                    };
+                                    paint_text_left(ui.painter(), name_x, rect.center().y, (name_right - name_x).max(20.0), &entry.name, FontId::proportional(12.0), name_color);
+
+                                    if row_hovered && !is_parent && !dragging_any {
+                                        paint_compact_trigger(ui, atlas, dl_rect, PixelIcon::Download, 12.0, dl_hovered, theme);
+                                        paint_compact_trigger(ui, atlas, del_rect, PixelIcon::Trash, 12.0, del_hovered, theme);
+                                    }
+
+                                    // Dragging: in normal mode (or from a selected row) moves the item(s) onto a folder;
+                                    // in selection mode from an unselected row, sweeps selection across rows.
+                                    if response.drag_started() && !is_parent {
+                                        if in_select_mode && !is_selected {
+                                            let base = if mods.command { state.sftp.selected.clone() } else { Default::default() };
+                                            let mut now = base.clone();
+                                            now.insert(entry.path.clone());
+                                            state.sftp.selected = now;
+                                            state.sftp.sweep = Some((base, entry.path.clone()));
+                                            state.sftp.sel_anchor = Some(entry.path.clone());
+                                        } else {
+                                            let items: Vec<String> = if is_selected {
+                                                state.sftp.selected.iter().cloned().collect()
+                                            } else {
+                                                vec![entry.path.clone()]
+                                            };
+                                            response.dnd_set_drag_payload(items);
+                                        }
+                                    }
+                                    if entry.is_dir && let Some(payload) = response.dnd_release_payload::<Vec<String>>() {
+                                        let items: Vec<String> = payload.iter().filter(|p| **p != entry.path).cloned().collect();
+                                        if !items.is_empty() {
+                                            actions.push(AppAction::SftpOp {
+                                                session_id: sid.to_string(),
+                                                op: SftpOp::Move { items, to_dir: entry.path.clone() },
+                                            });
+                                            state.sftp.selected.clear();
+                                            state.sftp.select_mode = false;
+                                        }
+                                    }
+
+                                    if del_clicked {
+                                        state.sftp.pending_delete = Some((entry.path.clone(), entry.is_dir));
+                                    } else if dl_clicked {
+                                        actions.push(AppAction::SftpOp {
+                                            session_id: sid.to_string(),
+                                            op: SftpOp::Download { items: vec![(entry.path.clone(), entry.name.clone(), entry.is_dir)] },
+                                        });
+                                    } else if cb_clicked {
+                                        let shift = ui.input(|i| i.modifiers.shift);
+                                        select_click(&mut state.sftp.selected, &mut state.sftp.sel_anchor, &order, &entry.path, !shift, shift);
+                                    } else if response.double_clicked() {
+                                        state.sftp.selected.clear();
+                                        state.sftp.sel_anchor = None;
+                                        state.sftp.select_mode = false;
+                                        if entry.is_dir {
+                                            actions.push(AppAction::SftpNavigate { session_id: sid.to_string(), path: entry.path.clone() });
+                                        } else {
+                                            actions.push(AppAction::SftpOpenPreview {
+                                                session_id: sid.to_string(),
+                                                remote_path: entry.path.clone(),
+                                                file_name: entry.name.clone(),
+                                            });
+                                        }
+                                    } else if response.clicked()
+                                        && !is_parent
+                                        && let (ctrl, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift))
+                                        && (ctrl || shift || in_select_mode)
+                                    {
+                                        state.sftp.select_mode = true;
+                                        select_click(&mut state.sftp.selected, &mut state.sftp.sel_anchor, &order, &entry.path, !shift, shift);
+                                    } else if response.clicked() {
+                                        state.sftp.selected.clear();
+                                        state.sftp.sel_anchor = None;
+                                        state.sftp.select_mode = false;
+                                        if entry.is_dir {
+                                            actions.push(AppAction::SftpNavigate { session_id: sid.to_string(), path: entry.path.clone() });
+                                        } else {
+                                            actions.push(AppAction::SftpOpenPreview {
+                                                session_id: sid.to_string(),
+                                                remote_path: entry.path.clone(),
+                                                file_name: entry.name.clone(),
+                                            });
+                                        }
+                                    }
+
+                                    // Right-click opens the context menu directly without mutating selection.
+                                    if !is_parent {
+                                        response.context_menu(|ui| {
+                                            sftp_context_menu(ui, state, entry, &entries, sid, &host_key, &cur_dir, actions);
+                                        });
+                                    }
+                                }
+
+                                // Sweep-select: rows between where the drag began and the pointer.
+                                if let Some((base, anchor)) = state.sftp.sweep.clone() {
+                                    let (down, pos) = ui.input(|i| (i.pointer.primary_down(), i.pointer.interact_pos()));
+                                    if !down {
+                                        state.sftp.sweep = None;
+                                    } else if let Some(p) = pos
+                                        && let Some(ai) = row_rects.iter().position(|(path, _)| *path == anchor)
+                                        && !row_rects.is_empty()
+                                    {
+                                        let bi = if p.y <= row_rects[0].1.top() {
+                                            0
+                                        } else if p.y >= row_rects[row_rects.len() - 1].1.bottom() {
+                                            row_rects.len() - 1
+                                        } else {
+                                            row_rects.iter().position(|(_, r)| p.y >= r.top() && p.y < r.bottom()).unwrap_or(ai)
+                                        };
+                                        let mut sel = base;
+                                        sel.extend(row_rects[ai.min(bi)..=ai.max(bi)].iter().map(|(path, _)| path.clone()));
+                                        state.sftp.selected = sel;
+                                        let clip = ui.clip_rect();
+                                        if p.y < clip.top() + 14.0 {
+                                            ui.scroll_with_delta(Vec2::new(0.0, 14.0));
+                                        } else if p.y > clip.bottom() - 14.0 {
+                                            ui.scroll_with_delta(Vec2::new(0.0, -14.0));
+                                        }
+                                        ui.ctx().request_repaint();
+                                    }
+                                }
+                                if let Some(p) = ui.input(|i| i.pointer.interact_pos())
+                                    && egui::DragAndDrop::has_payload_of_type::<Vec<String>>(ui.ctx())
+                                {
+                                    ghost = Some(p);
+                                }
+
+                                // Empty space under the rows: click to exit selection, right-click for folder actions.
+                                let rest = ui.allocate_exact_size(Vec2::new(ui.available_width(), ui.available_height().max(24.0)), Sense::click());
+                                if rest.1.clicked() {
+                                    state.sftp.selected.clear();
+                                    state.sftp.sel_anchor = None;
+                                    state.sftp.select_mode = false;
+                                }
+                                rest.1.context_menu(|ui| {
+                                    sftp_background_menu(ui, state, &entries, sid, &cur_dir, actions);
+                                });
+                            });
+                    },
+                );
             }
-            rest.1.context_menu(|ui| {
-                sftp_background_menu(ui, state, &entries, sid, &cur_dir, actions);
-            });
-        });
+        },
+    );
 
     state.sftp.entries = entries;
     if let Some(p) = ghost {
@@ -2618,6 +2690,20 @@ fn sftp_context_menu(
         }
     }
     ui.separator();
+    if !multi {
+        let is_sel = state.sftp.selected.contains(&entry.path);
+        if ui.button(if is_sel { "Deselect" } else { "Select" }).clicked() {
+            if is_sel {
+                state.sftp.selected.remove(&entry.path);
+            } else {
+                state.sftp.select_mode = true;
+                state.sftp.selected.insert(entry.path.clone());
+                state.sftp.sel_anchor = Some(entry.path.clone());
+            }
+            ui.close();
+        }
+        ui.separator();
+    }
     if ui
         .button(if multi { format!("Delete {} items…", picked.len()) } else { "Delete".to_string() })
         .clicked()
@@ -2631,6 +2717,8 @@ fn sftp_context_menu(
     }
     if multi && ui.button("Clear selection").clicked() {
         state.sftp.selected.clear();
+        state.sftp.sel_anchor = None;
+        state.sftp.select_mode = false;
         ui.close();
     }
 }
@@ -2675,7 +2763,12 @@ fn sftp_background_menu(
         ui.close();
     }
     ui.separator();
+    if ui.button("Select files").clicked() {
+        state.sftp.select_mode = true;
+        ui.close();
+    }
     if ui.button("Select all").clicked() {
+        state.sftp.select_mode = true;
         state.sftp.selected = entries.iter().filter(|e| e.name != "..").map(|e| e.path.clone()).collect();
         ui.close();
     }
