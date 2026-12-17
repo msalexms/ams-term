@@ -891,7 +891,9 @@ fn render_active_session_row(
     );
     let row_id = response.id;
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
-    let row_hovered = response.hovered();
+    // `contains_pointer`, not `hovered`: the row's own buttons sit on top and would steal hover,
+    // making them vanish as soon as the pointer reaches them.
+    let row_hovered = response.contains_pointer();
     let painter = ui.painter();
 
     let fill = if is_active {
@@ -1028,7 +1030,9 @@ fn render_saved_session_row(
     let response = response
         .on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text(hover.as_str());
-    let row_hovered = response.hovered();
+    // `contains_pointer`, not `hovered`: the row's own buttons sit on top and would steal hover,
+    // making them vanish as soon as the pointer reaches them.
+    let row_hovered = response.contains_pointer();
 
     if row_hovered {
         ui.painter()
@@ -1561,7 +1565,9 @@ fn render_sftp_tab(
                 let response = response
                     .on_hover_cursor(CursorIcon::PointingHand)
                     .on_hover_text(format!("{}  {}", entry.path, perms_str));
-                let row_hovered = response.hovered();
+                // `contains_pointer`, not `hovered`: the row's own buttons sit on top and would steal hover,
+    // making them vanish as soon as the pointer reaches them.
+    let row_hovered = response.contains_pointer();
 
                 if row_hovered {
                     ui.painter()
