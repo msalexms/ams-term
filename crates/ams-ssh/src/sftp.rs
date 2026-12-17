@@ -7,7 +7,7 @@ use ams_core::{Progress, SftpClient, SftpEntry};
 use async_trait::async_trait;
 use russh::client::Handle;
 use russh_sftp::client::SftpSession;
-use russh_sftp::protocol::FileAttributes;
+use russh_sftp::protocol::{FileAttributes, OpenFlags};
 use std::io::SeekFrom;
 use std::sync::atomic::Ordering;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -153,6 +153,38 @@ impl SftpClient for SshSftpClient {
         .await;
         let _ = file.close().await;
         read_result.map_err(|err| anyhow::anyhow!("SFTP read '{path}' failed: {err}"))
+    }
+
+    async fn splice_range(
+        &self,
+        path: &str,
+        start: u64,
+        old_len: u64,
+        data: &[u8],
+    ) -> anyhow::Result<u64> {
+        let sftp = self.sftp().await?;
+        let total = sftp
+            .metadata(path.to_string())
+            .await
+            .map_err(|err| anyhow::anyhow!("SFTP stat '{path}' failed: {err}"))?
+            .size
+            .unwrap_or(0);
+        let mut file = sftp
+            .open_with_flags(path.to_string(), OpenFlags::READ | OpenFlags::WRITE)
+            .await
+            .map_err(|err| anyhow::anyhow!("SFTP open '{path}' for writing failed: {err}"))?;
+        let result: anyhow::Result<u64> = async {
+            let new_total = ams_core::splice_in_place(&mut file, total, start, old_len, data).await?;
+            if new_total < total {
+                let mut attrs = FileAttributes::empty();
+                attrs.size = Some(new_total);
+                file.set_metadata(attrs).await?;
+            }
+            Ok(new_total)
+        }
+        .await;
+        let _ = file.close().await;
+        result.map_err(|err| anyhow::anyhow!("SFTP edit '{path}' failed: {err}"))
     }
 
     async fn write_file(&self, path: &str, data: &[u8]) -> anyhow::Result<()> {

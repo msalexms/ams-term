@@ -236,7 +236,8 @@ impl EditorState {
         {
             d.tail_of = Some(total);
             d.win_start = win_start;
-            d.read_only = true;
+            // Editable unless the window holds bytes that are not text (saving would damage them).
+            d.read_only = d.content.contains('\u{FFFD}');
             let end = d.content.len();
             d.pending_sel = Some((end, end));
             d.scroll_to_sel = true;
@@ -253,14 +254,14 @@ impl EditorState {
         to_end: bool,
     ) {
         let Some(d) = self.doc_mut(id) else { return };
-        if tail_of.is_some() {
-            d.read_only = true;
-        } else if d.tail_of.is_some() {
-            d.read_only = false;
-        }
         d.tail_of = tail_of;
         d.win_start = win_start;
         let mut text = String::from_utf8_lossy(&bytes).into_owned();
+        if tail_of.is_some() {
+            d.read_only = text.contains('\u{FFFD}');
+        } else if d.tail_of.is_some() {
+            d.read_only = false;
+        }
         d.crlf = text.contains("\r\n");
         if d.crlf {
             text = text.replace("\r\n", "\n");
@@ -280,8 +281,18 @@ impl EditorState {
         }
     }
 
-    pub fn mark_saved(&mut self, id: u64, saved_content_hash: u64, stamp: Option<(u64, u64)>) {
+    pub fn mark_saved(
+        &mut self,
+        id: u64,
+        saved_content_hash: u64,
+        stamp: Option<(u64, u64)>,
+        window: Option<(u64, u64)>,
+    ) {
         if let Some(d) = self.doc_mut(id) {
+            if let Some((len, total)) = window {
+                d.size_bytes = len as usize;
+                d.tail_of = Some(total);
+            }
             if stamp.is_some() {
                 d.stamp = stamp;
             }
@@ -918,7 +929,7 @@ pub fn render_editor(
                     let (did, start, len) = (d.id, d.win_start, d.size_bytes as u64);
                     let at_start = start == 0;
                     let at_end = start + len + 1 >= total;
-                    let busy = d.poll_inflight;
+                    let busy = d.poll_inflight || d.dirty;
                     if text_button(ui, "End ⏭", false, !at_end && !busy, theme) {
                         actions.push(AppAction::EditorWindow(did, WindowMove::End));
                     }
@@ -1408,7 +1419,34 @@ pub fn render_editor(
                     .size(10.5)
                     .color(theme.status_warn),
                 )
-                .on_hover_text("This file is too big to open whole, so you see it one 1 MB window at a time, read-only. Use Start / Earlier / Later / End to move through it, and Follow at the end to watch it grow.");
+                .on_hover_text("This file is too big to open whole, so you see it one window at a time. You can edit the window and save: only that part of the file is rewritten. Use the bar, or Start / Earlier / Later / End, to move through it (save first), and Follow at the end to watch it grow.");
+                // Scrub bar: shows where the window sits in the file; click or drag to jump.
+                let (did, win_start, win_len, busy, dirty) =
+                    (d.id, d.win_start, d.size_bytes as u64, d.poll_inflight, d.dirty);
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(150.0, 14.0), egui::Sense::click_and_drag());
+                let track = Rect::from_center_size(rect.center(), Vec2::new(rect.width(), 4.0));
+                ui.painter().rect_filled(track, CornerRadius::same(2), alpha(theme.fg_primary, 0.14));
+                let frac = |b: u64| (b as f32 / total.max(1) as f32).clamp(0.0, 1.0);
+                let x0 = rect.left() + rect.width() * frac(win_start);
+                let x1 = (rect.left() + rect.width() * frac(win_start + win_len)).max(x0 + 4.0);
+                ui.painter().rect_filled(
+                    Rect::from_min_max(Pos2::new(x0, track.top() - 1.0), Pos2::new(x1, track.bottom() + 1.0)),
+                    CornerRadius::same(3),
+                    theme.accent,
+                );
+                let resp = resp.on_hover_text(if dirty {
+                    "Save your changes to move to another part of the file"
+                } else {
+                    "Click or drag to jump to another part of the file"
+                });
+                if !dirty
+                    && !busy
+                    && (resp.drag_stopped() || resp.clicked())
+                    && let Some(p) = resp.interact_pointer_pos().or(resp.hover_pos())
+                {
+                    let at = (((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0) * total as f32) as u64;
+                    actions.push(AppAction::EditorWindow(did, WindowMove::Seek(at)));
+                }
             } else if d.read_only {
                 ui.label(RichText::new("READ-ONLY").size(10.5).color(theme.status_warn));
             }

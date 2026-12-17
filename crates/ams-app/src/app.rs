@@ -67,6 +67,8 @@ pub enum BgMessage {
         hash: u64,
         path: String,
         stamp: Option<(u64, u64)>,
+        /// For a windowed file: `(bytes written for the window, new file size)`.
+        window: Option<(u64, u64)>,
     },
     EditorConflict {
         doc_id: u64,
@@ -103,7 +105,7 @@ struct Transfer {
 }
 
 /// Size of the visible window of a huge file. Under the editor's highlight limit, so it stays coloured.
-const WINDOW_BYTES: usize = 1_000_000;
+const WINDOW_BYTES: usize = 256 * 1024;
 
 struct Fetched {
     bytes: Vec<u8>,
@@ -112,6 +114,17 @@ struct Fetched {
     tail_of: Option<u64>,
     /// Byte offset where that window starts.
     win_start: u64,
+}
+
+/// Local counterpart of `SftpClient::splice_range`.
+async fn splice_local(path: &str, start: u64, old_len: u64, data: &[u8]) -> std::io::Result<u64> {
+    let mut file = tokio::fs::OpenOptions::new().read(true).write(true).open(path).await?;
+    let total = file.metadata().await?.len();
+    let new_total = ams_core::splice_in_place(&mut file, total, start, old_len, data).await?;
+    if new_total < total {
+        file.set_len(new_total).await?;
+    }
+    Ok(new_total)
 }
 
 /// Reads a file for the editor. Files over the edit limit yield a 1 MB window (`start` = its
@@ -145,29 +158,33 @@ async fn fetch_for_editor(
     if let Some(t) = &total {
         t.store((len as u64).min(size), Ordering::Relaxed);
     }
+    // A window starts one byte early so we can tell whether it begins on a line boundary.
+    let read_from = offset.saturating_sub(tail as u64);
+    let read_len = len + (offset - read_from) as usize;
     let mut bytes = match sftp {
         Some(f) => f
-            .read_range(path, offset, len, done)
+            .read_range(path, read_from, read_len, done)
             .await
             .map_err(|e| e.to_string())?,
         None => {
             let mut file = tokio::fs::File::open(path).await.map_err(|e| e.to_string())?;
-            if offset > 0 {
-                file.seek(std::io::SeekFrom::Start(offset)).await.map_err(|e| e.to_string())?;
+            if read_from > 0 {
+                file.seek(std::io::SeekFrom::Start(read_from)).await.map_err(|e| e.to_string())?;
             }
             let mut buf = Vec::new();
-            file.take(len as u64).read_to_end(&mut buf).await.map_err(|e| e.to_string())?;
+            file.take(read_len as u64).read_to_end(&mut buf).await.map_err(|e| e.to_string())?;
             buf
         }
     };
+    let mut win_start = read_from;
     if tail {
-        // Cut on whole lines (and whole UTF-8 characters) at both ends of the window.
-        if offset > 0
-            && let Some(nl) = bytes.iter().position(|b| *b == b'\n')
-        {
-            bytes.drain(..=nl);
+        // Cut on whole lines (and so whole UTF-8 characters) at both ends of the window.
+        if offset > 0 {
+            let cut = bytes.iter().position(|b| *b == b'\n').map_or(bytes.len(), |nl| nl + 1);
+            bytes.drain(..cut);
+            win_start += cut as u64;
         }
-        if offset + (len as u64) < size
+        if read_from + (read_len as u64) < size
             && let Some(nl) = bytes.iter().rposition(|b| *b == b'\n')
         {
             bytes.truncate(nl + 1);
@@ -175,7 +192,7 @@ async fn fetch_for_editor(
     } else if bytes.len() > MAX_EDIT_BYTES {
         return Err("File is too large to edit".to_string());
     }
-    Ok(Fetched { bytes, stamp, tail_of: tail.then_some(size), win_start: offset })
+    Ok(Fetched { bytes, stamp, tail_of: tail.then_some(size), win_start })
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -892,8 +909,8 @@ impl AmsTermApp {
                         }
                     }
                 }
-                BgMessage::EditorSaved { doc_id, hash, path, stamp } => {
-                    self.editor.mark_saved(doc_id, hash, stamp);
+                BgMessage::EditorSaved { doc_id, hash, path, stamp, window } => {
+                    self.editor.mark_saved(doc_id, hash, stamp, window);
                     if self.editor_close_after_save.remove(&doc_id) {
                         self.editor.close_doc(doc_id);
                     }
@@ -1100,9 +1117,15 @@ impl AmsTermApp {
         if doc.read_only || doc.saving || !doc.dirty {
             return;
         }
-        let rule = settings.editor_rule_for(&doc.name);
+        let mut rule = settings.editor_rule_for(&doc.name);
+        // The window is a slice of a bigger file: never invent a final newline for it.
+        let windowed = doc.tail_of.is_some();
+        if windowed {
+            rule.final_newline = false;
+        }
         let (bytes, hash) = prepare_save(doc, &rule);
         let (sid, path, known) = (doc.session_id.clone(), doc.path.clone(), doc.stamp);
+        let slice = windowed.then_some((doc.win_start, doc.size_bytes as u64));
         let sftp = if sid.is_empty() {
             None
         } else {
@@ -1132,14 +1155,24 @@ impl AmsTermApp {
                 ctx2.request_repaint();
                 return;
             }
-            let written = match &sftp {
-                Some(f) => f.write_file(&path, &bytes).await.map_err(|e| e.to_string()),
-                None => tokio::fs::write(&path, &bytes).await.map_err(|e| e.to_string()),
+            let written: Result<Option<u64>, String> = match (&sftp, slice) {
+                (Some(f), Some((start, old_len))) => f
+                    .splice_range(&path, start, old_len, &bytes)
+                    .await
+                    .map(Some)
+                    .map_err(|e| e.to_string()),
+                (None, Some((start, old_len))) => splice_local(&path, start, old_len, &bytes)
+                    .await
+                    .map(Some)
+                    .map_err(|e| e.to_string()),
+                (Some(f), None) => f.write_file(&path, &bytes).await.map(|_| None).map_err(|e| e.to_string()),
+                (None, None) => tokio::fs::write(&path, &bytes).await.map(|_| None).map_err(|e| e.to_string()),
             };
             match written {
-                Ok(()) => {
+                Ok(new_total) => {
                     let stamp = fetch_stamp(sftp.as_ref(), &path).await;
-                    let _ = tx.send(BgMessage::EditorSaved { doc_id, hash, path, stamp });
+                    let window = new_total.map(|t| (bytes.len() as u64, t));
+                    let _ = tx.send(BgMessage::EditorSaved { doc_id, hash, path, stamp, window });
                 }
                 Err(error) => {
                     let _ = tx.send(BgMessage::EditorSaveFailed { doc_id, error });
@@ -1162,13 +1195,18 @@ impl AmsTermApp {
     fn editor_move_window(&mut self, doc_id: u64, mv: WindowMove, ctx: &egui::Context) {
         let Some(d) = self.editor.doc_mut(doc_id) else { return };
         let Some(_total) = d.tail_of else { return };
+        if d.dirty {
+            return;
+        }
         let cur = d.win_start;
         let step = WINDOW_BYTES as u64;
         let (start, to_end) = match mv {
             WindowMove::Start => (Some(0), false),
             WindowMove::Earlier => (Some(cur.saturating_sub(step)), true),
-            WindowMove::Later => (Some(cur + step), false),
+            // Windows are line-aligned, so the next one begins exactly where this one ends.
+            WindowMove::Later => (Some(cur + d.size_bytes as u64), false),
             WindowMove::End => (None, true),
+            WindowMove::Seek(at) => (Some(at), false),
         };
         if mv != WindowMove::End {
             d.follow = false;
@@ -5823,8 +5861,40 @@ mod tests {
         let mid = rt
             .block_on(super::fetch_for_editor(None, big.to_str().unwrap(), None, None, Some(3_000_001)))
             .unwrap();
-        assert_eq!(mid.win_start, 3_000_001);
+        assert!(mid.win_start >= 3_000_001 && mid.win_start < 3_000_001 + line.len() as u64);
+        assert_eq!(mid.win_start % line.len() as u64, 0, "must begin on a line boundary");
         assert!(mid.bytes.starts_with(b"0123456789") && mid.bytes.ends_with(b"\n"));
+
+        // Walking window by window covers the whole file with no gaps or overlaps.
+        let mut got = Vec::new();
+        let mut at = 0u64;
+        loop {
+            let w = rt
+                .block_on(super::fetch_for_editor(None, big.to_str().unwrap(), None, None, Some(at)))
+                .unwrap();
+            // Only the final window may start earlier (it is pulled back to fit the file).
+            assert!(w.win_start <= at && (w.win_start == at || w.win_start + w.bytes.len() as u64 >= text.len() as u64));
+            got.extend_from_slice(&w.bytes[(at - w.win_start) as usize..]);
+            at = w.win_start + w.bytes.len() as u64;
+            if at >= text.len() as u64 {
+                break;
+            }
+        }
+        assert_eq!(got, text.as_bytes());
+
+        // Editing a window rewrites just that slice of the file.
+        let w = rt
+            .block_on(super::fetch_for_editor(None, big.to_str().unwrap(), None, None, Some(1_000_000)))
+            .unwrap();
+        let mut edited = String::from_utf8(w.bytes.clone()).unwrap();
+        edited.insert_str(0, "INSERTED LINE\n");
+        let total = rt
+            .block_on(super::splice_local(big.to_str().unwrap(), w.win_start, w.bytes.len() as u64, edited.as_bytes()))
+            .unwrap();
+        let mut want = text.clone().into_bytes();
+        want.splice(w.win_start as usize..w.win_start as usize + w.bytes.len(), edited.bytes());
+        assert_eq!(total, want.len() as u64);
+        assert_eq!(std::fs::read(&big).unwrap(), want);
         assert_eq!(small_f.tail_of, None);
         assert_eq!(small_f.bytes, b"a\nb\n");
         let _ = std::fs::remove_dir_all(&dir);

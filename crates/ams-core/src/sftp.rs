@@ -41,6 +41,18 @@ pub trait SftpClient: Send + Sync {
         }
         self.read_file(path, max_bytes).await
     }
+    /// Replaces `old_len` bytes at `start` with `data` inside the file, moving only the
+    /// bytes that follow when the length changes. Returns the new file size.
+    async fn splice_range(
+        &self,
+        path: &str,
+        start: u64,
+        old_len: u64,
+        data: &[u8],
+    ) -> anyhow::Result<u64> {
+        let _ = (path, start, old_len, data);
+        anyhow::bail!("This SFTP client cannot edit part of a file")
+    }
     async fn upload_file_progress(
         &self,
         local_path: &Path,
@@ -64,4 +76,89 @@ pub trait SftpClient: Send + Sync {
     async fn remove_dir(&self, path: &str) -> anyhow::Result<()>;
     async fn rename(&self, old_path: &str, new_path: &str) -> anyhow::Result<()>;
     async fn stat(&self, path: &str) -> anyhow::Result<SftpEntry>;
+}
+
+/// Rewrites `[start, start + old_len)` of an open file with `data`, shifting the tail by the
+/// difference in chunks so memory stays bounded. `total` is the current file size; the new
+/// size is returned and the caller truncates the file when it shrank.
+pub async fn splice_in_place<F>(
+    file: &mut F,
+    total: u64,
+    start: u64,
+    old_len: u64,
+    data: &[u8],
+) -> std::io::Result<u64>
+where
+    F: tokio::io::AsyncRead + tokio::io::AsyncWrite + tokio::io::AsyncSeek + Unpin,
+{
+    use std::io::SeekFrom;
+    use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+    const CHUNK: u64 = 1024 * 1024;
+    let old_end = (start + old_len).min(total);
+    let new_len = data.len() as u64;
+    let tail = total - old_end;
+    let new_end = start + new_len;
+    let new_total = new_end + tail;
+    if tail > 0 && new_end != old_end {
+        let mut buf = vec![0u8; CHUNK as usize];
+        if new_end < old_end {
+            // Shrinking: slide the tail towards the start, front to back.
+            let mut done = 0;
+            while done < tail {
+                let n = CHUNK.min(tail - done) as usize;
+                file.seek(SeekFrom::Start(old_end + done)).await?;
+                file.read_exact(&mut buf[..n]).await?;
+                file.seek(SeekFrom::Start(new_end + done)).await?;
+                file.write_all(&buf[..n]).await?;
+                done += n as u64;
+            }
+        } else {
+            // Growing: slide the tail towards the end, back to front.
+            let mut left = tail;
+            while left > 0 {
+                let n = CHUNK.min(left) as usize;
+                left -= n as u64;
+                file.seek(SeekFrom::Start(old_end + left)).await?;
+                file.read_exact(&mut buf[..n]).await?;
+                file.seek(SeekFrom::Start(new_end + left)).await?;
+                file.write_all(&buf[..n]).await?;
+            }
+        }
+    }
+    file.seek(SeekFrom::Start(start)).await?;
+    file.write_all(data).await?;
+    file.flush().await?;
+    Ok(new_total)
+}
+
+#[cfg(test)]
+mod splice_tests {
+    use super::splice_in_place;
+    use std::io::Cursor;
+
+    async fn run(orig: &[u8], start: u64, old: u64, data: &[u8]) -> Vec<u8> {
+        let mut c = Cursor::new(orig.to_vec());
+        let total = orig.len() as u64;
+        let n = splice_in_place(&mut c, total, start, old, data).await.unwrap();
+        let mut v = c.into_inner();
+        v.truncate(n as usize);
+        v
+    }
+
+    #[tokio::test]
+    async fn splice_matches_a_plain_vec_splice() {
+        let orig: Vec<u8> = (0..5_000_000u32).map(|i| (i % 251) as u8).collect();
+        for (start, old, data) in [
+            (10u64, 100u64, vec![7u8; 100]),
+            (10, 100, vec![7u8; 5000]),
+            (10, 4_000_000, vec![9u8; 3]),
+            (4_999_000, 1000, vec![1u8; 2000]),
+            (0, 0, vec![5u8; 1_500_000]),
+            (100, 50, vec![]),
+        ] {
+            let mut want = orig.clone();
+            want.splice(start as usize..(start + old) as usize, data.iter().copied());
+            assert_eq!(run(&orig, start, old, &data).await, want, "start={start} old={old} new={}", data.len());
+        }
+    }
 }

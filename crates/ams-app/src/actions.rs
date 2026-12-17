@@ -176,6 +176,8 @@ pub enum WindowMove {
     Earlier,
     Later,
     End,
+    /// Jump to a byte offset (the scrub bar).
+    Seek(u64),
 }
 
 #[derive(Debug, Clone)]

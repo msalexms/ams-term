@@ -16,7 +16,7 @@ pub use session::{
     OpenSshRequest, SessionHandle, SessionId, SessionKind, SessionManager, SessionSpawner,
     SessionStatus, SessionSummary, SessionTransport, ShellType, WaitResult, encode_keys,
 };
-pub use sftp::{Progress, SftpClient, SftpEntry};
+pub use sftp::{Progress, SftpClient, SftpEntry, splice_in_place};
 pub use snippets::{SavedSnippet, SnippetStore};
 pub use storage::{
     AppSettings, AuthMethod, CredentialVault, EditorRule, IconPack, SavedProtocol, SavedSession, SessionStore,
