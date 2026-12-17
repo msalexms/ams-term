@@ -547,6 +547,15 @@ pub struct AppSettings {
     /// Where each file was left (`origin|path` → window start, scroll in pixels), to reopen it there.
     #[serde(default)]
     pub editor_positions: std::collections::BTreeMap<String, (u64, f32)>,
+    /// Flash the window / show a note when a command that ran for a while finishes in the background.
+    #[serde(default = "default_true")]
+    pub notify_long_commands: bool,
+    /// Reconnect an SSH session that dropped (a few tries), instead of leaving a dead tab.
+    #[serde(default = "default_true")]
+    pub auto_reconnect: bool,
+    /// The first-run welcome has been shown.
+    #[serde(default)]
+    pub onboarded: bool,
 }
 
 fn default_editor_font_size() -> f32 {
@@ -638,6 +647,9 @@ impl Default for AppSettings {
             keybindings: Default::default(),
             sftp_bookmarks: Default::default(),
             editor_positions: Default::default(),
+            notify_long_commands: true,
+            auto_reconnect: true,
+            onboarded: false,
         }
     }
 }

@@ -2095,6 +2095,27 @@ fn settings_section_body(
             }
 
             ui.add_space(10.0);
+            section_heading(ui, "Background", theme);
+            if let Some(v) = settings_toggle_row(
+                ui,
+                "Tell me when a long command finishes",
+                Some("If a command that ran 10 seconds or more ends while you are in another tab or window, the taskbar flashes and a note appears."),
+                settings.notify_long_commands,
+                theme,
+            ) {
+                manager.update_settings(|s| s.notify_long_commands = v);
+            }
+            if let Some(v) = settings_toggle_row(
+                ui,
+                "Reconnect dropped SSH sessions",
+                Some("If the connection is lost, try again a few times on its own. Typing exit never reconnects."),
+                settings.auto_reconnect,
+                theme,
+            ) {
+                manager.update_settings(|s| s.auto_reconnect = v);
+            }
+
+            ui.add_space(10.0);
             section_heading(ui, "SSH files", theme);
             if let Some(v) = settings_toggle_row(
                 ui,

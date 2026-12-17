@@ -390,6 +390,12 @@ pub struct AmsTermApp {
     /// Developer aid: `AMS_BENCH=<frames>` prints frame-time stats and exits.
     bench: Option<(usize, Instant, Vec<f32>)>,
     pending_delete_session: Option<(String, String)>,
+    /// Output / connection tracking per session (long-command and auto-reconnect watching).
+    watches: HashMap<SessionId, crate::watch::SessionWatch>,
+    /// Reconnect attempts so far per server (`user@host:port`) and when the last one was made.
+    reconnect_tries: HashMap<String, (usize, Instant)>,
+    /// Reconnects scheduled: session id → when to try.
+    reconnect_at: HashMap<SessionId, Instant>,
     /// Files dropped on an SSH terminal, waiting for "upload or open?".
     pending_drop: Option<PendingDrop>,
     /// Island currently being dragged to the other side of the workspace.
@@ -480,6 +486,9 @@ impl AmsTermApp {
                 .and_then(|v| v.parse::<usize>().ok())
                 .map(|n| (n, Instant::now(), Vec::new())),
             pending_delete_session: None,
+            watches: HashMap::new(),
+            reconnect_tries: HashMap::new(),
+            reconnect_at: HashMap::new(),
             pending_drop: None,
             island_drag: None,
             island_w: [300.0, 360.0, 520.0],
@@ -2084,6 +2093,111 @@ impl AmsTermApp {
                 }
                 ctx2.request_repaint();
             });
+        }
+    }
+
+    /// Watches every session for two things: a long command finishing while you are elsewhere,
+    /// and an SSH connection that dropped (reconnected a few times on its own).
+    fn watch_sessions(&mut self, ctx: &egui::Context, actions: &mut Vec<AppAction>) {
+        use crate::watch::{SessionWatch, human, reconnect_delay, should_auto_reconnect};
+        let settings = self.manager.settings();
+        let now = Instant::now();
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        let active = self.active_session_id();
+        let ids = self.manager.session_ids();
+        self.watches.retain(|k, _| ids.contains(k));
+        self.reconnect_at.retain(|k, _| ids.contains(k));
+        let mut busy = false;
+        for id in ids {
+            let Some(sess) = self.manager.get_session(&id) else { continue };
+            let status = sess.status();
+            let (ran, is_busy, was_connected) = {
+                let w = self.watches.entry(id.clone()).or_insert_with(|| SessionWatch::new(sess.current_seq(), now));
+                let ran = w.observe(sess.current_seq(), now);
+                if matches!(status, ams_core::SessionStatus::Connected) {
+                    w.was_connected = true;
+                }
+                (ran, w.is_busy(), w.was_connected)
+            };
+            if let Some(ran) = ran
+                && settings.notify_long_commands
+                && (!focused || active.as_deref() != Some(id.as_str()) || self.show_home)
+            {
+                let title = sess.display_title();
+                if !focused {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+                }
+                self.set_toast(format!("{title}: output stopped after {}", human(ran)));
+            }
+            busy |= is_busy;
+            // Connection dropped?
+            let ams_core::SessionKind::Ssh { host, port, username, .. } = &sess.kind else { continue };
+            let key = format!("{username}@{host}:{port}");
+            if matches!(status, ams_core::SessionStatus::Connected) {
+                // Healthy for a while: forget earlier attempts.
+                if self.reconnect_tries.get(&key).is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(60)) {
+                    self.reconnect_tries.remove(&key);
+                }
+                continue;
+            }
+            if !settings.auto_reconnect || self.reconnect_at.contains_key(&id) {
+                continue;
+            }
+            let (errored, exit) = match &status {
+                ams_core::SessionStatus::Error(_) => (true, None),
+                ams_core::SessionStatus::Exited(c) => (false, Some(*c)),
+                _ => continue,
+            };
+            if !should_auto_reconnect(was_connected, errored, exit) {
+                continue;
+            }
+            let tries = self.reconnect_tries.get(&key).map_or(0, |(n, _)| *n);
+            match reconnect_delay(tries) {
+                Some(delay) => {
+                    self.reconnect_tries.insert(key.clone(), (tries + 1, now));
+                    self.reconnect_at.insert(id.clone(), now + delay);
+                    self.set_toast(format!("{key} dropped — reconnecting in {} s (try {} of 3)", delay.as_secs(), tries + 1));
+                }
+                None => {
+                    self.reconnect_tries.remove(&key);
+                    // Mark as handled so we stop trying; the tab keeps its manual Reconnect button.
+                    self.reconnect_at.insert(id.clone(), now + Duration::from_secs(86_400));
+                    self.set_error_toast(format!("Could not reconnect {key}. Use Reconnect on the tab to try again."));
+                }
+            }
+        }
+        let due: Vec<SessionId> = self.reconnect_at.iter().filter(|(_, at)| **at <= now).map(|(id, _)| id.clone()).collect();
+        for id in due {
+            self.reconnect_at.remove(&id);
+            actions.push(AppAction::ReconnectSession(id));
+        }
+        if busy || !self.reconnect_at.is_empty() {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+    }
+
+    /// Opens a path clicked in a terminal: through SFTP for SSH sessions, from disk otherwise.
+    fn open_terminal_path(&mut self, sess: &Arc<SessionHandle>, raw: &str, actions: &mut Vec<AppAction>) {
+        let cwd = sess.detected_cwd();
+        let is_ssh = matches!(sess.kind, ams_core::SessionKind::Ssh { .. });
+        if is_ssh {
+            let home = self.sidebar.sftp.home_dir.clone();
+            let cwd = cwd.filter(|c| c.starts_with('/'));
+            match crate::terminal_widget::resolve_terminal_path(raw, cwd.as_deref(), home.as_deref()) {
+                Some(path) => {
+                    let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+                    actions.push(AppAction::SftpOpenPreview { session_id: sess.id.clone(), remote_path: path, file_name: name });
+                }
+                None => self.set_error_toast("Cannot tell where that relative path points yet — use the full path"),
+            }
+        } else {
+            let p = std::path::Path::new(raw);
+            let full = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                cwd.map(|c| std::path::Path::new(&c).join(raw)).unwrap_or_else(|| p.to_path_buf())
+            };
+            self.open_local_path(&full.to_string_lossy());
         }
     }
 
@@ -4930,7 +5044,12 @@ impl eframe::App for AmsTermApp {
                         self.copy_to_clipboard(&txt, Some("Copied to clipboard"));
                     }
                     if let Some(url) = wres.open_url {
-                        ctx.open_url(egui::OpenUrl::new_tab(url));
+                        if url.starts_with("http://") || url.starts_with("https://") {
+                            ctx.open_url(egui::OpenUrl::new_tab(url));
+                        } else {
+                            // A file path in the output: open it in the editor.
+                            self.open_terminal_path(&sess, &url, &mut actions);
+                        }
                     }
                     if let Some((cols, rows)) = wres.resized_to {
                         let s_clone = sess.clone();
@@ -5250,6 +5369,7 @@ impl eframe::App for AmsTermApp {
 
         self.render_transfers(&ctx, &theme);
 
+        self.watch_sessions(&ctx, &mut actions);
         self.process_actions(actions, &ctx);
         self.sync_sftp_follow(&ctx);
         self.editor_poll_follow(&ctx);

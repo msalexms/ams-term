@@ -1606,7 +1606,72 @@ fn extract_url_span_at(
             search = abs_end.max(abs_start + 1);
         }
     }
-    None
+    path_span(&text, col)
+}
+
+/// A file path under column `col` of a line of terminal text, with the `:line:col` suffix that
+/// compilers and logs add removed. Returns the path and its first and last column.
+pub fn path_span(text: &str, col: usize) -> Option<(String, usize, usize)> {
+    let chars: Vec<char> = text.chars().collect();
+    if col >= chars.len() {
+        return None;
+    }
+    let stop = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | ',' | ';' | '=');
+    if stop(chars[col]) {
+        return None;
+    }
+    let (mut a, mut b) = (col, col + 1);
+    while a > 0 && !stop(chars[a - 1]) {
+        a -= 1;
+    }
+    while b < chars.len() && !stop(chars[b]) {
+        b += 1;
+    }
+    let mut tok: String = chars[a..b].iter().collect();
+    // Trailing punctuation, then a `:12` / `:12:5` position.
+    while tok.ends_with(['.', ':', ',', '!', '?']) {
+        tok.pop();
+    }
+    loop {
+        match tok.rsplit_once(':') {
+            Some((head, tail)) if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) && !head.is_empty() => {
+                tok = head.to_string();
+            }
+            _ => break,
+        }
+    }
+    let drive = tok.len() > 3 && tok.as_bytes()[0].is_ascii_alphabetic() && tok.as_bytes()[1] == b':' && matches!(tok.as_bytes()[2], b'\\' | b'/');
+    let unixy = tok.len() > 1 && (tok.starts_with('/') && !tok.starts_with("//") || tok.starts_with("~/") || tok.starts_with("./") || tok.starts_with("../"));
+    // A bare "/" or "/s" is far more likely a flag or a fraction than a path.
+    let plausible = tok.matches('/').count() >= 2 || tok.contains('.') || drive || tok.starts_with("~/");
+    if !(drive || unixy) || !plausible {
+        return None;
+    }
+    let end = a + tok.chars().count();
+    (col < end).then_some((tok, a, end))
+}
+
+/// Turns what was clicked in a terminal into a full path: `~/x` from the home folder, relative
+/// paths from the terminal's current folder, `..` and `.` resolved.
+pub fn resolve_terminal_path(raw: &str, cwd: Option<&str>, home: Option<&str>) -> Option<String> {
+    let joined = if raw.starts_with('/') {
+        raw.to_string()
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        format!("{}/{rest}", home?.trim_end_matches('/'))
+    } else {
+        format!("{}/{raw}", cwd?.trim_end_matches('/'))
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for p in joined.split('/') {
+        match p {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            x => parts.push(x),
+        }
+    }
+    Some(format!("/{}", parts.join("/")))
 }
 
 fn is_alt_ascii_echo(text: &str, events: &[egui::Event]) -> bool {
@@ -2367,6 +2432,37 @@ mod zoom_tests {
         // Zooming out is symmetric.
         let out: i32 = (0..200).map(|f| run_zoom(&ctx, 0.9875, 10.0 + f as f64 * 0.016)).sum();
         assert!((-9..=-6).contains(&out), "got {out}");
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::{path_span, resolve_terminal_path};
+
+    #[test]
+    fn finds_paths_in_terminal_text() {
+        let line = "error in /var/log/vfr/vfr-service.log:483569: boom";
+        let (p, a, b) = path_span(line, 12).unwrap();
+        assert_eq!(p, "/var/log/vfr/vfr-service.log");
+        assert_eq!(&line[a..b], p);
+        assert_eq!(path_span("see ./src/main.rs:12:5.", 6).unwrap().0, "./src/main.rs");
+        assert_eq!(path_span("cat ~/notes.txt now", 8).unwrap().0, "~/notes.txt");
+        assert_eq!(path_span(r"open C:\Users\me\a.txt, please", 8).unwrap().0, r"C:\Users\me\a.txt");
+        assert!(path_span("ls /s now", 4).is_none(), "a lone flag-like word is not a path");
+        assert!(path_span("a / b", 2).is_none());
+        assert!(path_span("http://x.com/a", 8).is_none());
+        assert!(path_span("hello world", 2).is_none());
+        assert!(path_span("", 0).is_none());
+    }
+
+    #[test]
+    fn resolves_relative_and_home_paths() {
+        assert_eq!(resolve_terminal_path("/etc/hosts", None, None).as_deref(), Some("/etc/hosts"));
+        assert_eq!(resolve_terminal_path("./a/../b.txt", Some("/var/log"), None).as_deref(), Some("/var/log/b.txt"));
+        assert_eq!(resolve_terminal_path("../x", Some("/var/log"), None).as_deref(), Some("/var/x"));
+        assert_eq!(resolve_terminal_path("~/n.txt", None, Some("/home/me")).as_deref(), Some("/home/me/n.txt"));
+        assert_eq!(resolve_terminal_path("~/n.txt", None, None), None);
+        assert_eq!(resolve_terminal_path("a.txt", None, None), None);
     }
 }
 
