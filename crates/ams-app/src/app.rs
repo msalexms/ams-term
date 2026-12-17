@@ -166,11 +166,39 @@ enum IslandKind {
     Files,
 }
 
+impl IslandKind {
+    fn idx(self) -> usize {
+        match self {
+            IslandKind::Sidebar => 0,
+            IslandKind::Files => 1,
+        }
+    }
+    fn title(self) -> &'static str {
+        match self {
+            IslandKind::Sidebar => "Sessions",
+            IslandKind::Files => "Files",
+        }
+    }
+}
+
+struct IslandDrag {
+    kind: IslandKind,
+    /// Width the island had when it was picked up; the drop slot opens to this size.
+    width: f32,
+}
+
 /// Invisible grab area over an island's header; returns true on the frame a drag begins.
-fn island_grab(ui: &mut egui::Ui, id: &str) -> bool {
+fn island_grab(ui: &mut egui::Ui, id: &str, theme: &AppTheme) -> bool {
     let r = ui.available_rect_before_wrap();
-    let header = Rect::from_min_size(r.min, Vec2::new(r.width(), 50.0));
+    let header = Rect::from_min_size(r.min, Vec2::new(r.width(), 58.0));
     let resp = ui.interact(header, egui::Id::NULL.with(id), egui::Sense::drag());
+    // A small grip so it's obvious the island can be picked up.
+    let grip = Rect::from_center_size(
+        Pos2::new(r.center().x, r.top() + 5.0),
+        Vec2::new(30.0, 4.0),
+    );
+    let a = if resp.hovered() || resp.dragged() { 0.55 } else { 0.22 };
+    ui.painter().rect_filled(grip, CornerRadius::same(2), with_alpha(theme.fg_muted, a));
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
@@ -263,7 +291,9 @@ pub struct AmsTermApp {
     /// Files dropped on an SSH terminal, waiting for "upload or open?".
     pending_drop: Option<PendingDrop>,
     /// Island currently being dragged to the other side of the workspace.
-    island_drag: Option<IslandKind>,
+    island_drag: Option<IslandDrag>,
+    /// Last drawn width (incl. margins) of the sessions / files islands.
+    island_w: [f32; 2],
     /// Place the dock from settings on the next frame (startup / reset); afterwards egui remembers drags.
     dock_place: bool,
     applied_opacity: f32,
@@ -343,6 +373,7 @@ impl AmsTermApp {
             pending_delete_session: None,
             pending_drop: None,
             island_drag: None,
+            island_w: [300.0, 360.0],
             dock_place: true,
             applied_opacity: 1.0,
             clipboard: arboard::Clipboard::new().ok(),
@@ -3893,126 +3924,210 @@ impl eframe::App for AmsTermApp {
         // ====================================================================
         // 3. Sessions island (left)
         // ====================================================================
+        // Islands live at the left or right edge. Pick one up and it collapses (the terminal
+        // grows into the space); a slot opens where you hover and the island settles there.
         let mut drag_begin: Option<IslandKind> = None;
-        if self.sidebar_visible {
-            let active_sid = self.active_session_id();
-            let (panel, margin) = island_panel("ams_sidebar_drawer", settings.sidebar_side);
+        let screen = ctx.content_rect();
+        let pointer = ctx.input(|i| i.pointer.hover_pos());
+        let drag_target = match pointer {
+            Some(p) if p.x >= screen.center().x => ams_core::IslandSide::Right,
+            _ => ams_core::IslandSide::Left,
+        };
+        let dragged_kind = self.island_drag.as_ref().map(|d| d.kind);
+        let drag_w = self.island_drag.as_ref().map(|d| d.width).unwrap_or(0.0);
+        const SLIDE: f32 = 0.18;
+
+        // Drop slots, outermost on each side.
+        for side in [ams_core::IslandSide::Left, ams_core::IslandSide::Right] {
+            let want = if dragged_kind.is_some() && side == drag_target { 1.0 } else { 0.0 };
+            let g = ctx.animate_value_with_time(
+                egui::Id::NULL.with(("ams_island_slot", side as u8)),
+                want,
+                SLIDE,
+            );
+            let w = g * drag_w;
+            if w < 1.0 {
+                continue;
+            }
+            let (panel, margin) = island_panel(
+                if side == ams_core::IslandSide::Left { "ams_slot_left" } else { "ams_slot_right" },
+                side,
+            );
             panel
                 .show_separator_line(false)
+                .resizable(false)
+                .exact_size(w)
+                .frame(egui::Frame::new().fill(theme.bg_rail).inner_margin(margin))
+                .show(ui, |ui| {
+                    let r = ui.available_rect_before_wrap();
+                    ui.painter().rect_filled(r, CornerRadius::same(16), with_alpha(theme.accent, 0.10));
+                    ui.painter().rect_stroke(
+                        r.shrink(1.0),
+                        CornerRadius::same(16),
+                        Stroke::new(1.5, with_alpha(theme.accent, 0.55)),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.allocate_rect(r, egui::Sense::hover());
+                });
+        }
+
+        let order = if settings.files_outer {
+            [IslandKind::Files, IslandKind::Sidebar]
+        } else {
+            [IslandKind::Sidebar, IslandKind::Files]
+        };
+        for kind in order {
+            let (visible, side) = match kind {
+                IslandKind::Sidebar => (self.sidebar_visible, settings.sidebar_side),
+                IslandKind::Files => (self.sftp_visible, settings.sftp_side),
+            };
+            if !visible {
+                continue;
+            }
+            let f = ctx.animate_value_with_time(
+                egui::Id::NULL.with(("ams_island_open", kind.idx())),
+                if dragged_kind == Some(kind) { 0.0 } else { 1.0 },
+                SLIDE,
+            );
+            let known_w = self.island_w[kind.idx()];
+            if f < 0.999 {
+                // Collapsing (picked up) or settling (just dropped): an island-coloured slot.
+                let w = f * known_w;
+                if w >= 1.0 {
+                    let (panel, margin) = island_panel(
+                        match kind {
+                            IslandKind::Sidebar => "ams_sidebar_drawer",
+                            IslandKind::Files => "ams_sftp_island",
+                        },
+                        side,
+                    );
+                    panel
+                        .show_separator_line(false)
+                        .resizable(false)
+                        .exact_size(w)
+                        .frame(egui::Frame::new().fill(theme.bg_rail).inner_margin(margin))
+                        .show(ui, |ui| {
+                            let r = ui.available_rect_before_wrap();
+                            ui.painter().rect_filled(r, CornerRadius::same(16), theme.bg_panel);
+                            ui.allocate_rect(r, egui::Sense::hover());
+                        });
+                }
+                continue;
+            }
+            let active_sid = self.active_session_id();
+            let (id, default_w, min_w, max_w) = match kind {
+                IslandKind::Sidebar => ("ams_sidebar_drawer", settings.sidebar_width, 240.0, 440.0),
+                IslandKind::Files => ("ams_sftp_island", 360.0, 280.0, 640.0),
+            };
+            let (panel, margin) = island_panel(id, side);
+            let out = panel
+                .show_separator_line(false)
                 .resizable(true)
-                .default_size(settings.sidebar_width)
-                .min_size(240.0)
-                .max_size(440.0)
+                .default_size(default_w)
+                .min_size(min_w)
+                .max_size(max_w)
                 .frame(egui::Frame::new().fill(theme.bg_rail).inner_margin(margin))
                 .show(ui, |ui| {
                     island_frame(&theme).show(ui, |ui| {
                         ui.set_min_height(ui.available_height());
-                        if island_grab(ui, "ams_grab_sidebar") {
-                            drag_begin = Some(IslandKind::Sidebar);
+                        let grab_id = match kind {
+                            IslandKind::Sidebar => "ams_grab_sidebar",
+                            IslandKind::Files => "ams_grab_files",
+                        };
+                        if island_grab(ui, grab_id, &theme) {
+                            drag_begin = Some(kind);
                         }
-                        render_sidebar_drawer(
-                            ui,
-                            &self.atlas,
-                            &mut self.sidebar,
-                            &self.manager,
-                            &self.shells,
-                            active_sid.as_deref(),
-                            self.agent_port,
-                            &theme,
-                            &mut actions,
-                        );
+                        match kind {
+                            IslandKind::Sidebar => render_sidebar_drawer(
+                                ui,
+                                &self.atlas,
+                                &mut self.sidebar,
+                                &self.manager,
+                                &self.shells,
+                                active_sid.as_deref(),
+                                self.agent_port,
+                                &theme,
+                                &mut actions,
+                            ),
+                            IslandKind::Files => render_sftp_island(
+                                ui,
+                                &self.atlas,
+                                &mut self.sidebar,
+                                &self.manager,
+                                active_sid.as_deref(),
+                                &theme,
+                                &mut actions,
+                            ),
+                        }
                     });
                 });
+            if self.island_drag.is_none() {
+                self.island_w[kind.idx()] = out.response.rect.width();
+            }
         }
 
-        // ====================================================================
-        // 4. Files island — SFTP next to the terminal
-        // ====================================================================
-        if self.sftp_visible {
-            let active_sid = self.active_session_id();
-            let (panel, margin) = island_panel("ams_sftp_island", settings.sftp_side);
-            panel
-                .show_separator_line(false)
-                .resizable(true)
-                .default_size(360.0)
-                .min_size(280.0)
-                .max_size(640.0)
-                .frame(egui::Frame::new().fill(theme.bg_rail).inner_margin(margin))
-                .show(ui, |ui| {
-                    island_frame(&theme).show(ui, |ui| {
-                        ui.set_min_height(ui.available_height());
-                        if island_grab(ui, "ams_grab_files") {
-                            drag_begin = Some(IslandKind::Files);
-                        }
-                        render_sftp_island(
-                            ui,
-                            &self.atlas,
-                            &mut self.sidebar,
-                            &self.manager,
-                            active_sid.as_deref(),
-                            &theme,
-                            &mut actions,
-                        );
-                    });
-                });
-        }
-
-        // Dragging an island: show where it would land, drop to move it.
         if let Some(k) = drag_begin {
-            self.island_drag = Some(k);
+            self.island_drag = Some(IslandDrag { kind: k, width: self.island_w[k.idx()] });
         }
-        if let Some(kind) = self.island_drag {
-            let screen = ctx.content_rect();
-            let pointer = ctx.input(|i| i.pointer.hover_pos()).unwrap_or(screen.center());
-            let target = if pointer.x < screen.center().x {
-                ams_core::IslandSide::Left
-            } else {
-                ams_core::IslandSide::Right
-            };
+        if let Some(kind) = self.island_drag.as_ref().map(|d| d.kind) {
             ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-            let w = 380.0_f32.min(screen.width() * 0.4);
-            let (top, bottom) = (screen.top() + 52.0, screen.bottom() - 12.0);
-            let zone = match target {
-                ams_core::IslandSide::Left => Rect::from_min_max(
-                    Pos2::new(screen.left() + 8.0, top),
-                    Pos2::new(screen.left() + 8.0 + w, bottom),
-                ),
-                ams_core::IslandSide::Right => Rect::from_min_max(
-                    Pos2::new(screen.right() - 8.0 - w, top),
-                    Pos2::new(screen.right() - 8.0, bottom),
-                ),
-            };
-            let painter = ctx.layer_painter(egui::LayerId::new(
-                egui::Order::Foreground,
-                egui::Id::NULL.with("ams_island_drop_zone"),
-            ));
-            painter.rect_filled(zone, CornerRadius::same(16), with_alpha(theme.accent, 0.16));
-            painter.rect_stroke(
-                zone,
-                CornerRadius::same(16),
-                Stroke::new(2.0, with_alpha(theme.accent, 0.8)),
-                egui::StrokeKind::Inside,
-            );
-            painter.text(
-                zone.center(),
-                egui::Align2::CENTER_CENTER,
-                match kind {
-                    IslandKind::Sidebar => "Move panel here",
-                    IslandKind::Files => "Move files here",
-                },
-                FontId::proportional(14.0),
-                theme.accent,
-            );
+            // The picked-up island follows the pointer as a floating card.
+            if let Some(p) = pointer {
+                let w = drag_w.clamp(220.0, 360.0);
+                egui::Area::new(egui::Id::NULL.with("ams_island_ghost"))
+                    .order(egui::Order::Tooltip)
+                    .fixed_pos(Pos2::new(p.x - w * 0.5, p.y - 22.0))
+                    .interactable(false)
+                    .show(&ctx, |ui| {
+                        egui::Frame::new()
+                            .fill(with_alpha(theme.bg_panel, 0.92))
+                            .stroke(Stroke::new(1.5, theme.accent))
+                            .corner_radius(CornerRadius::same(16))
+                            .inner_margin(egui::Margin::symmetric(16, 14))
+                            .shadow(egui::Shadow {
+                                offset: [0, 14],
+                                blur: 34,
+                                spread: 2,
+                                color: Color32::from_black_alpha(130),
+                            })
+                            .show(ui, |ui| {
+                                ui.set_width(w - 32.0);
+                                ui.set_min_height(150.0);
+                                ui.label(
+                                    egui::RichText::new(kind.title())
+                                        .size(15.0)
+                                        .color(theme.fg_primary),
+                                );
+                                ui.add_space(10.0);
+                                for i in 0..5 {
+                                    let (r, _) = ui.allocate_exact_size(
+                                        Vec2::new((w - 32.0) * (1.0 - 0.14 * (i % 3) as f32), 8.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        r,
+                                        CornerRadius::same(4),
+                                        with_alpha(theme.fg_muted, 0.22),
+                                    );
+                                    ui.add_space(8.0);
+                                }
+                            });
+                    });
+            }
             let cancelled = ctx.input(|i| i.key_pressed(egui::Key::Escape));
             let released = ctx.input(|i| !i.pointer.any_down());
-            if cancelled {
+            if cancelled || released {
                 self.island_drag = None;
-            } else if released {
-                self.island_drag = None;
-                self.manager.update_settings(|s| match kind {
-                    IslandKind::Sidebar => s.sidebar_side = target,
-                    IslandKind::Files => s.sftp_side = target,
-                });
+                if !cancelled {
+                    // Land at the chosen edge, outermost; the island grows into place.
+                    self.manager.update_settings(|s| {
+                        match kind {
+                            IslandKind::Sidebar => s.sidebar_side = drag_target,
+                            IslandKind::Files => s.sftp_side = drag_target,
+                        }
+                        s.files_outer = kind == IslandKind::Files;
+                    });
+                }
             }
             ctx.request_repaint();
         }

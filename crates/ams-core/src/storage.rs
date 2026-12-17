@@ -505,6 +505,8 @@ pub struct AppSettings {
     /// Where the user dragged the dock: bottom-centre as a fraction of the window. `None` = default.
     pub dock_pos: Option<[f32; 2]>,
     pub sftp_side: IslandSide,
+    /// When both islands share a side, the files browser sits on the outer edge.
+    pub files_outer: bool,
     /// Tabs open when the app last closed (written on exit).
     pub workspace: Vec<WorkspaceEntry>,
     pub workspace_active: usize,
@@ -559,6 +561,7 @@ impl Default for AppSettings {
             dock_opacity: 0.94,
             dock_pos: None,
             sftp_side: IslandSide::Right,
+            files_outer: false,
             workspace: Vec::new(),
             workspace_active: 0,
             workspace_files: Vec::new(),
