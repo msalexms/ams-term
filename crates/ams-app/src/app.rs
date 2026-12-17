@@ -75,6 +75,12 @@ pub enum BgMessage {
         message: String,
     },
     /// A whole-file search found `sel` (byte range inside `bytes`, the window around it).
+    /// Exact first-line number of the window starting at byte `at`.
+    EditorLineBase {
+        doc_id: u64,
+        at: u64,
+        base: u64,
+    },
     EditorFound {
         doc_id: u64,
         bytes: Vec<u8>,
@@ -908,6 +914,10 @@ impl AmsTermApp {
                     }
                     if let Some(total) = tail_of {
                         self.editor.mark_tail(&sid, &path, total, win_start);
+                        let id = self.editor.docs.iter().find(|d| d.session_id == sid && d.path == path).map(|d| d.id);
+                        if let (Some(id), Some(c)) = (id, self.egui_ctx.clone()) {
+                            self.editor_ensure_line_base(id, &c);
+                        }
                     }
                 }
                 BgMessage::TransferFinished(id) => {
@@ -932,12 +942,21 @@ impl AmsTermApp {
                         d.poll_inflight = false;
                     }
                 }
+                BgMessage::EditorLineBase { doc_id, at, base } => {
+                    self.editor.set_line_base(doc_id, at, base);
+                    if let Some(c) = self.egui_ctx.clone() {
+                        self.editor_ensure_line_base(doc_id, &c);
+                    }
+                }
                 BgMessage::EditorFound { doc_id, bytes, stamp, tail_of, win_start, sel } => {
                     self.editor.find.message = None;
                     let dirty = self.editor.doc_mut(doc_id).is_none_or(|d| d.dirty);
                     if !dirty {
                         self.editor.reload(doc_id, bytes.clone(), stamp, tail_of, win_start, false);
                         self.editor.select_bytes(doc_id, &bytes, sel.0, sel.1);
+                        if let Some(c) = self.egui_ctx.clone() {
+                            self.editor_ensure_line_base(doc_id, &c);
+                        }
                         if let Some(d) = self.editor.doc_mut(doc_id) {
                             d.follow = false;
                         }
@@ -950,6 +969,9 @@ impl AmsTermApp {
                             d.conflict = Some("changed outside the editor while you have unsaved edits".into());
                         } else {
                             self.editor.reload(doc_id, bytes, stamp, tail_of, win_start, to_end);
+                            if let Some(c) = self.egui_ctx.clone() {
+                                self.editor_ensure_line_base(doc_id, &c);
+                            }
                         }
                     }
                 }
@@ -1122,7 +1144,11 @@ impl AmsTermApp {
                                 ui.painter().rect_filled(fill, CornerRadius::same(3), theme.accent);
                             } else {
                                 // Indeterminate: a block sliding across the track.
-                                let t01 = (ui.input(|i| i.time) * 0.9).fract() as f32;
+                                // Eased back-and-forth sweep, repainted every frame so it glides.
+                                let phase = ui.input(|i| i.time) as f32 * 1.6;
+                                let t01 = 0.5 - 0.5 * phase.cos();
+                                let t01 = t01 * t01 * (3.0 - 2.0 * t01);
+                                ui.ctx().request_repaint_after(Duration::from_millis(16));
                                 let w = rect.width() * 0.28;
                                 let x = rect.left() + (rect.width() - w) * t01;
                                 let block = Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(w, bar_h));
@@ -1532,6 +1558,53 @@ impl AmsTermApp {
                 }
             }
             let _ = tx.send(BgMessage::TransferFinished(tid));
+            ctx2.request_repaint();
+        });
+    }
+
+    /// A window opened in the middle of a huge file only has an estimated line number. Count the
+    /// newlines before it in the background (from the nearest known point) to make it exact.
+    fn editor_ensure_line_base(&mut self, doc_id: u64, ctx: &egui::Context) {
+        let Some(d) = self.editor.doc_mut(doc_id) else { return };
+        if d.tail_of.is_none() || d.line_exact {
+            return;
+        }
+        let (start, (from, line)) = (d.win_start, d.nearest_mark(d.win_start));
+        let (sid, path) = (d.session_id.clone(), d.path.clone());
+        let sftp = if sid.is_empty() {
+            None
+        } else {
+            match self.manager.get_session(&sid).and_then(|s| s.sftp()) {
+                Some(f) => Some(f),
+                None => return,
+            }
+        };
+        let tx = self.bg_tx.clone();
+        let ctx2 = ctx.clone();
+        self.runtime.spawn(async move {
+            let mut count = 0u64;
+            let mut at = from;
+            while at < start {
+                let len = ((start - at) as usize).min(crate::filesearch::CHUNK as usize);
+                let chunk = match &sftp {
+                    Some(f) => f.read_range(&path, at, len, None).await.ok(),
+                    None => {
+                        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+                        async {
+                            let mut file = tokio::fs::File::open(&path).await.ok()?;
+                            file.seek(std::io::SeekFrom::Start(at)).await.ok()?;
+                            let mut buf = Vec::new();
+                            file.take(len as u64).read_to_end(&mut buf).await.ok()?;
+                            Some(buf)
+                        }
+                        .await
+                    }
+                };
+                let Some(chunk) = chunk.filter(|c| !c.is_empty()) else { return };
+                count += memchr::memchr_iter(b'\n', &chunk).count() as u64;
+                at += chunk.len() as u64;
+            }
+            let _ = tx.send(BgMessage::EditorLineBase { doc_id, at: start, base: line + count });
             ctx2.request_repaint();
         });
     }

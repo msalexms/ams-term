@@ -1983,6 +1983,8 @@ fn settings_section_body(
         }
         SettingsTab::Terminal => {
             section_heading(ui, "Cursor", theme);
+            cursor_preview(ui, settings.cursor_style, settings.cursor_smooth, theme);
+            ui.add_space(6.0);
             let cur = match settings.cursor_style {
                 ams_core::CursorStyle::Bar => 0,
                 ams_core::CursorStyle::Block => 1,
@@ -2649,29 +2651,99 @@ fn settings_toggle_row(
     } else {
         track.left() + 11.0
     };
-    painter.circle_filled(
-        Pos2::new(knob_x, track.center().y),
-        8.0,
-        Color32::WHITE,
-    );
+    // The knob must stand out from the track in either state, whatever the accent colour is.
+    let lum = |c: Color32| 0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32;
+    let knob = if value {
+        if lum(theme.accent) > 140.0 { Color32::from_rgb(24, 24, 28) } else { Color32::WHITE }
+    } else {
+        theme.fg_muted
+    };
+    painter.circle_filled(Pos2::new(knob_x, track.center().y), 8.0, knob);
     response
         .on_hover_cursor(CursorIcon::PointingHand)
         .clicked()
         .then_some(!value)
 }
 
+/// A live sample of the terminal cursor: types a command in a loop so you can see the shape,
+/// the glide while typing and the blink at rest exactly as the terminal will draw them.
+fn cursor_preview(ui: &mut Ui, style: ams_core::CursorStyle, smooth: bool, theme: &AppTheme) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 66.0), Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, CornerRadius::same(10), theme.bg_terminal);
+    painter.rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, theme.border), StrokeKind::Inside);
+    let font = FontId::monospace(14.0);
+    let (cell_w, cell_h) = ui.ctx().fonts_mut(|f| (f.glyph_width(&font, '0'), f.row_height(&font)));
+    let prompt = "user@host:~$ ";
+    let phrase = "ls -la /var/log";
+    let t = ui.input(|i| i.time) as f32;
+    let cycle = 7.0;
+    let ph = t % cycle;
+    let typed = ((ph / 0.14) as usize).min(phrase.chars().count());
+    let since_move = if typed >= phrase.chars().count() { ph - phrase.chars().count() as f32 * 0.14 } else { (ph % 0.14).min(0.1) };
+    let origin = Pos2::new(rect.left() + 14.0, rect.center().y - cell_h * 0.5);
+    let text: String = format!("{prompt}{}", phrase.chars().take(typed).collect::<String>());
+    painter.text(origin, Align2::LEFT_TOP, &text, font.clone(), theme.term_fg);
+    let target = Pos2::new(origin.x + text.chars().count() as f32 * cell_w, origin.y);
+    // Glide (smooth) or jump (classic).
+    let id = egui::Id::NULL.with("ams_cursor_preview_pos");
+    let prev: Pos2 = ui.data(|d| d.get_temp(id)).unwrap_or(target);
+    let dt = ui.input(|i| i.stable_dt).min(0.05);
+    let pos = if smooth {
+        let k = 1.0 - (-dt / 0.022).exp();
+        let p = prev + (target - prev) * k;
+        if (target - p).length() < 0.3 { target } else { p }
+    } else {
+        target
+    };
+    ui.data_mut(|d| d.insert_temp(id, pos));
+    let open = if smooth {
+        if since_move > 0.6 {
+            let phase = ((since_move - 0.6) / 1.1).fract();
+            let wave = 0.5 + 0.5 * (phase * std::f32::consts::TAU).cos();
+            wave * wave * (3.0 - 2.0 * wave)
+        } else {
+            1.0
+        }
+    } else if (since_move / 0.53) as i32 % 2 == 0 || since_move < 0.4 {
+        1.0
+    } else {
+        0.0
+    };
+    let col = theme.cursor_bg;
+    match style {
+        ams_core::CursorStyle::Bar => {
+            let h = cell_h * open.max(0.001);
+            let r = Rect::from_min_size(Pos2::new(pos.x, pos.y + (cell_h - h) * 0.5), Vec2::new(2.2, h));
+            painter.rect_filled(r, CornerRadius::same(2), col);
+        }
+        ams_core::CursorStyle::Underline => {
+            let w = cell_w * open.max(0.001);
+            let r = Rect::from_min_size(Pos2::new(pos.x + (cell_w - w) * 0.5, pos.y + cell_h - 2.0), Vec2::new(w, 2.0));
+            painter.rect_filled(r, CornerRadius::ZERO, col);
+        }
+        ams_core::CursorStyle::Block => {
+            let r = Rect::from_min_size(pos, Vec2::new(cell_w, cell_h)).scale_from_center(open.sqrt().max(0.001));
+            painter.rect_filled(r, CornerRadius::same(3), col);
+        }
+    }
+    painter.text(
+        Pos2::new(rect.right() - 10.0, rect.bottom() - 6.0),
+        Align2::RIGHT_BOTTOM,
+        if smooth { "Smooth" } else { "Classic" },
+        FontId::proportional(10.0),
+        theme.fg_muted,
+    );
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+}
+
 fn section_heading(ui: &mut Ui, title: &str, theme: &AppTheme) {
-    ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(3.0, 12.0), Sense::hover());
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(8), theme.accent);
-        ui.label(
-            RichText::new(title)
-                .size(12.5)
-                .strong()
-                .color(theme.fg_primary),
-        );
-    });
+    ui.label(
+        RichText::new(title)
+            .size(12.5)
+            .strong()
+            .color(theme.fg_primary),
+    );
 }
 
 fn paint_selectable_card_chrome(

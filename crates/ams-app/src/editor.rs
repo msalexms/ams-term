@@ -56,6 +56,12 @@ pub struct EditorDoc {
     pub tail_of: Option<u64>,
     /// Where the loaded window starts inside a huge file.
     pub win_start: u64,
+    /// Number of the first line of the loaded window within the whole file (1-based).
+    pub line_base: u64,
+    /// `false` while `line_base` is only an estimate; the exact count is being worked out.
+    pub line_exact: bool,
+    /// Known `(byte offset, line number)` pairs at line starts, to count from instead of from 0.
+    pub line_marks: Vec<(u64, u64)>,
     pub poll_inflight: bool,
     pub last_poll: Option<std::time::Instant>,
     hl: Option<HlCache>,
@@ -66,6 +72,59 @@ pub struct EditorDoc {
     pending_sel: Option<(usize, usize)>,
     scroll_to_sel: bool,
     want_focus: bool,
+}
+
+impl EditorDoc {
+    fn newlines(&self) -> u64 {
+        self.content.bytes().filter(|b| *b == b'\n').count() as u64
+    }
+
+    /// Works out the first line number of the window that was just loaded. `old` is the window it
+    /// replaced: `(start, end, first line, newlines, exact)`. Windows tile the file exactly, so
+    /// moving to the next/previous one keeps the count exact without reading anything.
+    fn rebase(&mut self, old: Option<(u64, u64, u64, u64, bool)>) {
+        let nl = self.newlines();
+        let (start, end) = (self.win_start, self.win_start + self.size_bytes as u64);
+        let known = if start == 0 {
+            Some(1)
+        } else if let Some((os, oe, ob, onl, true)) = old {
+            if start == os {
+                Some(ob)
+            } else if start == oe {
+                Some(ob + onl)
+            } else if end == os {
+                ob.checked_sub(nl).filter(|b| *b >= 1)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+        .or_else(|| self.line_marks.iter().find(|(o, _)| *o == start).map(|(_, l)| *l));
+        match known {
+            Some(b) => {
+                self.line_base = b;
+                self.line_exact = true;
+                self.line_marks.retain(|(o, _)| *o != start && *o != end);
+                self.line_marks.push((start, b));
+                self.line_marks.push((end, b + nl));
+                if self.line_marks.len() > 96 {
+                    self.line_marks.remove(1);
+                }
+            }
+            None => {
+                // Estimate from the average line length so the gutter is roughly right at once.
+                let avg = (self.size_bytes as u64 / (nl + 1)).max(1);
+                self.line_base = 1 + start / avg;
+                self.line_exact = false;
+            }
+        }
+    }
+
+    /// Nearest known `(offset, line)` at or before `start`, to count newlines forward from.
+    pub fn nearest_mark(&self, start: u64) -> (u64, u64) {
+        self.line_marks.iter().filter(|(o, _)| *o <= start).max_by_key(|(o, _)| *o).copied().unwrap_or((0, 1))
+    }
 }
 
 #[derive(Default)]
@@ -199,6 +258,9 @@ impl EditorState {
             follow: false,
             tail_of: None,
             win_start: 0,
+            line_base: 1,
+            line_exact: true,
+            line_marks: vec![(0, 1)],
             poll_inflight: false,
             last_poll: None,
             hl: None,
@@ -240,6 +302,7 @@ impl EditorState {
         {
             d.tail_of = Some(total);
             d.win_start = win_start;
+            d.rebase(None);
             // Editable unless the window holds bytes that are not text (saving would damage them).
             d.read_only = d.content.contains('\u{FFFD}');
             let end = d.content.len();
@@ -259,6 +322,7 @@ impl EditorState {
     ) {
         let Some(d) = self.doc_mut(id) else { return };
         let moved = tail_of.is_some() && d.win_start != win_start;
+        let old = (d.win_start, d.win_start + d.size_bytes as u64, d.line_base, d.newlines(), d.line_exact);
         d.tail_of = tail_of;
         d.win_start = win_start;
         let mut text = String::from_utf8_lossy(&bytes).into_owned();
@@ -279,6 +343,12 @@ impl EditorState {
         d.stamp = stamp;
         d.hl = None;
         d.syn = None;
+        if tail_of.is_some() {
+            d.rebase(Some(old));
+        } else {
+            d.line_base = 1;
+            d.line_exact = true;
+        }
         if to_end {
             let end = d.content.len();
             d.pending_sel = Some((end, end));
@@ -311,6 +381,17 @@ impl EditorState {
         }
     }
 
+    /// The background count finished: line `base` starts at byte `at`.
+    pub fn set_line_base(&mut self, id: u64, at: u64, base: u64) {
+        let Some(d) = self.doc_mut(id) else { return };
+        d.line_marks.retain(|(o, _)| *o != at);
+        d.line_marks.push((at, base));
+        if d.win_start == at && d.tail_of.is_some() {
+            d.line_base = base;
+            d.line_exact = true;
+        }
+    }
+
     pub fn mark_saved(
         &mut self,
         id: u64,
@@ -322,6 +403,13 @@ impl EditorState {
             if let Some((len, total)) = window {
                 d.size_bytes = len as usize;
                 d.tail_of = Some(total);
+                // Lines may have been added or removed: marks past this window are stale.
+                let start = d.win_start;
+                d.line_marks.retain(|(o, _)| *o <= start);
+                if d.line_exact {
+                    let (b, nl) = (d.line_base, d.newlines());
+                    d.line_marks.push((start + len, b + nl));
+                }
             }
             if stamp.is_some() {
                 d.stamp = stamp;
@@ -1243,7 +1331,9 @@ pub fn render_editor(
             }
         }
     };
-    let digits = line_count.to_string().len().max(3);
+    let line_off = (ed.docs[ed.active].line_base.max(1) - 1) as usize;
+    let line_exact = ed.docs[ed.active].line_exact;
+    let digits = (line_count + line_off).to_string().len().max(3);
     let gutter_w = if settings.editor_line_numbers { digits as f32 * cell_w + 26.0 } else { 10.0 };
 
     let (focused_edit, dirty_now);
@@ -1457,9 +1547,9 @@ pub fn render_editor(
                             gp.text(
                                 Pos2::new(origin.x + gutter_w - 12.0, y + 6.0 + 0.0),
                                 egui::Align2::RIGHT_TOP,
-                                ln.to_string(),
+                                (ln + line_off).to_string(),
                                 FontId::monospace(font_size - 1.5),
-                                if ln == cur_ln { theme.fg_primary } else { alpha(theme.term_muted, 0.75) },
+                                if ln == cur_ln { theme.fg_primary } else { alpha(theme.term_muted, if line_exact { 0.75 } else { 0.45 }) },
                             );
                         }
                         gp.line_segment(
@@ -1702,7 +1792,8 @@ pub fn render_editor(
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let (ln, col, sel) = focused_edit;
-            let mut t = format!("Ln {ln}, Col {col}");
+            let (off, exact) = { let d = &ed.docs[ed.active]; (d.line_base.max(1) as usize - 1, d.line_exact) };
+            let mut t = format!("Ln {}{}, Col {col}", if exact { "" } else { "~" }, ln + off);
             if sel > 0 {
                 t.push_str(&format!("  ·  {sel} selected"));
             }
@@ -1948,6 +2039,31 @@ mod tests {
         });
         let at = seek.expect("clicking the file map must ask to seek");
         assert!(at > 20_000_000 && at < 80_000_000, "jump target {at} should be mid-file");
+    }
+
+    #[test]
+    fn line_numbers_follow_the_window_through_the_file() {
+        let mut ed = EditorState::default();
+        let win = |n: usize| "line\n".repeat(n).into_bytes(); // 5 bytes per line
+        ed.open_remote("s".into(), ("srv".into(), "u@h".into()), "/l".into(), "l".into(), win(100), None);
+        let id = ed.docs[0].id;
+        ed.mark_tail("s", "/l", 1_000_000, 0);
+        assert_eq!((ed.docs[0].line_base, ed.docs[0].line_exact), (1, true));
+        // Next window starts where this one ended: its first line is 101, exactly.
+        ed.reload(id, win(100), None, Some(1_000_000), 500, false);
+        assert_eq!((ed.docs[0].line_base, ed.docs[0].line_exact), (101, true));
+        // And going back restores the original numbering.
+        ed.reload(id, win(100), None, Some(1_000_000), 0, false);
+        assert_eq!(ed.docs[0].line_base, 1);
+        // A far jump is only estimated until the background count reports in.
+        ed.reload(id, win(100), None, Some(1_000_000), 50_000, false);
+        assert!(!ed.docs[0].line_exact && ed.docs[0].line_base > 1);
+        ed.set_line_base(id, 50_000, 10_001);
+        assert_eq!((ed.docs[0].line_base, ed.docs[0].line_exact), (10_001, true));
+        // The count is remembered: coming back later needs no new reading.
+        ed.reload(id, win(100), None, Some(1_000_000), 0, false);
+        ed.reload(id, win(100), None, Some(1_000_000), 50_000, false);
+        assert_eq!((ed.docs[0].line_base, ed.docs[0].line_exact), (10_001, true));
     }
 
     #[test]
