@@ -3500,9 +3500,8 @@ impl eframe::App for AmsTermApp {
         }
         let active_icon_pack = self.icon_override.unwrap_or(settings.icon_pack);
         self.atlas.ensure_loaded_pack(&ctx, active_icon_pack);
-        if self.settings_modal.open {
-            self.atlas.ensure_previews_loaded(&ctx);
-        }
+        // Also needed by the icon-style menu in the status bar; loaded once, then free.
+        self.atlas.ensure_previews_loaded(&ctx);
         let active_theme_name = self.theme_override.unwrap_or(settings.theme);
         if self.last_theme != Some(active_theme_name) {
             let t = AppTheme::from_name(active_theme_name);
@@ -4502,14 +4501,7 @@ impl eframe::App for AmsTermApp {
                                     );
                                     for pack in IconPack::ALL {
                                         let is_pack = active_icon_pack == pack;
-                                        if menu_check_item(
-                                            ui,
-                                            &self.atlas,
-                                            PixelIcon::Logo,
-                                            pack.label(),
-                                            is_pack,
-                                            &theme,
-                                        ) {
+                                        if menu_pack_item(ui, &self.atlas, pack, is_pack, &theme) {
                                             actions.push(AppAction::SwitchIconPack(pack));
                                             ui.close();
                                         }
@@ -5735,6 +5727,48 @@ fn menu_item(
     theme: &AppTheme,
 ) -> bool {
     menu_item_ext(ui, atlas, icon, label, shortcut, false, theme)
+}
+
+/// A row of the icon-style menu: the pack's name plus a sample of its own icons, so you can
+/// compare the styles without applying them.
+fn menu_pack_item(
+    ui: &mut egui::Ui,
+    atlas: &PixelIconAtlas,
+    pack: IconPack,
+    checked: bool,
+    theme: &AppTheme,
+) -> bool {
+    let width = ui.available_width().max(260.0);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 34.0), egui::Sense::click());
+    let painter = ui.painter();
+    if response.hovered() {
+        painter.rect_filled(rect, CornerRadius::same(7), theme.bg_hover);
+    }
+    painter.text(
+        Pos2::new(rect.left() + 12.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        pack.label(),
+        FontId::proportional(12.5),
+        if checked { theme.accent } else { theme.fg_primary },
+    );
+    let n = PixelIconAtlas::PREVIEW_ICONS.len() as f32;
+    let strip_w = n * 22.0;
+    let mut x = rect.right() - 30.0 - strip_w;
+    for &icon in &PixelIconAtlas::PREVIEW_ICONS {
+        let r = Rect::from_min_size(Pos2::new(x, rect.center().y - 8.0), Vec2::splat(16.0));
+        atlas.paint_preview(painter, pack, icon, r);
+        x += 22.0;
+    }
+    if checked {
+        painter.text(
+            Pos2::new(rect.right() - 10.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            "✓",
+            FontId::proportional(12.0),
+            theme.accent,
+        );
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
 fn menu_check_item(
