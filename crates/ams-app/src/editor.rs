@@ -72,7 +72,9 @@ pub struct EditorDoc {
     scroll_to_sel: bool,
     want_focus: bool,
     /// Scroll position the big map asked for; applied to the scroll area next frame.
-    pending_scroll_y: Option<f32>,
+    pub pending_scroll_y: Option<f32>,
+    /// Scroll offset seen last frame, remembered when the file is closed.
+    pub last_scroll_y: f32,
     /// Miniature of the loaded text for the big map: (content hash, rows, per-row width/flag).
     mini: Option<(u64, usize, Vec<(f32, u8)>)>,
 }
@@ -276,6 +278,7 @@ impl EditorState {
             scroll_to_sel: false,
             want_focus: true,
             pending_scroll_y: None,
+            last_scroll_y: 0.0,
             mini: None,
         };
         self.docs.push(doc);
@@ -312,6 +315,11 @@ impl EditorState {
             d.read_only = true;
             d.size_bytes = n;
         }
+    }
+
+    /// Key under which a file's last position is remembered; `None` for files that aren't real ones.
+    pub fn position_key(d: &EditorDoc) -> Option<String> {
+        (!d.path.starts_with("filter://")).then(|| format!("{}|{}", d.origin_detail, d.path))
     }
 
     pub fn close_doc(&mut self, id: u64) {
@@ -1659,6 +1667,7 @@ pub fn render_editor(
                     }
                 });
             });
+            doc.last_scroll_y = scroll_out.state.clamped_offset().y;
             // Big files: keep scrolling past the edge of the window to load the next/previous one.
             if let Some(total) = doc.tail_of {
                 let off = scroll_out.state.clamped_offset().y;

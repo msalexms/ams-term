@@ -544,6 +544,9 @@ pub struct AppSettings {
     /// Bookmarked remote folders per server (`user@host:port` → paths).
     #[serde(default)]
     pub sftp_bookmarks: std::collections::BTreeMap<String, Vec<String>>,
+    /// Where each file was left (`origin|path` → window start, scroll in pixels), to reopen it there.
+    #[serde(default)]
+    pub editor_positions: std::collections::BTreeMap<String, (u64, f32)>,
 }
 
 fn default_editor_font_size() -> f32 {
@@ -634,6 +637,7 @@ impl Default for AppSettings {
             workspace_files: Vec::new(),
             keybindings: Default::default(),
             sftp_bookmarks: Default::default(),
+            editor_positions: Default::default(),
         }
     }
 }

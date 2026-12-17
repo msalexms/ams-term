@@ -950,6 +950,7 @@ impl AmsTermApp {
                     self.sidebar.sftp.loading = false;
                     let origin = self.session_origin(&session_id);
                     let (sid, path) = (session_id.clone(), remote_path.clone());
+                    let before = self.editor.docs.len();
                     if let Some(note) = self.editor.open_remote(
                         session_id,
                         origin,
@@ -966,6 +967,11 @@ impl AmsTermApp {
                         if let (Some(id), Some(c)) = (id, self.egui_ctx.clone()) {
                             self.editor_ensure_line_base(id, &c);
                         }
+                    }
+                    if self.editor.docs.len() > before
+                        && let Some(id) = self.editor.docs.last().map(|d| d.id)
+                    {
+                        self.restore_position(id);
                     }
                 }
                 BgMessage::TransferFinished(id) => {
@@ -2081,6 +2087,37 @@ impl AmsTermApp {
         }
     }
 
+    /// Remembers where a file was left so that opening it again lands there.
+    fn remember_position(&mut self, doc_id: u64) {
+        let Some(d) = self.editor.docs.iter().find(|d| d.id == doc_id) else { return };
+        let Some(key) = EditorState::position_key(d) else { return };
+        let pos = (if d.tail_of.is_some() { d.win_start } else { 0 }, d.last_scroll_y);
+        self.manager.update_settings(|s| {
+            if s.editor_positions.len() > 300 {
+                s.editor_positions.clear();
+            }
+            s.editor_positions.insert(key, pos);
+        });
+    }
+
+    /// Puts a just-opened file back where it was left.
+    fn restore_position(&mut self, doc_id: u64) {
+        let Some(d) = self.editor.docs.iter().find(|d| d.id == doc_id) else { return };
+        let Some(key) = EditorState::position_key(d) else { return };
+        let Some((win, y)) = self.manager.settings().editor_positions.get(&key).copied() else { return };
+        let windowed = d.tail_of.is_some();
+        if windowed {
+            if win > 0
+                && win != d.win_start
+                && let Some(c) = self.egui_ctx.clone()
+            {
+                self.editor_move_window(doc_id, WindowMove::Seek(win), &c);
+            }
+        } else if let Some(d) = self.editor.doc_mut(doc_id) {
+            d.pending_scroll_y = Some(y);
+        }
+    }
+
     fn open_local_path(&mut self, path: &str) {
         let p = std::path::Path::new(path);
         let name = p
@@ -2099,6 +2136,7 @@ impl AmsTermApp {
             }
             _ => {}
         }
+        let before = self.editor.docs.len();
         match std::fs::read(p) {
             Ok(bytes) => {
                 if bytes.iter().take(8192).any(|b| *b == 0) {
@@ -2115,6 +2153,11 @@ impl AmsTermApp {
                     local_stamp,
                 ) {
                     self.set_toast(note);
+                }
+                if self.editor.docs.len() > before
+                    && let Some(id) = self.editor.docs.last().map(|d| d.id)
+                {
+                    self.restore_position(id);
                 }
             }
             Err(e) => self.set_error_toast(format!("Cannot open {name}: {e}")),
@@ -2641,6 +2684,7 @@ impl AmsTermApp {
                         if self.editor.docs.iter().any(|d| d.id == id && d.dirty) {
                             kept_dirty += 1;
                         } else {
+                            self.remember_position(id);
                             self.editor.close_doc(id);
                         }
                     }
@@ -2673,6 +2717,7 @@ impl AmsTermApp {
                 }
                 AppAction::EditorClose(doc_id) => {
                     self.editor_close_after_save.remove(&doc_id);
+                    self.remember_position(doc_id);
                     self.editor.close_doc(doc_id);
                 }
                 AppAction::EditorCloseAfterSave(doc_id) => {
