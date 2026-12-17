@@ -199,6 +199,7 @@ async fn fetch_for_editor(
 enum IslandKind {
     Sidebar,
     Files,
+    Editor,
 }
 
 impl IslandKind {
@@ -206,12 +207,29 @@ impl IslandKind {
         match self {
             IslandKind::Sidebar => 0,
             IslandKind::Files => 1,
+            IslandKind::Editor => 2,
         }
     }
     fn title(self) -> &'static str {
         match self {
             IslandKind::Sidebar => "Sessions",
             IslandKind::Files => "Files",
+            IslandKind::Editor => "Editor",
+        }
+    }
+    fn pane(self) -> ams_core::LayoutPane {
+        match self {
+            IslandKind::Sidebar => ams_core::LayoutPane::Sessions,
+            IslandKind::Files => ams_core::LayoutPane::Files,
+            IslandKind::Editor => ams_core::LayoutPane::Editor,
+        }
+    }
+    fn of_pane(p: ams_core::LayoutPane) -> Option<Self> {
+        match p {
+            ams_core::LayoutPane::Sessions => Some(IslandKind::Sidebar),
+            ams_core::LayoutPane::Files => Some(IslandKind::Files),
+            ams_core::LayoutPane::Editor => Some(IslandKind::Editor),
+            ams_core::LayoutPane::Terminal => None,
         }
     }
 }
@@ -222,35 +240,26 @@ struct IslandDrag {
     width: f32,
 }
 
-/// Invisible grab area over an island's header; returns true on the frame a drag begins.
-fn island_grab(ui: &mut egui::Ui, id: &str, theme: &AppTheme) -> bool {
+/// Invisible grab areas on an island: the strip along its top edge (always free of widgets) and
+/// the header. Returns true on the frame a drag begins.
+fn island_grab(ui: &mut egui::Ui, outer: Rect, id: &str, theme: &AppTheme) -> bool {
     let r = ui.available_rect_before_wrap();
     let header = Rect::from_min_size(r.min, Vec2::new(r.width(), 58.0));
     let resp = ui.interact(header, egui::Id::NULL.with(id), egui::Sense::drag());
+    let strip = Rect::from_min_size(outer.min, Vec2::new(outer.width(), 16.0));
+    let strip_resp = ui.interact(strip, egui::Id::NULL.with((id, "strip")), egui::Sense::drag());
     // A small grip so it's obvious the island can be picked up.
     let grip = Rect::from_center_size(
         Pos2::new(r.center().x, r.top() + 5.0),
         Vec2::new(30.0, 4.0),
     );
-    let a = if resp.hovered() || resp.dragged() { 0.55 } else { 0.22 };
+    let hot = resp.hovered() || resp.dragged() || strip_resp.hovered() || strip_resp.dragged();
+    let a = if hot { 0.55 } else { 0.22 };
     ui.painter().rect_filled(grip, CornerRadius::same(2), with_alpha(theme.fg_muted, a));
-    if resp.hovered() {
+    if strip_resp.hovered() || resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
-    resp.drag_started()
-}
-
-fn island_panel(id: &'static str, side: ams_core::IslandSide) -> (egui::Panel, egui::Margin) {
-    match side {
-        ams_core::IslandSide::Left => (
-            egui::Panel::left(id),
-            egui::Margin { left: 10, right: 2, top: 0, bottom: 0 },
-        ),
-        ams_core::IslandSide::Right => (
-            egui::Panel::right(id),
-            egui::Margin { left: 2, right: 10, top: 0, bottom: 0 },
-        ),
-    }
+    resp.drag_started() || strip_resp.drag_started()
 }
 
 thread_local! {
@@ -347,7 +356,9 @@ pub struct AmsTermApp {
     /// Island currently being dragged to the other side of the workspace.
     island_drag: Option<IslandDrag>,
     /// Last drawn width (incl. margins) of the sessions / files islands.
-    island_w: [f32; 2],
+    island_w: [f32; 3],
+    /// Where each settled column was last frame; used to pick the drop slot.
+    col_rects: Vec<(ams_core::LayoutPane, Rect)>,
     /// Place the dock from settings on the next frame (startup / reset); afterwards egui remembers drags.
     dock_place: bool,
     dock_last_screen: Vec2,
@@ -428,7 +439,8 @@ impl AmsTermApp {
             pending_delete_session: None,
             pending_drop: None,
             island_drag: None,
-            island_w: [300.0, 360.0],
+            island_w: [300.0, 360.0, 520.0],
+            col_rects: Vec::new(),
             dock_place: true,
             dock_last_screen: Vec2::ZERO,
             applied_glass: None,
@@ -1111,6 +1123,312 @@ impl AmsTermApp {
     }
 
     /// Saves a document; unless `force`, refuses (with a banner) if the file changed since we read it.
+    /// Lays out the workspace columns in the user's order and draws the islands, drop slots and
+    /// dividers. Returns the terminal column and (in side-by-side mode) the editor column.
+    fn layout_columns(
+        &mut self,
+        ui: &mut egui::Ui,
+        body: Rect,
+        theme: &AppTheme,
+        settings: &ams_core::AppSettings,
+        split_mode: bool,
+        actions: &mut Vec<AppAction>,
+    ) -> (Rect, Option<Rect>) {
+        use crate::columns::{GAP, SegIn, place};
+        use ams_core::LayoutPane as P;
+        enum Seg {
+            Slot,
+            Collapse,
+            Pane(P),
+        }
+        const SLIDE: f32 = 0.18;
+        let ctx = ui.ctx().clone();
+        let pointer = ctx.input(|i| i.pointer.hover_pos());
+        let order = settings.pane_order();
+        let dragged = self.island_drag.as_ref().map(|d| d.kind);
+        let dragged_pane = dragged.map(IslandKind::pane);
+        let drag_w = self.island_drag.as_ref().map(|d| d.width).unwrap_or(0.0);
+        let (sessions_on, files_on) = (self.sidebar_visible, self.sftp_visible);
+        let is_present = |p: P| match p {
+            P::Sessions => sessions_on,
+            P::Files => files_on,
+            P::Terminal => true,
+            P::Editor => split_mode,
+        };
+        let disp: Vec<P> = order
+            .iter()
+            .copied()
+            .filter(|p| is_present(*p) && Some(*p) != dragged_pane)
+            .collect();
+        // Where would a dropped column land? Count the columns whose centre is left of the pointer.
+        let target_gap = match (dragged, pointer) {
+            (Some(_), Some(ptr)) => disp
+                .iter()
+                .filter(|p| {
+                    self.col_rects
+                        .iter()
+                        .find(|(q, _)| q == *p)
+                        .is_some_and(|(_, r)| r.center().x < ptr.x)
+                })
+                .count(),
+            _ => 0,
+        };
+        // How "open" each pickable column is: 0 while held, growing back to 1 once dropped.
+        let open = |kind: IslandKind| {
+            ctx.animate_value_with_time(
+                egui::Id::NULL.with(("ams_col_open", kind.idx())),
+                if dragged == Some(kind) { 0.0 } else { 1.0 },
+                SLIDE,
+            )
+        };
+        let ratio = self.editor_split_ratio.clamp(0.2, 0.8);
+        let mut items: Vec<(Seg, P, f32, SegIn)> = Vec::new();
+        let slot = |k: usize| {
+            let g = ctx.animate_value_with_time(
+                egui::Id::NULL.with(("ams_col_slot", k)),
+                if dragged.is_some() && k == target_gap { 1.0 } else { 0.0 },
+                SLIDE,
+            );
+            (g * drag_w >= 1.0)
+                .then_some((Seg::Slot, P::Terminal, g, SegIn { fixed: Some(g * drag_w), weight: 0.0, gap: g * GAP }))
+        };
+        let mut k = 0;
+        for &p in &order {
+            if !is_present(p) {
+                continue;
+            }
+            let kind = IslandKind::of_pane(p);
+            if kind.is_some() && kind == dragged {
+                let f = open(kind.unwrap());
+                let w = f * self.island_w[kind.unwrap().idx()];
+                if w >= 1.0 {
+                    items.push((Seg::Collapse, p, f, SegIn { fixed: Some(w), weight: 0.0, gap: f * GAP }));
+                }
+                continue;
+            }
+            items.extend(slot(k));
+            k += 1;
+            match p {
+                P::Terminal => items.push((Seg::Pane(p), p, 1.0, SegIn { fixed: None, weight: ratio, gap: GAP })),
+                P::Editor => {
+                    let f = open(IslandKind::Editor);
+                    items.push((Seg::Pane(p), p, f, SegIn { fixed: None, weight: (1.0 - ratio) * f, gap: f * GAP }));
+                }
+                P::Sessions | P::Files => {
+                    let kind = IslandKind::of_pane(p).unwrap();
+                    let f = open(kind);
+                    let w = f * self.island_w[kind.idx()];
+                    if w >= 1.0 {
+                        items.push((Seg::Pane(p), p, f, SegIn { fixed: Some(w), weight: 0.0, gap: f * GAP }));
+                    }
+                }
+            }
+        }
+        items.extend(slot(k));
+        let rects = place(body, &items.iter().map(|i| i.3).collect::<Vec<_>>());
+
+        let mut main_rect = body;
+        let mut editor_rect = None;
+        let mut drag_begin: Option<IslandKind> = None;
+        let mut settled: Vec<(P, Rect)> = Vec::new();
+        let active_sid = self.active_session_id();
+        for ((seg, pane, f, _), rect) in items.iter().zip(&rects) {
+            let rect = *rect;
+            match seg {
+                Seg::Slot => {
+                    ui.painter().rect_filled(rect, CornerRadius::same(16), with_alpha(theme.accent, 0.10));
+                    ui.painter().rect_stroke(
+                        rect.shrink(1.0),
+                        CornerRadius::same(16),
+                        Stroke::new(1.5, with_alpha(theme.accent, 0.55)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                Seg::Collapse => {
+                    ui.painter().rect_filled(rect, CornerRadius::same(16), theme.bg_panel);
+                }
+                Seg::Pane(P::Terminal) => {
+                    main_rect = rect;
+                    settled.push((*pane, rect));
+                }
+                Seg::Pane(P::Editor) => {
+                    if *f >= 0.999 {
+                        editor_rect = Some(rect);
+                        settled.push((*pane, rect));
+                        if self.island_drag.is_none() {
+                            self.island_w[IslandKind::Editor.idx()] = rect.width();
+                        }
+                    } else {
+                        ui.painter().rect_filled(rect, CornerRadius::same(16), theme.bg_panel);
+                    }
+                }
+                Seg::Pane(p) => {
+                    let kind = IslandKind::of_pane(*p).unwrap();
+                    if *f < 0.999 {
+                        // Settling after a drop: an island-coloured slot that grows into place.
+                        ui.painter().rect_filled(rect, CornerRadius::same(16), theme.bg_panel);
+                        continue;
+                    }
+                    settled.push((*pane, rect));
+                    let frame = island_frame(theme);
+                    let m = frame.total_margin().sum();
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                        frame.show(ui, |ui| {
+                            ui.set_width((rect.width() - m.x).max(0.0));
+                            ui.set_height((rect.height() - m.y).max(0.0));
+                            let grab_id = match kind {
+                                IslandKind::Sidebar => "ams_grab_sidebar",
+                                _ => "ams_grab_files",
+                            };
+                            if island_grab(ui, rect, grab_id, theme) {
+                                drag_begin = Some(kind);
+                            }
+                            match kind {
+                                IslandKind::Sidebar => render_sidebar_drawer(
+                                    ui,
+                                    &self.atlas,
+                                    &mut self.sidebar,
+                                    &self.manager,
+                                    &self.shells,
+                                    active_sid.as_deref(),
+                                    self.agent_port,
+                                    theme,
+                                    actions,
+                                ),
+                                _ => render_sftp_island(
+                                    ui,
+                                    &self.atlas,
+                                    &mut self.sidebar,
+                                    &self.manager,
+                                    active_sid.as_deref(),
+                                    theme,
+                                    actions,
+                                ),
+                            }
+                        });
+                    });
+                }
+            }
+        }
+
+        // Dividers between neighbouring settled columns.
+        if dragged.is_none() {
+            for i in 0..items.len().saturating_sub(1) {
+                let (Seg::Pane(a), Seg::Pane(b)) = (&items[i].0, &items[i + 1].0) else { continue };
+                if items[i].2 < 0.999 || items[i + 1].2 < 0.999 {
+                    continue;
+                }
+                let handle = Rect::from_min_max(
+                    Pos2::new(rects[i].right(), body.top()),
+                    Pos2::new(rects[i + 1].left(), body.bottom()),
+                );
+                if handle.width() < 2.0 {
+                    continue;
+                }
+                let resp = ui.interact(handle, egui::Id::NULL.with(("ams_col_div", i)), egui::Sense::drag());
+                if resp.hovered() || resp.dragged() {
+                    ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    ui.painter().rect_filled(
+                        Rect::from_center_size(handle.center(), Vec2::new(3.0, 48.0)),
+                        CornerRadius::same(2),
+                        theme.accent.gamma_multiply(0.8),
+                    );
+                }
+                let dx = resp.drag_delta().x;
+                if resp.dragged() && dx != 0.0 {
+                    let limits = |p: P| match p {
+                        P::Sessions => Some((0usize, 240.0, 520.0)),
+                        P::Files => Some((1usize, 260.0, 900.0)),
+                        _ => None,
+                    };
+                    if let Some((idx, lo, hi)) = limits(*a) {
+                        self.island_w[idx] = (self.island_w[idx] + dx).clamp(lo, hi);
+                    } else if let Some((idx, lo, hi)) = limits(*b) {
+                        self.island_w[idx] = (self.island_w[idx] - dx).clamp(lo, hi);
+                    } else {
+                        let total = (rects[i].width() + rects[i + 1].width()).max(1.0);
+                        let sign = if *a == P::Terminal { 1.0 } else { -1.0 };
+                        self.editor_split_ratio = (ratio + sign * dx / total).clamp(0.2, 0.8);
+                    }
+                }
+            }
+        }
+        if dragged.is_none() {
+            self.col_rects = settled;
+        } else {
+            // Keep the old positions while dragging so the drop slot doesn't flicker; refresh the
+            // columns that are still on screen.
+            for (p, r) in settled {
+                if let Some(e) = self.col_rects.iter_mut().find(|(q, _)| *q == p) {
+                    e.1 = r;
+                }
+            }
+        }
+
+        if let Some(k) = drag_begin {
+            self.island_drag = Some(IslandDrag { kind: k, width: self.island_w[k.idx()] });
+        }
+        if let Some(kind) = self.island_drag.as_ref().map(|d| d.kind) {
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            // The picked-up column follows the pointer as a floating card.
+            if let Some(p) = pointer {
+                let w = drag_w.clamp(220.0, 360.0);
+                egui::Area::new(egui::Id::NULL.with("ams_island_ghost"))
+                    .order(egui::Order::Tooltip)
+                    .fixed_pos(Pos2::new(p.x - w * 0.5, p.y - 22.0))
+                    .interactable(false)
+                    .show(&ctx, |ui| {
+                        egui::Frame::new()
+                            .fill(with_alpha(theme.bg_panel, 0.92))
+                            .stroke(Stroke::new(1.5, theme.accent))
+                            .corner_radius(CornerRadius::same(16))
+                            .inner_margin(egui::Margin::symmetric(16, 14))
+                            .shadow(egui::Shadow {
+                                offset: [0, 14],
+                                blur: 34,
+                                spread: 2,
+                                color: Color32::from_black_alpha(130),
+                            })
+                            .show(ui, |ui| {
+                                ui.set_width(w - 32.0);
+                                ui.set_min_height(150.0);
+                                ui.label(egui::RichText::new(kind.title()).size(15.0).color(theme.fg_primary));
+                                ui.add_space(10.0);
+                                for i in 0..5 {
+                                    let (r, _) = ui.allocate_exact_size(
+                                        Vec2::new((w - 32.0) * (1.0 - 0.14 * (i % 3) as f32), 8.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(r, CornerRadius::same(4), with_alpha(theme.fg_muted, 0.22));
+                                    ui.add_space(8.0);
+                                }
+                            });
+                    });
+            }
+            let cancelled = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            let released = ctx.input(|i| !i.pointer.any_down());
+            if cancelled || released {
+                self.island_drag = None;
+                if !cancelled {
+                    // Land in the slot that was open: the column grows into place there.
+                    let me = kind.pane();
+                    let mut next: Vec<P> = order.iter().copied().filter(|q| *q != me).collect();
+                    let at = if target_gap < disp.len() {
+                        next.iter().position(|q| *q == disp[target_gap]).unwrap_or(next.len())
+                    } else {
+                        disp.last()
+                            .and_then(|l| next.iter().position(|q| q == l))
+                            .map_or(next.len(), |i| i + 1)
+                    };
+                    next.insert(at, me);
+                    self.manager.update_settings(|s| s.layout = next);
+                }
+            }
+            ctx.request_repaint();
+        }
+        (main_rect, editor_rect)
+    }
+
     fn editor_save(&mut self, doc_id: u64, force: bool, ctx: &egui::Context) {
         let settings = self.manager.settings();
         let Some(doc) = self.editor.doc_mut(doc_id) else { return };
@@ -4042,218 +4360,7 @@ impl eframe::App for AmsTermApp {
             });
 
         // ====================================================================
-        // 3. Sessions island (left)
-        // ====================================================================
-        // Islands live at the left or right edge. Pick one up and it collapses (the terminal
-        // grows into the space); a slot opens where you hover and the island settles there.
-        let mut drag_begin: Option<IslandKind> = None;
-        let screen = ctx.content_rect();
-        let pointer = ctx.input(|i| i.pointer.hover_pos());
-        let drag_target = match pointer {
-            Some(p) if p.x >= screen.center().x => ams_core::IslandSide::Right,
-            _ => ams_core::IslandSide::Left,
-        };
-        let dragged_kind = self.island_drag.as_ref().map(|d| d.kind);
-        let drag_w = self.island_drag.as_ref().map(|d| d.width).unwrap_or(0.0);
-        const SLIDE: f32 = 0.18;
-
-        // Drop slots, outermost on each side.
-        for side in [ams_core::IslandSide::Left, ams_core::IslandSide::Right] {
-            let want = if dragged_kind.is_some() && side == drag_target { 1.0 } else { 0.0 };
-            let g = ctx.animate_value_with_time(
-                egui::Id::NULL.with(("ams_island_slot", side as u8)),
-                want,
-                SLIDE,
-            );
-            let w = g * drag_w;
-            if w < 1.0 {
-                continue;
-            }
-            let (panel, margin) = island_panel(
-                if side == ams_core::IslandSide::Left { "ams_slot_left" } else { "ams_slot_right" },
-                side,
-            );
-            panel
-                .show_separator_line(false)
-                .resizable(false)
-                .exact_size(w)
-                .frame(egui::Frame::new().fill(theme.bg_rail).inner_margin(margin))
-                .show(ui, |ui| {
-                    let r = ui.available_rect_before_wrap();
-                    ui.painter().rect_filled(r, CornerRadius::same(16), with_alpha(theme.accent, 0.10));
-                    ui.painter().rect_stroke(
-                        r.shrink(1.0),
-                        CornerRadius::same(16),
-                        Stroke::new(1.5, with_alpha(theme.accent, 0.55)),
-                        egui::StrokeKind::Inside,
-                    );
-                    ui.allocate_rect(r, egui::Sense::hover());
-                });
-        }
-
-        let order = if settings.files_outer {
-            [IslandKind::Files, IslandKind::Sidebar]
-        } else {
-            [IslandKind::Sidebar, IslandKind::Files]
-        };
-        for kind in order {
-            let (visible, side) = match kind {
-                IslandKind::Sidebar => (self.sidebar_visible, settings.sidebar_side),
-                IslandKind::Files => (self.sftp_visible, settings.sftp_side),
-            };
-            if !visible {
-                continue;
-            }
-            let f = ctx.animate_value_with_time(
-                egui::Id::NULL.with(("ams_island_open", kind.idx())),
-                if dragged_kind == Some(kind) { 0.0 } else { 1.0 },
-                SLIDE,
-            );
-            let known_w = self.island_w[kind.idx()];
-            if f < 0.999 {
-                // Collapsing (picked up) or settling (just dropped): an island-coloured slot.
-                let w = f * known_w;
-                if w >= 1.0 {
-                    let (panel, margin) = island_panel(
-                        match kind {
-                            IslandKind::Sidebar => "ams_sidebar_drawer",
-                            IslandKind::Files => "ams_sftp_island",
-                        },
-                        side,
-                    );
-                    panel
-                        .show_separator_line(false)
-                        .resizable(false)
-                        .exact_size(w)
-                        .frame(egui::Frame::new().fill(theme.bg_rail).inner_margin(margin))
-                        .show(ui, |ui| {
-                            let r = ui.available_rect_before_wrap();
-                            ui.painter().rect_filled(r, CornerRadius::same(16), theme.bg_panel);
-                            ui.allocate_rect(r, egui::Sense::hover());
-                        });
-                }
-                continue;
-            }
-            let active_sid = self.active_session_id();
-            let (id, default_w, min_w, max_w) = match kind {
-                IslandKind::Sidebar => ("ams_sidebar_drawer", settings.sidebar_width, 240.0, 440.0),
-                IslandKind::Files => ("ams_sftp_island", 360.0, 280.0, 640.0),
-            };
-            let (panel, margin) = island_panel(id, side);
-            let out = panel
-                .show_separator_line(false)
-                .resizable(true)
-                .default_size(default_w)
-                .min_size(min_w)
-                .max_size(max_w)
-                .frame(egui::Frame::new().fill(theme.bg_rail).inner_margin(margin))
-                .show(ui, |ui| {
-                    island_frame(&theme).show(ui, |ui| {
-                        ui.set_min_height(ui.available_height());
-                        let grab_id = match kind {
-                            IslandKind::Sidebar => "ams_grab_sidebar",
-                            IslandKind::Files => "ams_grab_files",
-                        };
-                        if island_grab(ui, grab_id, &theme) {
-                            drag_begin = Some(kind);
-                        }
-                        match kind {
-                            IslandKind::Sidebar => render_sidebar_drawer(
-                                ui,
-                                &self.atlas,
-                                &mut self.sidebar,
-                                &self.manager,
-                                &self.shells,
-                                active_sid.as_deref(),
-                                self.agent_port,
-                                &theme,
-                                &mut actions,
-                            ),
-                            IslandKind::Files => render_sftp_island(
-                                ui,
-                                &self.atlas,
-                                &mut self.sidebar,
-                                &self.manager,
-                                active_sid.as_deref(),
-                                &theme,
-                                &mut actions,
-                            ),
-                        }
-                    });
-                });
-            if self.island_drag.is_none() {
-                self.island_w[kind.idx()] = out.response.rect.width();
-            }
-        }
-
-        if let Some(k) = drag_begin {
-            self.island_drag = Some(IslandDrag { kind: k, width: self.island_w[k.idx()] });
-        }
-        if let Some(kind) = self.island_drag.as_ref().map(|d| d.kind) {
-            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-            // The picked-up island follows the pointer as a floating card.
-            if let Some(p) = pointer {
-                let w = drag_w.clamp(220.0, 360.0);
-                egui::Area::new(egui::Id::NULL.with("ams_island_ghost"))
-                    .order(egui::Order::Tooltip)
-                    .fixed_pos(Pos2::new(p.x - w * 0.5, p.y - 22.0))
-                    .interactable(false)
-                    .show(&ctx, |ui| {
-                        egui::Frame::new()
-                            .fill(with_alpha(theme.bg_panel, 0.92))
-                            .stroke(Stroke::new(1.5, theme.accent))
-                            .corner_radius(CornerRadius::same(16))
-                            .inner_margin(egui::Margin::symmetric(16, 14))
-                            .shadow(egui::Shadow {
-                                offset: [0, 14],
-                                blur: 34,
-                                spread: 2,
-                                color: Color32::from_black_alpha(130),
-                            })
-                            .show(ui, |ui| {
-                                ui.set_width(w - 32.0);
-                                ui.set_min_height(150.0);
-                                ui.label(
-                                    egui::RichText::new(kind.title())
-                                        .size(15.0)
-                                        .color(theme.fg_primary),
-                                );
-                                ui.add_space(10.0);
-                                for i in 0..5 {
-                                    let (r, _) = ui.allocate_exact_size(
-                                        Vec2::new((w - 32.0) * (1.0 - 0.14 * (i % 3) as f32), 8.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    ui.painter().rect_filled(
-                                        r,
-                                        CornerRadius::same(4),
-                                        with_alpha(theme.fg_muted, 0.22),
-                                    );
-                                    ui.add_space(8.0);
-                                }
-                            });
-                    });
-            }
-            let cancelled = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-            let released = ctx.input(|i| !i.pointer.any_down());
-            if cancelled || released {
-                self.island_drag = None;
-                if !cancelled {
-                    // Land at the chosen edge, outermost; the island grows into place.
-                    self.manager.update_settings(|s| {
-                        match kind {
-                            IslandKind::Sidebar => s.sidebar_side = drag_target,
-                            IslandKind::Files => s.sftp_side = drag_target,
-                        }
-                        s.files_outer = kind == IslandKind::Files;
-                    });
-                }
-            }
-            ctx.request_repaint();
-        }
-
-        // ====================================================================
-        // 5. Central workspace: terminal screens / Home
+        // 3. Workspace: sessions, terminal, editor and files in any order
         // ====================================================================
         let modal_open = self.session_editor.is_some()
             || self.snippet_editor.is_some()
@@ -4262,24 +4369,30 @@ impl eframe::App for AmsTermApp {
 
         let mut toast_anchor: Option<Pos2> = None;
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(theme.bg_rail)
-                    .inner_margin(egui::Margin {
-                        left: 8,
-                        right: 8,
-                        top: 0,
-                        bottom: 0,
-                    }),
-            )
+            .frame(egui::Frame::new().fill(theme.bg_rail))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                let content_rect = ui.available_rect_before_wrap();
-                toast_anchor = Some(content_rect.max - Vec2::new(14.0, 14.0));
+                let body = ui.available_rect_before_wrap();
+                toast_anchor = Some(body.max - Vec2::new(24.0, 14.0));
+                // The editor's grip was grabbed last frame: pick the column up (side by side).
+                if std::mem::take(&mut self.editor.grab) && self.island_drag.is_none() && !self.tabs.is_empty() {
+                    let was_full = !self.editor_split;
+                    self.editor_split = true;
+                    let w = if was_full {
+                        body.width() * (1.0 - self.editor_split_ratio.clamp(0.2, 0.8))
+                    } else {
+                        self.island_w[IslandKind::Editor.idx()]
+                    };
+                    self.island_w[IslandKind::Editor.idx()] = w;
+                    self.island_drag = Some(IslandDrag { kind: IslandKind::Editor, width: w });
+                }
                 self.editor.can_split = !self.tabs.is_empty();
                 self.editor.split = self.editor_split && !self.tabs.is_empty();
                 let editor_shown = self.editor.is_active() && !self.show_home;
                 let split_mode = editor_shown && self.editor_split && !self.tabs.is_empty();
+                let (main_rect, editor_rect) =
+                    self.layout_columns(ui, body, &theme, &settings, split_mode, &mut actions);
+                let mut content_rect = main_rect;
                 if editor_shown && !split_mode {
                     let settings_snapshot = self.manager.settings();
                     ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
@@ -4295,41 +4408,7 @@ impl eframe::App for AmsTermApp {
                     });
                     return;
                 }
-                // Side-by-side: terminal on the left, editor on the right, draggable divider.
-                let mut content_rect = content_rect;
-                if split_mode {
-                    const GAP: f32 = 10.0;
-                    let total_w = (content_rect.width() - GAP).max(200.0);
-                    let ratio = self.editor_split_ratio.clamp(0.2, 0.8);
-                    let term_w = (total_w * ratio).round();
-                    let term_rect = Rect::from_min_size(
-                        content_rect.min,
-                        Vec2::new(term_w, content_rect.height()),
-                    );
-                    let editor_rect = Rect::from_min_max(
-                        Pos2::new(term_rect.right() + GAP, content_rect.top()),
-                        content_rect.max,
-                    );
-                    let handle = Rect::from_min_max(
-                        Pos2::new(term_rect.right(), content_rect.top()),
-                        Pos2::new(editor_rect.left(), content_rect.bottom()),
-                    );
-                    let hresp = ui.interact(handle, egui::Id::unique("ams_split_handle"), egui::Sense::drag());
-                    if hresp.hovered() || hresp.dragged() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-                        ui.painter().rect_filled(
-                            Rect::from_center_size(
-                                handle.center(),
-                                Vec2::new(3.0, 48.0),
-                            ),
-                            CornerRadius::same(2),
-                            theme.accent.gamma_multiply(0.8),
-                        );
-                    }
-                    if hresp.dragged() {
-                        self.editor_split_ratio =
-                            (ratio + hresp.drag_delta().x / total_w).clamp(0.2, 0.8);
-                    }
+                if let Some(editor_rect) = editor_rect.filter(|_| split_mode) {
                     // Whichever side was clicked last owns the keyboard.
                     let pressed = ui.input(|i| {
                         i.pointer.primary_pressed().then(|| i.pointer.interact_pos()).flatten()
@@ -4337,11 +4416,9 @@ impl eframe::App for AmsTermApp {
                     if let Some(pos) = pressed {
                         if editor_rect.contains(pos) {
                             self.editor_focus = true;
-                        } else if term_rect.contains(pos) {
-                            if self.editor_focus {
-                                self.editor_focus = false;
-                                self.clear_text_edit_focus(ui.ctx());
-                            }
+                        } else if content_rect.contains(pos) && self.editor_focus {
+                            self.editor_focus = false;
+                            self.clear_text_edit_focus(ui.ctx());
                         }
                     }
                     let settings_snapshot = self.manager.settings();
@@ -4357,8 +4434,8 @@ impl eframe::App for AmsTermApp {
                             &mut actions,
                         );
                     });
-                    content_rect = term_rect;
                 }
+                let _ = &mut content_rect;
                 if self.show_home || self.tabs.is_empty() {
                     ui.painter().rect_filled(content_rect, CornerRadius::same(14), theme.bg_terminal);
                     ui.painter().rect_stroke(

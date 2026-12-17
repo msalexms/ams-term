@@ -457,6 +457,16 @@ pub enum IslandSide {
     Right,
 }
 
+/// A column of the workspace. The user can arrange them in any order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LayoutPane {
+    Sessions,
+    Terminal,
+    Editor,
+    Files,
+}
+
 /// Look of the terminal's text cursor (programs that ask for a specific shape still win).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -522,6 +532,8 @@ pub struct AppSettings {
     pub sftp_side: IslandSide,
     /// When both islands share a side, the files browser sits on the outer edge.
     pub files_outer: bool,
+    /// Left-to-right order of the workspace columns. Empty = derive from the older side settings.
+    pub layout: Vec<LayoutPane>,
     /// Tabs open when the app last closed (written on exit).
     pub workspace: Vec<WorkspaceEntry>,
     pub workspace_active: usize,
@@ -536,6 +548,39 @@ fn default_editor_font_size() -> f32 {
 }
 
 impl AppSettings {
+    /// Left-to-right column order, always listing each column exactly once.
+    pub fn pane_order(&self) -> Vec<LayoutPane> {
+        let mut out: Vec<LayoutPane> = Vec::new();
+        for p in &self.layout {
+            if !out.contains(p) {
+                out.push(*p);
+            }
+        }
+        if self.layout.is_empty() {
+            // Older settings: islands hugged the left/right edges.
+            let (mut left, mut right) = (Vec::new(), Vec::new());
+            let mut islands = vec![(LayoutPane::Sessions, self.sidebar_side), (LayoutPane::Files, self.sftp_side)];
+            if self.files_outer {
+                islands.reverse();
+            }
+            for (pane, side) in islands {
+                match side {
+                    IslandSide::Left => left.push(pane),
+                    IslandSide::Right => right.insert(0, pane),
+                }
+            }
+            out.extend(left);
+            out.extend([LayoutPane::Terminal, LayoutPane::Editor]);
+            out.extend(right);
+        }
+        for p in [LayoutPane::Sessions, LayoutPane::Terminal, LayoutPane::Editor, LayoutPane::Files] {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        out
+    }
+
     /// Rule for `file_name`: exact lower-cased file name (e.g. `makefile`), then extension, then `*`.
     pub fn editor_rule_for(&self, file_name: &str) -> EditorRule {
         let lower = file_name.to_lowercase();
@@ -580,6 +625,7 @@ impl Default for AppSettings {
             dock_pos: None,
             sftp_side: IslandSide::Right,
             files_outer: false,
+            layout: Vec::new(),
             workspace: Vec::new(),
             workspace_active: 0,
             workspace_files: Vec::new(),
@@ -978,5 +1024,31 @@ font_size = 13.0
         assert_eq!(defaults.theme, ThemeName::MonoIce);
         assert_eq!(defaults.icon_pack, IconPack::Signal);
         assert_eq!(defaults.appearance_version, 4);
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn default_order_matches_the_old_edge_islands() {
+        let s = AppSettings::default();
+        assert_eq!(
+            s.pane_order(),
+            vec![LayoutPane::Sessions, LayoutPane::Terminal, LayoutPane::Editor, LayoutPane::Files]
+        );
+        let s = AppSettings { sidebar_side: IslandSide::Right, sftp_side: IslandSide::Right, ..Default::default() };
+        // Sessions inner, files outermost on the right (files_outer is false → sessions outer).
+        assert_eq!(s.pane_order()[0], LayoutPane::Terminal);
+    }
+
+    #[test]
+    fn saved_order_is_repaired() {
+        let s = AppSettings { layout: vec![LayoutPane::Files, LayoutPane::Files, LayoutPane::Terminal], ..Default::default() };
+        let o = s.pane_order();
+        assert_eq!(o.len(), 4);
+        assert_eq!(o[0], LayoutPane::Files);
+        assert_eq!(o[1], LayoutPane::Terminal);
     }
 }

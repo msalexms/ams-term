@@ -2,6 +2,7 @@
 
 mod actions;
 mod app;
+mod columns;
 mod editor;
 mod fonts;
 mod home;

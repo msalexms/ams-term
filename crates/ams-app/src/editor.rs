@@ -91,6 +91,8 @@ pub struct EditorState {
     /// Set by the app each frame: editor is shown next to the terminal / a terminal exists.
     pub split: bool,
     pub can_split: bool,
+    /// Set when the user starts dragging the editor by its grip: the app picks the column up.
+    pub grab: bool,
     next_id: u64,
 }
 
@@ -772,6 +774,23 @@ pub fn render_editor(
     ui.scope_builder(egui::UiBuilder::new().max_rect(header.shrink2(Vec2::new(10.0, 0.0))), |ui| {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
+            if ed.can_split {
+                // Grip: pick the whole editor up and drop it anywhere between the other columns.
+                let (grip, resp) = ui.allocate_exact_size(Vec2::new(16.0, 26.0), egui::Sense::drag());
+                let a = if resp.hovered() || resp.dragged() { 0.6 } else { 0.25 };
+                for dx in [-2.5f32, 2.5] {
+                    for dy in [-6.0f32, 0.0, 6.0] {
+                        ui.painter().circle_filled(grip.center() + Vec2::new(dx, dy), 1.4, alpha(theme.fg_muted, a));
+                    }
+                }
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                }
+                let resp = resp.on_hover_text("Drag to move the editor to another place");
+                if resp.drag_started() {
+                    ed.grab = true;
+                }
+            }
             let windowed = ed.docs.get(ed.active).is_some_and(|d| d.tail_of.is_some());
             let actions_w = (if ed.can_split { 372.0 } else { 250.0 }) + if windowed { 250.0 } else { 0.0 };
             let tabs_w = (ui.available_width() - actions_w - 16.0).max(120.0);
