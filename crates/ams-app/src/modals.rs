@@ -1952,13 +1952,22 @@ fn settings_section_body(
             section_heading(ui, "Transparency", theme);
             if let Some(v) = settings_slider_row(
                 ui,
-                "Window opacity",
-                Some("See through the whole window. 100% is solid."),
-                settings.window_opacity,
-                0.4..=1.0,
+                "Interface opacity",
+                Some("Window, panels and terminal background fade; text stays crisp."),
+                settings.ui_opacity,
+                0.3..=1.0,
                 theme,
             ) {
-                manager.update_settings(|s| s.window_opacity = v);
+                manager.update_settings(|s| s.ui_opacity = v);
+            }
+            if let Some(v) = settings_toggle_row(
+                ui,
+                "Frosted glass",
+                Some("Blur whatever is behind the window (Windows 11)."),
+                settings.frosted_glass,
+                theme,
+            ) {
+                manager.update_settings(|s| s.frosted_glass = v);
             }
             if let Some(v) = settings_slider_row(
                 ui,

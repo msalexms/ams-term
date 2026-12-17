@@ -314,7 +314,7 @@ pub struct AmsTermApp {
     island_w: [f32; 2],
     /// Place the dock from settings on the next frame (startup / reset); afterwards egui remembers drags.
     dock_place: bool,
-    applied_opacity: f32,
+    applied_glass: Option<bool>,
     clipboard: Option<arboard::Clipboard>,
     bg_tx: mpsc::UnboundedSender<BgMessage>,
     bg_rx: mpsc::UnboundedReceiver<BgMessage>,
@@ -393,7 +393,7 @@ impl AmsTermApp {
             island_drag: None,
             island_w: [300.0, 360.0],
             dock_place: true,
-            applied_opacity: 1.0,
+            applied_glass: None,
             clipboard: arboard::Clipboard::new().ok(),
             bg_tx,
             bg_rx,
@@ -2871,9 +2871,10 @@ impl eframe::App for AmsTermApp {
         }
 
         let settings = self.manager.settings();
-        if (settings.window_opacity - self.applied_opacity).abs() > 0.001 {
-            crate::winfx::set_window_opacity(settings.window_opacity);
-            self.applied_opacity = settings.window_opacity;
+        let glass = settings.ui_opacity < 0.995 && settings.frosted_glass;
+        if self.applied_glass != Some(glass) {
+            crate::winfx::set_frosted_backdrop(glass);
+            self.applied_glass = Some(glass);
         }
         let active_icon_pack = self.icon_override.unwrap_or(settings.icon_pack);
         self.atlas.ensure_loaded_pack(&ctx, active_icon_pack);
@@ -2890,7 +2891,7 @@ impl eframe::App for AmsTermApp {
             install_fonts(&ctx, &settings.font_family);
             self.last_font_family = settings.font_family.clone();
         }
-        let theme = AppTheme::from_name(active_theme_name);
+        let theme = AppTheme::from_name(active_theme_name).with_surface_opacity(settings.ui_opacity);
         self.atlas.set_vector_tint(if theme.is_dark_ui {
             Color32::from_rgb(0xC9, 0xD1, 0xDE)
         } else {
@@ -4744,6 +4745,11 @@ impl eframe::App for AmsTermApp {
         if let Some(wait) = next_repaint {
             ctx.request_repaint_after(wait);
         }
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // The window is transparent; every surface paints its own (possibly see-through) fill.
+        [0.0, 0.0, 0.0, 0.0]
     }
 
     fn on_exit(&mut self) {

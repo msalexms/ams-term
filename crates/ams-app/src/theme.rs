@@ -34,6 +34,22 @@ pub struct AppTheme {
 }
 
 impl AppTheme {
+    /// Makes the big background surfaces (window, islands, terminal) see-through by `opacity`
+    /// (1.0 = solid). Text, borders, modals and the dock are untouched, so only the "glass" fades.
+    pub fn with_surface_opacity(mut self, opacity: f32) -> Self {
+        let a = opacity.clamp(0.2, 1.0);
+        if a < 0.999 {
+            let f = |c: Color32| {
+                Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (c.a() as f32 * a).round() as u8)
+            };
+            self.bg_ribbon = f(self.bg_ribbon);
+            self.bg_rail = f(self.bg_rail);
+            self.bg_panel = f(self.bg_panel);
+            self.bg_terminal = f(self.bg_terminal);
+        }
+        self
+    }
+
     pub fn from_name(name: ThemeName) -> Self {
         match name {
             ThemeName::MonoIce => Self::mono_ice(),

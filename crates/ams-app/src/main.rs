@@ -202,6 +202,7 @@ fn main() -> eframe::Result<()> {
             .with_title("ams-term")
             .with_inner_size([1360.0, 860.0])
             .with_min_inner_size([900.0, 600.0])
+            .with_transparent(true)
             .with_icon(icon_data),
         wgpu_options: wgpu_options(),
         ..Default::default()
@@ -234,6 +235,9 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
         && let WgpuSetup::CreateNew(create) = &mut config.wgpu_setup
     {
         create.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
+        // Present through DirectComposition so the window can be see-through (premultiplied alpha).
+        create.instance_descriptor.backend_options.dx12.presentation_system =
+            eframe::wgpu::Dx12SwapchainKind::DxgiFromVisual;
     }
     config
 }

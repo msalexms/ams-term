@@ -1,14 +1,12 @@
 //! Small Windows-only window effects.
 
-/// Sets whole-window opacity (1.0 = opaque). No-op on other platforms.
 #[cfg(windows)]
-pub fn set_window_opacity(alpha: f32) {
+fn own_window() -> windows_sys::Win32::Foundation::HWND {
     use std::sync::atomic::{AtomicIsize, Ordering};
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GWL_EXSTYLE, GW_OWNER, GetWindow, GetWindowLongW, GetWindowThreadProcessId,
-        IsWindowVisible, LWA_ALPHA, SetLayeredWindowAttributes, SetWindowLongW, WS_EX_LAYERED,
+        EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, IsWindowVisible,
     };
 
     static FOUND: AtomicIsize = AtomicIsize::new(0);
@@ -29,28 +27,53 @@ pub fn set_window_opacity(alpha: f32) {
     }
 
     unsafe {
-        let mut hwnd = FOUND.load(Ordering::Relaxed) as HWND;
-        if hwnd.is_null() {
-            EnumWindows(Some(visit), 0);
-            hwnd = FOUND.load(Ordering::Relaxed) as HWND;
+        let hwnd = FOUND.load(Ordering::Relaxed) as HWND;
+        if !hwnd.is_null() {
+            return hwnd;
         }
-        if hwnd.is_null() {
-            return;
-        }
-        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        if alpha >= 0.995 {
-            if ex & WS_EX_LAYERED != 0 {
-                SetWindowLongW(hwnd, GWL_EXSTYLE, (ex & !WS_EX_LAYERED) as i32);
-            }
-        } else {
-            if ex & WS_EX_LAYERED == 0 {
-                SetWindowLongW(hwnd, GWL_EXSTYLE, (ex | WS_EX_LAYERED) as i32);
-            }
-            let a = (alpha.clamp(0.3, 1.0) * 255.0).round() as u8;
-            SetLayeredWindowAttributes(hwnd, 0, a, LWA_ALPHA);
-        }
+        EnumWindows(Some(visit), 0);
+        FOUND.load(Ordering::Relaxed) as HWND
+    }
+}
+
+/// Turns the Windows 11 acrylic backdrop behind the window on or off. The window itself must be
+/// transparent for it to show; on older Windows this quietly does nothing.
+#[cfg(windows)]
+pub fn set_frosted_backdrop(on: bool) {
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE,
+        DWMWA_USE_IMMERSIVE_DARK_MODE,
+    };
+    use windows_sys::Win32::UI::Controls::MARGINS;
+    let hwnd = own_window();
+    if hwnd.is_null() {
+        return;
+    }
+    // 1 = none, 3 = acrylic ("transient window").
+    let backdrop: i32 = if on { 3 } else { 1 };
+    let dark: i32 = 1;
+    let margins = MARGINS {
+        cxLeftWidth: if on { -1 } else { 0 },
+        cxRightWidth: if on { -1 } else { 0 },
+        cyTopHeight: if on { -1 } else { 0 },
+        cyBottomHeight: if on { -1 } else { 0 },
+    };
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            &dark as *const i32 as *const _,
+            4,
+        );
+        DwmExtendFrameIntoClientArea(hwnd, &margins);
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE as u32,
+            &backdrop as *const i32 as *const _,
+            4,
+        );
     }
 }
 
 #[cfg(not(windows))]
-pub fn set_window_opacity(_alpha: f32) {}
+pub fn set_frosted_backdrop(_on: bool) {}
