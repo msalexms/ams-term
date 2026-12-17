@@ -446,7 +446,11 @@ impl AmsTermApp {
             sidebar: SidebarState::default(),
             sidebar_visible: settings.sidebar_visible,
             sftp_visible: false,
-            editor: EditorState::default(),
+            editor: {
+                let mut e = EditorState::default();
+                e.map_big = true;
+                e
+            },
             editor_close_after_save: Default::default(),
             editor_split: false,
             editor_split_ratio: 0.5,
