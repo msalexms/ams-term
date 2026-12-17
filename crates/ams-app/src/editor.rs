@@ -1802,8 +1802,6 @@ pub fn render_editor(
             if let Some(total) = d.tail_of {
                 let mb = |b: u64| b as f64 / 1048576.0;
                 let (win_start, win_len) = (d.win_start, d.size_bytes as u64);
-                let mid = win_start + win_len / 2;
-                let pct = (mid as f64 / total.max(1) as f64 * 100.0).round();
                 ui.label(
                     RichText::new(" BIG FILE ")
                         .size(10.0)
@@ -1813,7 +1811,7 @@ pub fn render_editor(
                 );
                 ui.label(
                     RichText::new(format!(
-                        "{:.1}–{:.1} of {:.1} MB · {pct:.0}%",
+                        "{:.1}–{:.1} of {:.1} MB",
                         mb(win_start),
                         mb(win_start + win_len),
                         mb(total)
@@ -1834,7 +1832,7 @@ pub fn render_editor(
                 let col = origin_color(theme, d);
                 let remote = !d.session_id.is_empty();
                 let text = if remote {
-                    format!("●  {}  ·  {}", d.origin, d.origin_detail)
+                    origin_label(&d.origin, &d.origin_detail)
                 } else {
                     "●  This PC".to_string()
                 };
@@ -1865,6 +1863,18 @@ impl EditorState {
     }
 }
 
+/// Short origin text for the status bar. A session title that already names `user@host` (a
+/// terminal title with its cwd) would repeat the identity, so show the identity alone then.
+fn origin_label(origin: &str, detail: &str) -> String {
+    if detail.is_empty() {
+        format!("●  {origin}")
+    } else if origin.is_empty() || origin.contains('@') || origin.contains(detail) {
+        format!("●  {detail}")
+    } else {
+        format!("●  {origin}  ·  {detail}")
+    }
+}
+
 fn fmt_size(n: usize) -> String {
     if n < 1024 {
         format!("{n} B")
@@ -1877,6 +1887,18 @@ fn fmt_size(n: usize) -> String {
 
 #[allow(dead_code)]
 fn _unused(_: &Lang) {}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::origin_label;
+
+    #[test]
+    fn origin_is_not_repeated() {
+        assert_eq!(origin_label("dev@box: /var/log", "dev@10.0.0.1:22"), "●  dev@10.0.0.1:22");
+        assert_eq!(origin_label("prod", "dev@10.0.0.1:22"), "●  prod  ·  dev@10.0.0.1:22");
+        assert_eq!(origin_label("prod", ""), "●  prod");
+    }
+}
 
 #[cfg(test)]
 mod tests {
