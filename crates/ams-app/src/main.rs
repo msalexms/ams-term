@@ -12,6 +12,7 @@ mod signal_icons;
 mod sidebar;
 mod split_pane;
 mod syntax;
+mod winfx;
 mod terminal_widget;
 mod theme;
 

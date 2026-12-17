@@ -724,7 +724,7 @@ pub fn render_editor(
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             let actions_w = if ed.can_split { 372.0 } else { 250.0 };
-            let tabs_w = (ui.available_width() - actions_w).max(120.0);
+            let tabs_w = (ui.available_width() - actions_w - 16.0).max(120.0);
             egui::ScrollArea::horizontal()
                 .id_salt("ams_editor_tabs")
                 .max_width(tabs_w)

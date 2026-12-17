@@ -287,6 +287,8 @@ pub enum AppAction {
     ToggleSftpPanel,
     ToggleHomeView(bool),
     DuplicateTab(usize),
+    /// Dock dragged to a new spot (`None` = back to the default place).
+    SetDockPos(Option<[f32; 2]>),
     /// Re-open a dead SSH session in the same pane.
     ReconnectSession(SessionId),
     CloseOtherTabs(usize),

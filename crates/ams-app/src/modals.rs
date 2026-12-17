@@ -1653,7 +1653,7 @@ impl SettingsTab {
 
     fn blurb(self) -> &'static str {
         match self {
-            SettingsTab::Appearance => "Theme and icon style",
+            SettingsTab::Appearance => "Theme, icons and transparency",
             SettingsTab::Terminal => "Text, scrollback and mouse behaviour",
             SettingsTab::Editor => "The built-in file editor",
             SettingsTab::Shortcuts => "Click a shortcut, then press the new keys",
@@ -1948,6 +1948,28 @@ fn settings_section_body(
                         }
                     }
                 });
+            ui.add_space(14.0);
+            section_heading(ui, "Transparency", theme);
+            if let Some(v) = settings_slider_row(
+                ui,
+                "Window opacity",
+                Some("See through the whole window. 100% is solid."),
+                settings.window_opacity,
+                0.4..=1.0,
+                theme,
+            ) {
+                manager.update_settings(|s| s.window_opacity = v);
+            }
+            if let Some(v) = settings_slider_row(
+                ui,
+                "Dock opacity",
+                Some("Background of the floating dock. Drag it anywhere; double-click it to reset."),
+                settings.dock_opacity,
+                0.3..=1.0,
+                theme,
+            ) {
+                manager.update_settings(|s| s.dock_opacity = v);
+            }
             ui.add_space(6.0);
         }
         SettingsTab::Terminal => {
@@ -2389,6 +2411,40 @@ fn settings_nav_item(
         if selected { theme.fg_primary } else { theme.fg_muted },
     );
     response.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// Row with a title, optional description and a percentage slider. Returns the new value when changed.
+fn settings_slider_row(
+    ui: &mut Ui,
+    title: &str,
+    desc: Option<&str>,
+    value: f32,
+    range: std::ops::RangeInclusive<f32>,
+    theme: &AppTheme,
+) -> Option<f32> {
+    let mut v = value;
+    ui.horizontal(|ui| {
+        ui.add_space(10.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.label(RichText::new(title).size(12.5).color(theme.fg_primary));
+            if let Some(d) = desc {
+                ui.label(RichText::new(d).size(10.5).color(theme.fg_muted));
+            }
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_space(10.0);
+            ui.spacing_mut().slider_width = 150.0;
+            ui.add(
+                egui::Slider::new(&mut v, range)
+                    .show_value(true)
+                    .custom_formatter(|n, _| format!("{:.0}%", n * 100.0))
+                    .custom_parser(|s| s.trim().trim_end_matches('%').parse::<f64>().ok().map(|n| n / 100.0)),
+            );
+        });
+    });
+    ui.add_space(6.0);
+    ((v - value).abs() > f32::EPSILON).then_some(v)
 }
 
 /// Row with a title, optional description and a `−  value  +` stepper. Returns -1, 0 or +1.

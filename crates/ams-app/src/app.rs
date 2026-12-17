@@ -264,6 +264,9 @@ pub struct AmsTermApp {
     pending_drop: Option<PendingDrop>,
     /// Island currently being dragged to the other side of the workspace.
     island_drag: Option<IslandKind>,
+    /// Place the dock from settings on the next frame (startup / reset); afterwards egui remembers drags.
+    dock_place: bool,
+    applied_opacity: f32,
     clipboard: Option<arboard::Clipboard>,
     bg_tx: mpsc::UnboundedSender<BgMessage>,
     bg_rx: mpsc::UnboundedReceiver<BgMessage>,
@@ -340,6 +343,8 @@ impl AmsTermApp {
             pending_delete_session: None,
             pending_drop: None,
             island_drag: None,
+            dock_place: true,
+            applied_opacity: 1.0,
             clipboard: arboard::Clipboard::new().ok(),
             bg_tx,
             bg_rx,
@@ -2191,6 +2196,12 @@ impl AmsTermApp {
                         self.spawn_ssh_request(req, target, true);
                     }
                 }
+                AppAction::SetDockPos(pos) => {
+                    if pos.is_none() {
+                        self.dock_place = true;
+                    }
+                    self.manager.update_settings(|s| s.dock_pos = pos);
+                }
                 AppAction::DuplicateTab(idx) => {
                     if let Some(tab) = self.tabs.get(idx)
                         && let Some(sid) = tab.active_session_id()
@@ -2776,6 +2787,10 @@ impl eframe::App for AmsTermApp {
         }
 
         let settings = self.manager.settings();
+        if (settings.window_opacity - self.applied_opacity).abs() > 0.001 {
+            crate::winfx::set_window_opacity(settings.window_opacity);
+            self.applied_opacity = settings.window_opacity;
+        }
         let active_icon_pack = self.icon_override.unwrap_or(settings.icon_pack);
         self.atlas.ensure_loaded_pack(&ctx, active_icon_pack);
         if self.settings_modal.open {
@@ -4299,11 +4314,16 @@ impl eframe::App for AmsTermApp {
                         .map(|t| t.root.leaf_count())
                         .unwrap_or(0)
                 },
+                opacity: settings.dock_opacity.clamp(0.3, 1.0),
+                saved_pos: settings.dock_pos,
+                place: self.dock_place,
             },
             &settings.keybindings,
             &theme,
             &mut actions,
         );
+
+        self.dock_place = false;
 
         // Floating toast pill anchored bottom-right of the workspace content.
         if let Some(anchor) = toast_anchor
@@ -4689,6 +4709,9 @@ struct DockState {
     has_ssh: bool,
     /// Panes in the active tab (broadcast typing needs at least two).
     pane_count: usize,
+    opacity: f32,
+    saved_pos: Option<[f32; 2]>,
+    place: bool,
 }
 
 fn island_frame(theme: &AppTheme) -> egui::Frame {
@@ -4821,12 +4844,25 @@ fn render_dock(
         let k = crate::keymap::shortcut_text(keys, id);
         if k.is_empty() { label.to_string() } else { format!("{label} · {k}") }
     };
-    egui::Area::new(egui::Id::unique("ams_dock"))
+    // Draggable anywhere; double-click the dock's background to bring it back.
+    let screen = ctx.content_rect();
+    let mut area = egui::Area::new(egui::Id::NULL.with("ams_dock"))
         .order(egui::Order::Foreground)
-        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -8.0))
+        .movable(true)
+        .sense(egui::Sense::click_and_drag())
+        .constrain(true)
+        .pivot(egui::Align2::CENTER_BOTTOM);
+    if st.place {
+        let pos = match st.saved_pos {
+            Some([fx, fy]) => egui::pos2(fx * screen.width(), fy * screen.height()),
+            None => egui::pos2(screen.center().x, screen.bottom() - 8.0),
+        };
+        area = area.current_pos(pos);
+    }
+    let out = area
         .show(ctx, |ui| {
             egui::Frame::new()
-                .fill(with_alpha(theme.bg_surface, 0.94))
+                .fill(with_alpha(theme.bg_surface, st.opacity))
                 .corner_radius(CornerRadius::same(20))
                 .stroke(Stroke::new(1.0, theme.fg_primary.gamma_multiply(0.12)))
                 .shadow(egui::Shadow {
@@ -4959,6 +4995,15 @@ fn render_dock(
                     });
                 });
         });
+    let r = out.response;
+    if r.drag_stopped() && screen.width() > 1.0 && screen.height() > 1.0 {
+        actions.push(AppAction::SetDockPos(Some([
+            r.rect.center().x / screen.width(),
+            r.rect.bottom() / screen.height(),
+        ])));
+    } else if r.double_clicked() {
+        actions.push(AppAction::SetDockPos(None));
+    }
 }
 
 fn tab_rename_id(tab_id: u64) -> egui::Id {

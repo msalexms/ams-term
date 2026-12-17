@@ -498,6 +498,12 @@ pub struct AppSettings {
     /// Reopen the tabs and local files from the last session at startup.
     pub restore_tabs: bool,
     pub sidebar_side: IslandSide,
+    /// 1.0 = fully opaque. Applies to the whole window (Windows).
+    pub window_opacity: f32,
+    /// Opacity of the floating dock's background, 0.3–1.0.
+    pub dock_opacity: f32,
+    /// Where the user dragged the dock: bottom-centre as a fraction of the window. `None` = default.
+    pub dock_pos: Option<[f32; 2]>,
     pub sftp_side: IslandSide,
     /// Tabs open when the app last closed (written on exit).
     pub workspace: Vec<WorkspaceEntry>,
@@ -549,6 +555,9 @@ impl Default for AppSettings {
             editor_rules: default_editor_rules(),
             restore_tabs: true,
             sidebar_side: IslandSide::Left,
+            window_opacity: 1.0,
+            dock_opacity: 0.94,
+            dock_pos: None,
             sftp_side: IslandSide::Right,
             workspace: Vec::new(),
             workspace_active: 0,
