@@ -12,7 +12,7 @@ use egui::{
     Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
-use crate::actions::AppAction;
+use crate::actions::{AppAction, WindowMove};
 use crate::pixel_icons::{PixelIcon, PixelIconAtlas};
 use crate::syntax::{self, LANGS, Lang, Palette};
 use crate::theme::AppTheme;
@@ -52,6 +52,8 @@ pub struct EditorDoc {
     pub follow: bool,
     /// Set when only the last part of a very large file is loaded (total size in bytes).
     pub tail_of: Option<u64>,
+    /// Where the loaded window starts inside a huge file.
+    pub win_start: u64,
     pub poll_inflight: bool,
     pub last_poll: Option<std::time::Instant>,
     hl: Option<HlCache>,
@@ -162,6 +164,7 @@ impl EditorState {
             conflict: None,
             follow: false,
             tail_of: None,
+            win_start: 0,
             poll_inflight: false,
             last_poll: None,
             hl: None,
@@ -193,13 +196,14 @@ impl EditorState {
 
     /// Replaces a document's text with freshly read bytes (reload / follow).
     /// Marks a freshly opened document as the tail of a huge file: read-only, parked at the end.
-    pub fn mark_tail(&mut self, session_id: &str, path: &str, total: u64) {
+    pub fn mark_tail(&mut self, session_id: &str, path: &str, total: u64, win_start: u64) {
         if let Some(d) = self
             .docs
             .iter_mut()
             .find(|d| d.session_id == session_id && d.path == path)
         {
             d.tail_of = Some(total);
+            d.win_start = win_start;
             d.read_only = true;
             let end = d.content.len();
             d.pending_sel = Some((end, end));
@@ -213,6 +217,7 @@ impl EditorState {
         bytes: Vec<u8>,
         stamp: Option<(u64, u64)>,
         tail_of: Option<u64>,
+        win_start: u64,
         to_end: bool,
     ) {
         let Some(d) = self.doc_mut(id) else { return };
@@ -222,6 +227,7 @@ impl EditorState {
             d.read_only = false;
         }
         d.tail_of = tail_of;
+        d.win_start = win_start;
         let mut text = String::from_utf8_lossy(&bytes).into_owned();
         d.crlf = text.contains("\r\n");
         if d.crlf {
@@ -723,7 +729,8 @@ pub fn render_editor(
     ui.scope_builder(egui::UiBuilder::new().max_rect(header.shrink2(Vec2::new(10.0, 0.0))), |ui| {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            let actions_w = if ed.can_split { 372.0 } else { 250.0 };
+            let windowed = ed.docs.get(ed.active).is_some_and(|d| d.tail_of.is_some());
+            let actions_w = (if ed.can_split { 372.0 } else { 250.0 }) + if windowed { 250.0 } else { 0.0 };
             let tabs_w = (ui.available_width() - actions_w - 16.0).max(120.0);
             egui::ScrollArea::horizontal()
                 .id_salt("ams_editor_tabs")
@@ -874,7 +881,25 @@ pub fn render_editor(
                     ed.find.open = true;
                     ed.find.focus = true;
                 }
-                {
+                if let Some(total) = ed.docs[ed.active].tail_of {
+                    let d = &ed.docs[ed.active];
+                    let (did, start, len) = (d.id, d.win_start, d.size_bytes as u64);
+                    let at_start = start == 0;
+                    let at_end = start + len + 1 >= total;
+                    let busy = d.poll_inflight;
+                    if text_button(ui, "End ⏭", false, !at_end && !busy, theme) {
+                        actions.push(AppAction::EditorWindow(did, WindowMove::End));
+                    }
+                    if text_button(ui, "Later ▶", false, !at_end && !busy, theme) {
+                        actions.push(AppAction::EditorWindow(did, WindowMove::Later));
+                    }
+                    if text_button(ui, "◀ Earlier", false, !at_start && !busy, theme) {
+                        actions.push(AppAction::EditorWindow(did, WindowMove::Earlier));
+                    }
+                    if text_button(ui, "⏮ Start", false, !at_start && !busy, theme) {
+                        actions.push(AppAction::EditorWindow(did, WindowMove::Start));
+                    }
+                } else {
                     let d = &ed.docs[ed.active];
                     let (did, following, dirty) = (d.id, d.follow, d.dirty);
                     if text_button(ui, if following { "Following" } else { "Follow" }, following, !dirty || following, theme) {
@@ -882,6 +907,14 @@ pub fn render_editor(
                     }
                     if text_button(ui, "Reload", false, !dirty, theme) {
                         actions.push(AppAction::EditorReload(did));
+                    }
+                }
+                if ed.docs[ed.active].tail_of.is_some() {
+                    let d = &ed.docs[ed.active];
+                    let (did, following) = (d.id, d.follow);
+                    let at_end = d.win_start + d.size_bytes as u64 + 1 >= d.tail_of.unwrap_or(0);
+                    if text_button(ui, if following { "Following" } else { "Follow" }, following, at_end || following, theme) {
+                        actions.push(AppAction::EditorToggleFollow(did));
                     }
                 }
                 if ed.can_split
@@ -1307,16 +1340,18 @@ pub fn render_editor(
             ui.label(RichText::new(t).font(FontId::monospace(11.0)).color(theme.fg_muted));
             let d = &ed.docs[ed.active];
             if let Some(total) = d.tail_of {
+                let mb = |b: u64| b as f64 / 1048576.0;
                 ui.label(
                     RichText::new(format!(
-                        "TAIL · last {:.0} MB of {:.0} MB",
-                        d.size_bytes as f64 / 1048576.0,
-                        total as f64 / 1048576.0
+                        "BIG FILE · {:.1}–{:.1} MB of {:.1} MB",
+                        mb(d.win_start),
+                        mb(d.win_start + d.size_bytes as u64),
+                        mb(total)
                     ))
                     .size(10.5)
                     .color(theme.status_warn),
                 )
-                .on_hover_text("This file is too big to edit. You are seeing its end, read-only. Turn on Follow to watch it grow.");
+                .on_hover_text("This file is too big to open whole, so you see it one 1 MB window at a time, read-only. Use Start / Earlier / Later / End to move through it, and Follow at the end to watch it grow.");
             } else if d.read_only {
                 ui.label(RichText::new("READ-ONLY").size(10.5).color(theme.status_warn));
             }
@@ -1536,7 +1571,7 @@ mod tests {
         ed.docs[0].content.push_str("edited");
         ed.docs[0].dirty = true;
         ed.docs[0].conflict = Some("x".into());
-        ed.reload(id, b"one\r\ntwo\r\n".to_vec(), Some((2, 12)), None, true);
+        ed.reload(id, b"one\r\ntwo\r\n".to_vec(), Some((2, 12)), None, 0, true);
         let d = &ed.docs[0];
         assert_eq!(d.content, "one\ntwo\n");
         assert!(d.crlf && !d.dirty && d.conflict.is_none());

@@ -170,6 +170,14 @@ impl SnippetEditorState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowMove {
+    Start,
+    Earlier,
+    Later,
+    End,
+}
+
 #[derive(Debug, Clone)]
 pub enum AppAction {
     OpenLocalShell {
@@ -227,6 +235,8 @@ pub enum AppAction {
     /// Save even though the file changed on disk/server since we read it.
     EditorSaveForce(u64),
     EditorReload(u64),
+    /// Move the visible window of a huge file.
+    EditorWindow(u64, WindowMove),
     EditorToggleFollow(u64),
     EditorDismissConflict(u64),
     EditorClose(u64),

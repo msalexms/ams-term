@@ -11,6 +11,7 @@ use egui::{Color32, CornerRadius, FontId, Pos2, Rect, RichText, Stroke, Vec2};
 use tokio::sync::mpsc;
 
 use crate::actions::{
+    WindowMove,
     AppAction, SessionEditorState, SidebarTab, SnippetEditorState,
     WizardProtocol,
 };
@@ -58,6 +59,7 @@ pub enum BgMessage {
         bytes: Vec<u8>,
         stamp: Option<(u64, u64)>,
         tail_of: Option<u64>,
+        win_start: u64,
     },
     TransferFinished(u64),
     EditorSaved {
@@ -75,6 +77,9 @@ pub enum BgMessage {
         bytes: Vec<u8>,
         stamp: Option<(u64, u64)>,
         tail_of: Option<u64>,
+        win_start: u64,
+        /// Park the view at the end of the new text (follow, or moving to an earlier window).
+        to_end: bool,
         /// `true` when the user asked for it (discards edits); `false` for follow polling.
         user: bool,
     },
@@ -97,21 +102,26 @@ struct Transfer {
     started: Instant,
 }
 
-const TAIL_BYTES: usize = 2 * 1024 * 1024;
+/// Size of the visible window of a huge file. Under the editor's highlight limit, so it stays coloured.
+const WINDOW_BYTES: usize = 1_000_000;
 
 struct Fetched {
     bytes: Vec<u8>,
     stamp: Option<(u64, u64)>,
-    /// `Some(total size)` when only the end of a huge file was read.
+    /// `Some(total size)` when only a window of a huge file was read.
     tail_of: Option<u64>,
+    /// Byte offset where that window starts.
+    win_start: u64,
 }
 
-/// Reads a file for the editor. Files over the edit limit yield just their last 2 MB.
+/// Reads a file for the editor. Files over the edit limit yield a 1 MB window (`start` = its
+/// offset, `None` = the end of the file).
 async fn fetch_for_editor(
     sftp: Option<&Arc<dyn ams_core::SftpClient>>,
     path: &str,
     done: Option<ams_core::Progress>,
     total: Option<ams_core::Progress>,
+    start: Option<u64>,
 ) -> Result<Fetched, String> {
     use std::sync::atomic::Ordering;
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -127,7 +137,8 @@ async fn fetch_for_editor(
     };
     let tail = size as usize > MAX_EDIT_BYTES;
     let (offset, len) = if tail {
-        (size - TAIL_BYTES as u64, TAIL_BYTES)
+        let last = size - WINDOW_BYTES as u64;
+        (start.map_or(last, |s| s.min(last)), WINDOW_BYTES)
     } else {
         (0, MAX_EDIT_BYTES + 1)
     };
@@ -150,14 +161,21 @@ async fn fetch_for_editor(
         }
     };
     if tail {
-        // Start on a whole line (and a whole UTF-8 character).
-        if let Some(nl) = bytes.iter().position(|b| *b == b'\n') {
+        // Cut on whole lines (and whole UTF-8 characters) at both ends of the window.
+        if offset > 0
+            && let Some(nl) = bytes.iter().position(|b| *b == b'\n')
+        {
             bytes.drain(..=nl);
+        }
+        if offset + (len as u64) < size
+            && let Some(nl) = bytes.iter().rposition(|b| *b == b'\n')
+        {
+            bytes.truncate(nl + 1);
         }
     } else if bytes.len() > MAX_EDIT_BYTES {
         return Err("File is too large to edit".to_string());
     }
-    Ok(Fetched { bytes, stamp, tail_of: tail.then_some(size) })
+    Ok(Fetched { bytes, stamp, tail_of: tail.then_some(size), win_start: offset })
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -802,6 +820,7 @@ impl AmsTermApp {
                     bytes,
                     stamp,
                     tail_of,
+                    win_start,
                 } => {
                     self.sidebar.sftp.loading = false;
                     let origin = self.session_origin(&session_id);
@@ -817,7 +836,7 @@ impl AmsTermApp {
                         self.set_toast(note);
                     }
                     if let Some(total) = tail_of {
-                        self.editor.mark_tail(&sid, &path, total);
+                        self.editor.mark_tail(&sid, &path, total, win_start);
                     }
                 }
                 BgMessage::TransferFinished(id) => {
@@ -842,14 +861,13 @@ impl AmsTermApp {
                         d.poll_inflight = false;
                     }
                 }
-                BgMessage::EditorReloaded { doc_id, bytes, stamp, tail_of, user } => {
+                BgMessage::EditorReloaded { doc_id, bytes, stamp, tail_of, win_start, to_end, user } => {
                     if let Some(d) = self.editor.doc_mut(doc_id) {
                         d.poll_inflight = false;
                         if !user && d.dirty {
                             d.conflict = Some("changed outside the editor while you have unsaved edits".into());
                         } else {
-                            let follow = d.follow && !user;
-                            self.editor.reload(doc_id, bytes, stamp, tail_of, follow);
+                            self.editor.reload(doc_id, bytes, stamp, tail_of, win_start, to_end);
                         }
                     }
                 }
@@ -1112,10 +1130,39 @@ impl AmsTermApp {
 
     /// Re-reads a document from its origin. `user=true` replaces unsaved edits.
     fn editor_reload(&mut self, doc_id: u64, ctx: &egui::Context) {
-        self.editor_fetch(doc_id, true, ctx);
+        // A windowed file reloads the window you're looking at.
+        let start = self.editor.docs.iter().find(|d| d.id == doc_id).and_then(|d| {
+            d.tail_of.map(|_| d.win_start)
+        });
+        self.editor_fetch(doc_id, true, ctx, start, false);
     }
 
-    fn editor_fetch(&mut self, doc_id: u64, user: bool, ctx: &egui::Context) {
+    /// Moves the visible window of a huge file.
+    fn editor_move_window(&mut self, doc_id: u64, mv: WindowMove, ctx: &egui::Context) {
+        let Some(d) = self.editor.doc_mut(doc_id) else { return };
+        let Some(_total) = d.tail_of else { return };
+        let cur = d.win_start;
+        let step = WINDOW_BYTES as u64;
+        let (start, to_end) = match mv {
+            WindowMove::Start => (Some(0), false),
+            WindowMove::Earlier => (Some(cur.saturating_sub(step)), true),
+            WindowMove::Later => (Some(cur + step), false),
+            WindowMove::End => (None, true),
+        };
+        if mv != WindowMove::End {
+            d.follow = false;
+        }
+        self.editor_fetch(doc_id, true, ctx, start, to_end);
+    }
+
+    fn editor_fetch(
+        &mut self,
+        doc_id: u64,
+        user: bool,
+        ctx: &egui::Context,
+        start: Option<u64>,
+        to_end: bool,
+    ) {
         let Some(doc) = self.editor.doc_mut(doc_id) else { return };
         let (sid, path) = (doc.session_id.clone(), doc.path.clone());
         doc.poll_inflight = true;
@@ -1143,13 +1190,15 @@ impl AmsTermApp {
             None => (None, None, None),
         };
         self.runtime.spawn(async move {
-            match fetch_for_editor(sftp.as_ref(), &path, done, total).await {
+            match fetch_for_editor(sftp.as_ref(), &path, done, total, start).await {
                 Ok(f) => {
                     let _ = tx.send(BgMessage::EditorReloaded {
                         doc_id,
                         bytes: f.bytes,
                         stamp: f.stamp,
                         tail_of: f.tail_of,
+                        win_start: f.win_start,
+                        to_end,
                         user,
                     });
                 }
@@ -1212,13 +1261,15 @@ impl AmsTermApp {
                     let _ = tx.send(BgMessage::EditorPolled { doc_id });
                     return;
                 }
-                match fetch_for_editor(sftp.as_ref(), &path, None, None).await {
+                match fetch_for_editor(sftp.as_ref(), &path, None, None, None).await {
                     Ok(f) => {
                         let _ = tx.send(BgMessage::EditorReloaded {
                             doc_id,
                             bytes: f.bytes,
                             stamp: f.stamp,
                             tail_of: f.tail_of,
+                            win_start: f.win_start,
+                            to_end: true,
                             user: false,
                         });
                     }
@@ -1824,7 +1875,7 @@ impl AmsTermApp {
                     let tx = self.bg_tx.clone();
                     let ctx2 = ctx.clone();
                     self.runtime.spawn(async move {
-                        let outcome = fetch_for_editor(Some(&sftp), &remote_path, Some(done), Some(total))
+                        let outcome = fetch_for_editor(Some(&sftp), &remote_path, Some(done), Some(total), None)
                             .await
                             .and_then(|f| {
                                 if f.bytes.iter().take(8192).any(|b| *b == 0) {
@@ -1842,6 +1893,7 @@ impl AmsTermApp {
                                     bytes: f.bytes,
                                     stamp: f.stamp,
                                     tail_of: f.tail_of,
+                                    win_start: f.win_start,
                                 });
                             }
                             Err(error) => {
@@ -1860,6 +1912,7 @@ impl AmsTermApp {
                     self.editor_save(doc_id, true, ctx);
                 }
                 AppAction::EditorReload(doc_id) => self.editor_reload(doc_id, ctx),
+                AppAction::EditorWindow(doc_id, mv) => self.editor_move_window(doc_id, mv, ctx),
                 AppAction::EditorToggleFollow(doc_id) => {
                     if let Some(d) = self.editor.doc_mut(doc_id) {
                         d.follow = !d.follow;
@@ -5700,16 +5753,27 @@ mod tests {
 
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let big_f = rt
-            .block_on(super::fetch_for_editor(None, big.to_str().unwrap(), None, None))
+            .block_on(super::fetch_for_editor(None, big.to_str().unwrap(), None, None, None))
             .unwrap();
         assert_eq!(big_f.tail_of, Some(text.len() as u64));
-        assert!(big_f.bytes.len() <= super::TAIL_BYTES);
+        assert!(big_f.bytes.len() <= super::WINDOW_BYTES);
         assert!(big_f.bytes.starts_with(b"0123456789"), "must start on a whole line");
         assert!(big_f.bytes.ends_with(b"\n"));
 
         let small_f = rt
-            .block_on(super::fetch_for_editor(None, small.to_str().unwrap(), None, None))
+            .block_on(super::fetch_for_editor(None, small.to_str().unwrap(), None, None, None))
             .unwrap();
+        // Any part of the file can be reached, one whole-line window at a time.
+        let first = rt
+            .block_on(super::fetch_for_editor(None, big.to_str().unwrap(), None, None, Some(0)))
+            .unwrap();
+        assert_eq!(first.win_start, 0);
+        assert!(first.bytes.starts_with(b"0123456789") && first.bytes.ends_with(b"\n"));
+        let mid = rt
+            .block_on(super::fetch_for_editor(None, big.to_str().unwrap(), None, None, Some(3_000_001)))
+            .unwrap();
+        assert_eq!(mid.win_start, 3_000_001);
+        assert!(mid.bytes.starts_with(b"0123456789") && mid.bytes.ends_with(b"\n"));
         assert_eq!(small_f.tail_of, None);
         assert_eq!(small_f.bytes, b"a\nb\n");
         let _ = std::fs::remove_dir_all(&dir);
