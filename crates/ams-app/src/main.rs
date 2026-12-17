@@ -202,6 +202,7 @@ fn main() -> eframe::Result<()> {
             .with_inner_size([1360.0, 860.0])
             .with_min_inner_size([900.0, 600.0])
             .with_icon(icon_data),
+        wgpu_options: wgpu_options(),
         ..Default::default()
     };
 
@@ -220,4 +221,18 @@ fn main() -> eframe::Result<()> {
             )))
         }),
     )
+}
+
+/// On Windows the Vulkan backend (eframe's usual pick on NVIDIA) can present an occasional
+/// black frame; DirectX 12 is the native, steadier path. `WGPU_BACKEND=vulkan` still overrides.
+fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup};
+    let mut config = WgpuConfiguration::default();
+    if cfg!(windows)
+        && std::env::var_os("WGPU_BACKEND").is_none()
+        && let WgpuSetup::CreateNew(create) = &mut config.wgpu_setup
+    {
+        create.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
+    }
+    config
 }
