@@ -3,12 +3,14 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use ams_core::{SftpClient, SftpEntry};
+use ams_core::{Progress, SftpClient, SftpEntry};
 use async_trait::async_trait;
 use russh::client::Handle;
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::FileAttributes;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::io::SeekFrom;
+use std::sync::atomic::Ordering;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::OnceCell;
 
 use crate::handler::SshHandler;
@@ -117,6 +119,42 @@ impl SftpClient for SshSftpClient {
         Ok(data)
     }
 
+    async fn read_range(
+        &self,
+        path: &str,
+        offset: u64,
+        max_bytes: usize,
+        progress: Option<Progress>,
+    ) -> anyhow::Result<Vec<u8>> {
+        let sftp = self.sftp().await?;
+        let mut file = sftp
+            .open(path.to_string())
+            .await
+            .map_err(|err| anyhow::anyhow!("SFTP open '{path}' failed: {err}"))?;
+        let read_result: std::io::Result<Vec<u8>> = async {
+            if offset > 0 {
+                file.seek(SeekFrom::Start(offset)).await?;
+            }
+            let mut data = Vec::with_capacity(max_bytes.min(8 * 1024 * 1024));
+            let mut buf = vec![0u8; TRANSFER_BUFFER_SIZE];
+            while data.len() < max_bytes {
+                let want = TRANSFER_BUFFER_SIZE.min(max_bytes - data.len());
+                let n = file.read(&mut buf[..want]).await?;
+                if n == 0 {
+                    break;
+                }
+                data.extend_from_slice(&buf[..n]);
+                if let Some(p) = &progress {
+                    p.store(data.len() as u64, Ordering::Relaxed);
+                }
+            }
+            Ok(data)
+        }
+        .await;
+        let _ = file.close().await;
+        read_result.map_err(|err| anyhow::anyhow!("SFTP read '{path}' failed: {err}"))
+    }
+
     async fn write_file(&self, path: &str, data: &[u8]) -> anyhow::Result<()> {
         let sftp = self.sftp().await?;
         sftp.write(path.to_string(), data)
@@ -125,6 +163,19 @@ impl SftpClient for SshSftpClient {
     }
 
     async fn upload_file(&self, local_path: &Path, remote_path: &str) -> anyhow::Result<u64> {
+        self.upload_file_progress(local_path, remote_path, None).await
+    }
+
+    async fn download_file(&self, remote_path: &str, local_path: &Path) -> anyhow::Result<u64> {
+        self.download_file_progress(remote_path, local_path, None).await
+    }
+
+    async fn upload_file_progress(
+        &self,
+        local_path: &Path,
+        remote_path: &str,
+        progress: Option<Progress>,
+    ) -> anyhow::Result<u64> {
         let mut local = tokio::fs::File::open(local_path).await.map_err(|err| {
             anyhow::anyhow!(
                 "Failed to open local file '{}' for upload: {err}",
@@ -153,6 +204,9 @@ impl SftpClient for SshSftpClient {
                 .await
                 .map_err(|err| anyhow::anyhow!("SFTP write to '{remote_path}' failed: {err}"))?;
             total += read as u64;
+            if let Some(p) = &progress {
+                p.fetch_add(read as u64, Ordering::Relaxed);
+            }
         }
         remote
             .close()
@@ -161,7 +215,12 @@ impl SftpClient for SshSftpClient {
         Ok(total)
     }
 
-    async fn download_file(&self, remote_path: &str, local_path: &Path) -> anyhow::Result<u64> {
+    async fn download_file_progress(
+        &self,
+        remote_path: &str,
+        local_path: &Path,
+        progress: Option<Progress>,
+    ) -> anyhow::Result<u64> {
         if let Some(parent) = local_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -200,6 +259,9 @@ impl SftpClient for SshSftpClient {
                 )
             })?;
             total += read as u64;
+            if let Some(p) = &progress {
+                p.fetch_add(read as u64, Ordering::Relaxed);
+            }
         }
         local.flush().await.map_err(|err| {
             anyhow::anyhow!(

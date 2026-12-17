@@ -767,16 +767,17 @@ pub fn render_session_editor_modal(
                                 if editor_button(ui, label, false, theme) && !ed.testing {
                                     actions.push(AppAction::TestSessionConnection);
                                 }
-                                match &ed.test_result {
-                                    Some((true, m)) => {
-                                        ui.label(RichText::new(format!("✓ {m}")).size(12.0).color(theme.status_ok));
-                                    }
-                                    Some((false, m)) => {
-                                        ui.label(RichText::new(m).size(12.0).color(theme.status_err));
-                                    }
-                                    None => {}
+                                if ed.testing {
+                                    ui.spinner();
+                                }
+                                if let Some((true, m)) = &ed.test_result {
+                                    ui.label(RichText::new(format!("✓ {m}")).size(12.0).color(theme.status_ok));
                                 }
                             });
+                            if let Some((false, m)) = &ed.test_result {
+                                ui.add_space(6.0);
+                                editor_error_banner(ui, m, theme);
+                            }
                         }
                     });
             });

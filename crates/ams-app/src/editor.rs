@@ -50,6 +50,8 @@ pub struct EditorDoc {
     pub conflict: Option<String>,
     /// Keep reloading while the file grows (tail -f for logs).
     pub follow: bool,
+    /// Set when only the last part of a very large file is loaded (total size in bytes).
+    pub tail_of: Option<u64>,
     pub poll_inflight: bool,
     pub last_poll: Option<std::time::Instant>,
     hl: Option<HlCache>,
@@ -159,6 +161,7 @@ impl EditorState {
             stamp,
             conflict: None,
             follow: false,
+            tail_of: None,
             poll_inflight: false,
             last_poll: None,
             hl: None,
@@ -189,8 +192,36 @@ impl EditorState {
     }
 
     /// Replaces a document's text with freshly read bytes (reload / follow).
-    pub fn reload(&mut self, id: u64, bytes: Vec<u8>, stamp: Option<(u64, u64)>, to_end: bool) {
+    /// Marks a freshly opened document as the tail of a huge file: read-only, parked at the end.
+    pub fn mark_tail(&mut self, session_id: &str, path: &str, total: u64) {
+        if let Some(d) = self
+            .docs
+            .iter_mut()
+            .find(|d| d.session_id == session_id && d.path == path)
+        {
+            d.tail_of = Some(total);
+            d.read_only = true;
+            let end = d.content.len();
+            d.pending_sel = Some((end, end));
+            d.scroll_to_sel = true;
+        }
+    }
+
+    pub fn reload(
+        &mut self,
+        id: u64,
+        bytes: Vec<u8>,
+        stamp: Option<(u64, u64)>,
+        tail_of: Option<u64>,
+        to_end: bool,
+    ) {
         let Some(d) = self.doc_mut(id) else { return };
+        if tail_of.is_some() {
+            d.read_only = true;
+        } else if d.tail_of.is_some() {
+            d.read_only = false;
+        }
+        d.tail_of = tail_of;
         let mut text = String::from_utf8_lossy(&bytes).into_owned();
         d.crlf = text.contains("\r\n");
         if d.crlf {
@@ -1287,7 +1318,18 @@ pub fn render_editor(
             }
             ui.label(RichText::new(t).font(FontId::monospace(11.0)).color(theme.fg_muted));
             let d = &ed.docs[ed.active];
-            if d.read_only {
+            if let Some(total) = d.tail_of {
+                ui.label(
+                    RichText::new(format!(
+                        "TAIL · last {:.0} MB of {:.0} MB",
+                        d.size_bytes as f64 / 1048576.0,
+                        total as f64 / 1048576.0
+                    ))
+                    .size(10.5)
+                    .color(theme.status_warn),
+                )
+                .on_hover_text("This file is too big to edit. You are seeing its end, read-only. Turn on Follow to watch it grow.");
+            } else if d.read_only {
                 ui.label(RichText::new("READ-ONLY").size(10.5).color(theme.status_warn));
             }
             if d.dirty {
@@ -1506,7 +1548,7 @@ mod tests {
         ed.docs[0].content.push_str("edited");
         ed.docs[0].dirty = true;
         ed.docs[0].conflict = Some("x".into());
-        ed.reload(id, b"one\r\ntwo\r\n".to_vec(), Some((2, 12)), true);
+        ed.reload(id, b"one\r\ntwo\r\n".to_vec(), Some((2, 12)), None, true);
         let d = &ed.docs[0];
         assert_eq!(d.content, "one\ntwo\n");
         assert!(d.crlf && !d.dirty && d.conflict.is_none());

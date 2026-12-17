@@ -57,7 +57,9 @@ pub enum BgMessage {
         file_name: String,
         bytes: Vec<u8>,
         stamp: Option<(u64, u64)>,
+        tail_of: Option<u64>,
     },
+    TransferFinished(u64),
     EditorSaved {
         doc_id: u64,
         hash: u64,
@@ -72,6 +74,7 @@ pub enum BgMessage {
         doc_id: u64,
         bytes: Vec<u8>,
         stamp: Option<(u64, u64)>,
+        tail_of: Option<u64>,
         /// `true` when the user asked for it (discards edits); `false` for follow polling.
         user: bool,
     },
@@ -83,6 +86,78 @@ pub enum BgMessage {
         error: String,
     },
     TunnelStarted(TunnelInfo),
+}
+
+/// Progress of one background file operation; the worker updates the atomics.
+struct Transfer {
+    id: u64,
+    label: String,
+    done: ams_core::Progress,
+    total: ams_core::Progress,
+    started: Instant,
+}
+
+const TAIL_BYTES: usize = 2 * 1024 * 1024;
+
+struct Fetched {
+    bytes: Vec<u8>,
+    stamp: Option<(u64, u64)>,
+    /// `Some(total size)` when only the end of a huge file was read.
+    tail_of: Option<u64>,
+}
+
+/// Reads a file for the editor. Files over the edit limit yield just their last 2 MB.
+async fn fetch_for_editor(
+    sftp: Option<&Arc<dyn ams_core::SftpClient>>,
+    path: &str,
+    done: Option<ams_core::Progress>,
+    total: Option<ams_core::Progress>,
+) -> Result<Fetched, String> {
+    use std::sync::atomic::Ordering;
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let (size, stamp) = match sftp {
+        Some(f) => {
+            let st = f.stat(path).await.map_err(|e| e.to_string())?;
+            (st.size, entry_stamp(&st))
+        }
+        None => {
+            let m = tokio::fs::metadata(path).await.map_err(|e| e.to_string())?;
+            (m.len(), meta_stamp(&m))
+        }
+    };
+    let tail = size as usize > MAX_EDIT_BYTES;
+    let (offset, len) = if tail {
+        (size - TAIL_BYTES as u64, TAIL_BYTES)
+    } else {
+        (0, MAX_EDIT_BYTES + 1)
+    };
+    if let Some(t) = &total {
+        t.store((len as u64).min(size), Ordering::Relaxed);
+    }
+    let mut bytes = match sftp {
+        Some(f) => f
+            .read_range(path, offset, len, done)
+            .await
+            .map_err(|e| e.to_string())?,
+        None => {
+            let mut file = tokio::fs::File::open(path).await.map_err(|e| e.to_string())?;
+            if offset > 0 {
+                file.seek(std::io::SeekFrom::Start(offset)).await.map_err(|e| e.to_string())?;
+            }
+            let mut buf = Vec::new();
+            file.take(len as u64).read_to_end(&mut buf).await.map_err(|e| e.to_string())?;
+            buf
+        }
+    };
+    if tail {
+        // Start on a whole line (and a whole UTF-8 character).
+        if let Some(nl) = bytes.iter().position(|b| *b == b'\n') {
+            bytes.drain(..=nl);
+        }
+    } else if bytes.len() > MAX_EDIT_BYTES {
+        return Err("File is too large to edit".to_string());
+    }
+    Ok(Fetched { bytes, stamp, tail_of: tail.then_some(size) })
 }
 
 struct PendingDrop {
@@ -131,6 +206,9 @@ pub struct AmsTermApp {
     known_sessions: HashSet<SessionId>,
     /// Last output sequence the user has seen per session, to flag activity in background tabs.
     seen_seq: HashMap<SessionId, u64>,
+    /// Running uploads/downloads/file loads, drawn as a progress card.
+    transfers: Vec<Transfer>,
+    next_transfer_id: u64,
     sidebar: SidebarState,
     sidebar_visible: bool,
     sftp_visible: bool,
@@ -205,6 +283,8 @@ impl AmsTermApp {
             pane_views: HashMap::new(),
             known_sessions: HashSet::new(),
             seen_seq: HashMap::new(),
+            transfers: Vec::new(),
+            next_transfer_id: 1,
             sidebar: SidebarState::default(),
             sidebar_visible: settings.sidebar_visible,
             sftp_visible: false,
@@ -652,9 +732,11 @@ impl AmsTermApp {
                     file_name,
                     bytes,
                     stamp,
+                    tail_of,
                 } => {
                     self.sidebar.sftp.loading = false;
                     let origin = self.session_origin(&session_id);
+                    let (sid, path) = (session_id.clone(), remote_path.clone());
                     if let Some(note) = self.editor.open_remote(
                         session_id,
                         origin,
@@ -665,6 +747,12 @@ impl AmsTermApp {
                     ) {
                         self.set_toast(note);
                     }
+                    if let Some(total) = tail_of {
+                        self.editor.mark_tail(&sid, &path, total);
+                    }
+                }
+                BgMessage::TransferFinished(id) => {
+                    self.transfers.retain(|t| t.id != id);
                 }
                 BgMessage::SessionTested { ok, message } => {
                     if let Some(ed) = self.session_editor.as_mut() {
@@ -685,14 +773,14 @@ impl AmsTermApp {
                         d.poll_inflight = false;
                     }
                 }
-                BgMessage::EditorReloaded { doc_id, bytes, stamp, user } => {
+                BgMessage::EditorReloaded { doc_id, bytes, stamp, tail_of, user } => {
                     if let Some(d) = self.editor.doc_mut(doc_id) {
                         d.poll_inflight = false;
                         if !user && d.dirty {
                             d.conflict = Some("changed outside the editor while you have unsaved edits".into());
                         } else {
                             let follow = d.follow && !user;
-                            self.editor.reload(doc_id, bytes, stamp, follow);
+                            self.editor.reload(doc_id, bytes, stamp, tail_of, follow);
                         }
                     }
                 }
@@ -792,6 +880,111 @@ impl AmsTermApp {
     }
 
     /// Opens a file from this machine in the built-in editor.
+    /// Progress card for running transfers (appears only if one takes more than ~0.3 s).
+    fn render_transfers(&self, ctx: &egui::Context, theme: &AppTheme) {
+        use std::sync::atomic::Ordering;
+        let visible: Vec<&Transfer> = self
+            .transfers
+            .iter()
+            .filter(|t| t.started.elapsed() > Duration::from_millis(300))
+            .take(3)
+            .collect();
+        if visible.is_empty() {
+            return;
+        }
+        let mb = |b: u64| b as f64 / 1048576.0;
+        egui::Area::new(egui::Id::NULL.with("ams_transfers"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-20.0, -72.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(theme.bg_surface)
+                    .stroke(Stroke::new(1.0, theme.border))
+                    .corner_radius(CornerRadius::same(13))
+                    .inner_margin(egui::Margin::symmetric(14, 11))
+                    .shadow(egui::Shadow {
+                        offset: [0, 6],
+                        blur: 18,
+                        spread: 0,
+                        color: Color32::from_black_alpha(80),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(300.0);
+                        for (i, t) in visible.iter().enumerate() {
+                            if i > 0 {
+                                ui.add_space(8.0);
+                            }
+                            let done = t.done.load(Ordering::Relaxed);
+                            let total = t.total.load(Ordering::Relaxed);
+                            ui.label(
+                                egui::RichText::new(&t.label)
+                                    .size(12.0)
+                                    .color(theme.fg_primary),
+                            );
+                            ui.add_space(4.0);
+                            let (frac, detail) = if total > 0 {
+                                let secs = t.started.elapsed().as_secs_f64().max(0.001);
+                                (
+                                    (done as f32 / total as f32).clamp(0.0, 1.0),
+                                    format!(
+                                        "{:.1} / {:.1} MB  ·  {:.1} MB/s",
+                                        mb(done),
+                                        mb(total),
+                                        mb(done) / secs
+                                    ),
+                                )
+                            } else {
+                                (0.0, "Connecting…".to_string())
+                            };
+                            let bar_h = 6.0;
+                            let (rect, _) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), bar_h),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(
+                                rect,
+                                CornerRadius::same(3),
+                                theme.bg_rail,
+                            );
+                            if total > 0 {
+                                let mut fill = rect;
+                                fill.set_width(rect.width() * frac.max(0.02));
+                                ui.painter().rect_filled(fill, CornerRadius::same(3), theme.accent);
+                            } else {
+                                // Indeterminate: a block sliding across the track.
+                                let t01 = (ui.input(|i| i.time) * 0.9).fract() as f32;
+                                let w = rect.width() * 0.28;
+                                let x = rect.left() + (rect.width() - w) * t01;
+                                let block = Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(w, bar_h));
+                                ui.painter().rect_filled(block, CornerRadius::same(3), theme.accent);
+                            }
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(detail)
+                                    .size(10.5)
+                                    .color(theme.fg_muted),
+                            );
+                        }
+                    });
+            });
+    }
+
+    fn begin_transfer(&mut self, label: String) -> (u64, ams_core::Progress, ams_core::Progress) {
+        let id = self.next_transfer_id;
+        self.next_transfer_id += 1;
+        let done: ams_core::Progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let total: ams_core::Progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        self.transfers.push(Transfer {
+            id,
+            label,
+            done: done.clone(),
+            total: total.clone(),
+            started: Instant::now(),
+        });
+        (id, done, total)
+    }
+
     /// Saves a document; unless `force`, refuses (with a banner) if the file changed since we read it.
     fn editor_save(&mut self, doc_id: u64, force: bool, ctx: &egui::Context) {
         let settings = self.manager.settings();
@@ -875,21 +1068,21 @@ impl AmsTermApp {
         };
         let tx = self.bg_tx.clone();
         let ctx2 = ctx.clone();
+        let progress = user.then(|| self.begin_transfer(format!("Reloading {path}")));
+        let (tid, done, total) = match progress {
+            Some((id, d, t)) => (Some(id), Some(d), Some(t)),
+            None => (None, None, None),
+        };
         self.runtime.spawn(async move {
-            let stamp = fetch_stamp(sftp.as_ref(), &path).await;
-            let read = match &sftp {
-                Some(f) => f.read_file(&path, MAX_EDIT_BYTES + 1).await.map_err(|e| e.to_string()),
-                None => tokio::fs::read(&path).await.map_err(|e| e.to_string()),
-            };
-            match read {
-                Ok(bytes) if bytes.len() <= MAX_EDIT_BYTES => {
-                    let _ = tx.send(BgMessage::EditorReloaded { doc_id, bytes, stamp, user });
-                }
-                Ok(_) => {
-                    let _ = tx.send(BgMessage::EditorPolled { doc_id });
-                    if user {
-                        let _ = tx.send(BgMessage::ErrorToast("File is now too large to edit".into()));
-                    }
+            match fetch_for_editor(sftp.as_ref(), &path, done, total).await {
+                Ok(f) => {
+                    let _ = tx.send(BgMessage::EditorReloaded {
+                        doc_id,
+                        bytes: f.bytes,
+                        stamp: f.stamp,
+                        tail_of: f.tail_of,
+                        user,
+                    });
                 }
                 Err(e) => {
                     let _ = tx.send(BgMessage::EditorPolled { doc_id });
@@ -897,6 +1090,9 @@ impl AmsTermApp {
                         let _ = tx.send(BgMessage::ErrorToast(format!("Reload failed: {e}")));
                     }
                 }
+            }
+            if let Some(id) = tid {
+                let _ = tx.send(BgMessage::TransferFinished(id));
             }
             ctx2.request_repaint();
         });
@@ -947,15 +1143,17 @@ impl AmsTermApp {
                     let _ = tx.send(BgMessage::EditorPolled { doc_id });
                     return;
                 }
-                let read = match &sftp {
-                    Some(f) => f.read_file(&path, MAX_EDIT_BYTES + 1).await.map_err(|e| e.to_string()),
-                    None => tokio::fs::read(&path).await.map_err(|e| e.to_string()),
-                };
-                match read {
-                    Ok(bytes) if bytes.len() <= MAX_EDIT_BYTES => {
-                        let _ = tx.send(BgMessage::EditorReloaded { doc_id, bytes, stamp: now, user: false });
+                match fetch_for_editor(sftp.as_ref(), &path, None, None).await {
+                    Ok(f) => {
+                        let _ = tx.send(BgMessage::EditorReloaded {
+                            doc_id,
+                            bytes: f.bytes,
+                            stamp: f.stamp,
+                            tail_of: f.tail_of,
+                            user: false,
+                        });
                     }
-                    _ => {
+                    Err(_) => {
                         let _ = tx.send(BgMessage::EditorPolled { doc_id });
                     }
                 }
@@ -1381,7 +1579,15 @@ impl AmsTermApp {
                     else {
                         continue;
                     };
-                    self.set_toast(format!("Uploading {} file(s)…", paths.len()));
+                    let (tid, progress, total) =
+                        self.begin_transfer(format!("Uploading {} file(s)", paths.len()));
+                    total.store(
+                        paths
+                            .iter()
+                            .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+                            .sum(),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
                     let tx = self.bg_tx.clone();
                     let ctx2 = ctx.clone();
                     self.runtime.spawn(async move {
@@ -1398,11 +1604,12 @@ impl AmsTermApp {
                                 continue;
                             }
                             let remote = format!("{}/{name}", remote_dir.trim_end_matches('/'));
-                            match sftp.upload_file(local, &remote).await {
+                            match sftp.upload_file_progress(local, &remote, Some(progress.clone())).await {
                                 Ok(_) => done += 1,
                                 Err(e) => failed = Some(format!("{name}: {e}")),
                             }
                         }
+                        let _ = tx.send(BgMessage::TransferFinished(tid));
                         if let Some(err) = failed {
                             let _ = tx.send(BgMessage::ErrorToast(format!("Upload failed — {err}")));
                         } else {
@@ -1440,10 +1647,19 @@ impl AmsTermApp {
                             format!("{}/{file_name}", remote_dir.trim_end_matches('/'))
                         };
                         self.sidebar.sftp.loading = true;
+                        let (tid, done, total) = self.begin_transfer(format!("Uploading {file_name}"));
+                        total.store(
+                            std::fs::metadata(&local_path).map(|m| m.len()).unwrap_or(0),
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
                         let tx = self.bg_tx.clone();
                         let ctx2 = ctx.clone();
                         self.runtime.spawn(async move {
-                            match sftp.upload_file(&local_path, &remote_path).await {
+                            let res = sftp
+                                .upload_file_progress(&local_path, &remote_path, Some(done))
+                                .await;
+                            let _ = tx.send(BgMessage::TransferFinished(tid));
+                            match res {
                                 Ok(n) => {
                                     let _ = tx.send(BgMessage::InfoToast(format!(
                                         "Uploaded {file_name} ({n} B)"
@@ -1482,10 +1698,18 @@ impl AmsTermApp {
                         };
                         let Some(sftp) = sess.sftp() else { continue };
                         self.sidebar.sftp.loading = true;
+                        let (tid, done, total) = self.begin_transfer(format!("Downloading {file_name}"));
                         let tx = self.bg_tx.clone();
                         let ctx2 = ctx.clone();
                         self.runtime.spawn(async move {
-                            match sftp.download_file(&remote_path, &local_path).await {
+                            if let Ok(st) = sftp.stat(&remote_path).await {
+                                total.store(st.size, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            let res = sftp
+                                .download_file_progress(&remote_path, &local_path, Some(done))
+                                .await;
+                            let _ = tx.send(BgMessage::TransferFinished(tid));
+                            match res {
                                 Ok(n) => {
                                     let _ = tx.send(BgMessage::InfoToast(format!(
                                         "Downloaded {file_name} ({n} B)"
@@ -1527,48 +1751,35 @@ impl AmsTermApp {
                         continue;
                     };
                     let Some(sftp) = sess.sftp() else { continue };
-                    self.set_toast(format!("Opening {file_name}…"));
+                    let (tid, done, total) = self.begin_transfer(format!("Opening {file_name}"));
                     let tx = self.bg_tx.clone();
                     let ctx2 = ctx.clone();
                     self.runtime.spawn(async move {
-                        let outcome: Result<(Vec<u8>, Option<(u64, u64)>), String> = async {
-                            // stat and read go out together: one round trip instead of two.
-                            let (st, bytes) = tokio::join!(
-                                sftp.stat(&remote_path),
-                                sftp.read_file(&remote_path, MAX_EDIT_BYTES + 1)
-                            );
-                            let st = st.map_err(|e| e.to_string())?;
-                            let stamp = entry_stamp(&st);
-                            if st.size as usize > MAX_EDIT_BYTES {
-                                return Err(format!(
-                                    "{file_name} is {:.1} MB — too large to edit, download it instead",
-                                    st.size as f64 / 1048576.0
-                                ));
-                            }
-                            let bytes = bytes.map_err(|e| e.to_string())?;
-                            if bytes.len() > MAX_EDIT_BYTES {
-                                return Err(format!("{file_name} is too large to edit"));
-                            }
-                            if bytes.iter().take(8192).any(|b| *b == 0) {
-                                return Err(format!("{file_name} looks binary — download it instead"));
-                            }
-                            Ok((bytes, stamp))
-                        }
-                        .await;
+                        let outcome = fetch_for_editor(Some(&sftp), &remote_path, Some(done), Some(total))
+                            .await
+                            .and_then(|f| {
+                                if f.bytes.iter().take(8192).any(|b| *b == 0) {
+                                    Err(format!("{file_name} looks binary — download it instead"))
+                                } else {
+                                    Ok(f)
+                                }
+                            });
                         match outcome {
-                            Ok((bytes, stamp)) => {
+                            Ok(f) => {
                                 let _ = tx.send(BgMessage::EditorLoaded {
                                     session_id,
                                     remote_path,
                                     file_name,
-                                    bytes,
-                                    stamp,
+                                    bytes: f.bytes,
+                                    stamp: f.stamp,
+                                    tail_of: f.tail_of,
                                 });
                             }
                             Err(error) => {
                                 let _ = tx.send(BgMessage::ErrorToast(error));
                             }
                         }
+                        let _ = tx.send(BgMessage::TransferFinished(tid));
                         ctx2.request_repaint();
                     });
                 }
@@ -4227,6 +4438,8 @@ impl eframe::App for AmsTermApp {
             }
         }
 
+        self.render_transfers(&ctx, &theme);
+
         self.process_actions(actions, &ctx);
         self.sync_sftp_follow(&ctx);
         self.editor_poll_follow(&ctx);
@@ -4251,6 +4464,10 @@ impl eframe::App for AmsTermApp {
                     None => wait,
                 });
             }
+        }
+        if !self.transfers.is_empty() {
+            let tick = Duration::from_millis(100);
+            next_repaint = Some(next_repaint.map_or(tick, |w| w.min(tick)));
         }
         if let Some(wait) = next_repaint {
             ctx.request_repaint_after(wait);
@@ -5164,6 +5381,13 @@ pub(crate) fn friendly_ssh_error(raw: &str, target: &str) -> String {
         }
     } else if low.contains("refused") {
         format!("{who} refused the connection. Is the SSH server running and the port correct?")
+    } else if low.contains("10053")
+        || low.contains("10054")
+        || low.contains("connection reset")
+        || low.contains("connection aborted")
+        || low.contains("broken pipe")
+    {
+        format!("{who} closed the connection while connecting. A firewall, VPN or a limit on simultaneous SSH connections on the server is the usual cause — try again in a moment.")
     } else if low.contains("timed out") || low.contains("timeout") {
         format!("Timed out connecting to {who}. Check the host address and your network.")
     } else if low.contains("failed to lookup") || low.contains("no such host") || low.contains("dns") {
@@ -5211,6 +5435,41 @@ fn normalize_abs_posix(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{friendly_ssh_error, resolve_remote_cwd};
+
+    #[test]
+    fn dropped_handshake_gets_a_plain_explanation() {
+        let raw = "Failed to connect to SSH server dev@10.0.0.5:22: Se ha anulado una conexión (os error 10053)";
+        let m = friendly_ssh_error(raw, "dev@10.0.0.5");
+        assert!(m.contains("closed the connection"), "{m}");
+    }
+
+    #[test]
+    fn huge_files_open_as_a_line_aligned_tail() {
+        let dir = std::env::temp_dir().join(format!("ams-tail-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let big = dir.join("big.log");
+        let line = "0123456789 some log line that is not very short at all\n";
+        let text = line.repeat(120_000); // ~6.6 MB, over the edit limit
+        std::fs::write(&big, &text).unwrap();
+        let small = dir.join("small.log");
+        std::fs::write(&small, "a\nb\n").unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let big_f = rt
+            .block_on(super::fetch_for_editor(None, big.to_str().unwrap(), None, None))
+            .unwrap();
+        assert_eq!(big_f.tail_of, Some(text.len() as u64));
+        assert!(big_f.bytes.len() <= super::TAIL_BYTES);
+        assert!(big_f.bytes.starts_with(b"0123456789"), "must start on a whole line");
+        assert!(big_f.bytes.ends_with(b"\n"));
+
+        let small_f = rt
+            .block_on(super::fetch_for_editor(None, small.to_str().unwrap(), None, None))
+            .unwrap();
+        assert_eq!(small_f.tail_of, None);
+        assert_eq!(small_f.bytes, b"a\nb\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn ssh_errors_become_short_actionable_messages() {
