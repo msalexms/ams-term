@@ -1629,15 +1629,17 @@ pub enum SettingsTab {
     Terminal,
     Editor,
     Shortcuts,
+    Sessions,
     Agents,
 }
 
 impl SettingsTab {
-    const ALL: [SettingsTab; 5] = [
+    const ALL: [SettingsTab; 6] = [
         SettingsTab::Appearance,
         SettingsTab::Terminal,
         SettingsTab::Editor,
         SettingsTab::Shortcuts,
+        SettingsTab::Sessions,
         SettingsTab::Agents,
     ];
 
@@ -1647,6 +1649,7 @@ impl SettingsTab {
             SettingsTab::Terminal => "Terminal",
             SettingsTab::Editor => "Editor",
             SettingsTab::Shortcuts => "Shortcuts",
+            SettingsTab::Sessions => "Sessions",
             SettingsTab::Agents => "AI agents",
         }
     }
@@ -1657,6 +1660,7 @@ impl SettingsTab {
             SettingsTab::Terminal => "Text, scrollback and mouse behaviour",
             SettingsTab::Editor => "The built-in file editor",
             SettingsTab::Shortcuts => "Click a shortcut, then press the new keys",
+            SettingsTab::Sessions => "Import and export your saved sessions",
             SettingsTab::Agents => "The local MCP server for AI tools",
         }
     }
@@ -1667,6 +1671,7 @@ impl SettingsTab {
             SettingsTab::Terminal => PixelIcon::ShellBash,
             SettingsTab::Editor => PixelIcon::FileCode,
             SettingsTab::Shortcuts => PixelIcon::CommandPalette,
+            SettingsTab::Sessions => PixelIcon::Download,
             SettingsTab::Agents => PixelIcon::AiRobot,
         }
     }
@@ -2143,6 +2148,39 @@ fn settings_section_body(
             );
         }
         SettingsTab::Shortcuts => shortcuts_body(ui, modal, settings, manager, theme),
+        SettingsTab::Sessions => {
+            section_heading(ui, "Export", theme);
+            ui.label(
+                RichText::new("Save all your saved sessions (hosts, folders, options) to a .json file to back them up or move them to another computer. Passwords are never written to the file.")
+                    .size(12.0)
+                    .color(theme.fg_muted),
+            );
+            ui.add_space(6.0);
+            if ui.button("Export sessions to a file…").clicked() {
+                actions.push(AppAction::ExportSessionsFile);
+            }
+            ui.add_space(14.0);
+            section_heading(ui, "Import", theme);
+            ui.label(
+                RichText::new("Add sessions from a file exported before. They are added next to the ones you have; nothing is overwritten.")
+                    .size(12.0)
+                    .color(theme.fg_muted),
+            );
+            ui.add_space(6.0);
+            if ui.button("Import sessions from a file…").clicked() {
+                actions.push(AppAction::ImportSessionsFile);
+            }
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("Already use OpenSSH? Bring in the hosts from your ~/.ssh/config.")
+                    .size(12.0)
+                    .color(theme.fg_muted),
+            );
+            ui.add_space(6.0);
+            if ui.button("Import from ~/.ssh/config").clicked() {
+                actions.push(AppAction::ImportSshConfig);
+            }
+        }
         SettingsTab::Agents => {
             section_heading(ui, "MCP server", theme);
             if let Some(v) = settings_toggle_row(
