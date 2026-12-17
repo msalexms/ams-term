@@ -240,13 +240,25 @@ struct IslandDrag {
     width: f32,
 }
 
+/// Height of the title row (icon, title, subtitle) that doubles as a drag handle. Everything
+/// below it — path bars, filters, lists — must never start a drag.
+const ISLAND_HEADER_H: f32 = 34.0;
+
+/// `(header, top strip)` grab rectangles for an island whose outer rect is `outer` and whose
+/// padded content starts at `inner`.
+fn island_grab_zones(outer: Rect, inner: Rect) -> (Rect, Rect) {
+    (
+        Rect::from_min_size(inner.min, Vec2::new(inner.width(), ISLAND_HEADER_H)),
+        Rect::from_min_size(outer.min, Vec2::new(outer.width(), 16.0)),
+    )
+}
+
 /// Invisible grab areas on an island: the strip along its top edge (always free of widgets) and
 /// the header. Returns true on the frame a drag begins.
 fn island_grab(ui: &mut egui::Ui, outer: Rect, id: &str, theme: &AppTheme) -> bool {
     let r = ui.available_rect_before_wrap();
-    let header = Rect::from_min_size(r.min, Vec2::new(r.width(), 58.0));
+    let (header, strip) = island_grab_zones(outer, r);
     let resp = ui.interact(header, egui::Id::NULL.with(id), egui::Sense::drag());
-    let strip = Rect::from_min_size(outer.min, Vec2::new(outer.width(), 16.0));
     let strip_resp = ui.interact(strip, egui::Id::NULL.with((id, "strip")), egui::Sense::drag());
     // A small grip so it's obvious the island can be picked up.
     let grip = Rect::from_center_size(
@@ -5975,6 +5987,58 @@ mod tests {
         assert_eq!(small_f.tail_of, None);
         assert_eq!(small_f.bytes, b"a\nb\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Renders an island-shaped panel headlessly with the pointer parked at `pos` and reports
+    /// whether the grab cursor (the "you can drag this" signal) is showing.
+    fn grab_cursor_at(pos: egui::Pos2) -> bool {
+        use super::{AppTheme, Rect, Vec2, island_frame, island_grab};
+        use egui::Pos2;
+        let ctx = egui::Context::default();
+        let theme = AppTheme::from_name(ams_core::ThemeName::default());
+        let outer = Rect::from_min_size(Pos2::new(400.0, 50.0), Vec2::new(360.0, 900.0));
+        let mut grabbed = false;
+        for frame in 0..3 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 1000.0))),
+                time: Some(frame as f64 * 0.016),
+                ..Default::default()
+            };
+            input.events.push(egui::Event::PointerMoved(pos));
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(outer), |ui| {
+                    island_frame(&theme).show(ui, |ui| {
+                        ui.set_width(outer.width() - 26.0);
+                        ui.set_height(outer.height() - 26.0);
+                        island_grab(ui, outer, "ams_test_grab", &theme);
+                        // Same shape as the Files island: title row, spacing, then a path bar
+                        // and list rows that are painted, not interactive.
+                        ui.label("Files");
+                        ui.label("Remote SFTP browser");
+                        ui.add_space(10.0);
+                        for _ in 0..30 {
+                            ui.label("a row of the file list");
+                        }
+                    });
+                });
+            });
+            out.textures_delta.clear();
+            grabbed = out.platform_output.cursor_icon == egui::CursorIcon::Grab;
+        }
+        grabbed
+    }
+
+    #[test]
+    fn only_the_island_title_row_is_a_drag_handle() {
+        use egui::Pos2;
+        // Island content starts ~13 px in (margin + stroke).
+        let x = 500.0;
+        assert!(grab_cursor_at(Pos2::new(x, 56.0)), "the top strip must be a handle");
+        assert!(grab_cursor_at(Pos2::new(x, 50.0 + 13.0 + 10.0)), "the title row must be a handle");
+        // The path bar, filter box and file list sit below: hovering there must not look draggable.
+        for dy in [58.0, 70.0, 90.0, 120.0, 200.0, 400.0, 700.0] {
+            assert!(!grab_cursor_at(Pos2::new(x, 50.0 + dy)), "grab cursor leaked {dy}px down the island");
+        }
     }
 
     #[test]
