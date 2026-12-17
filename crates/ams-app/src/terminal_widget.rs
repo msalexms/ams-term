@@ -522,6 +522,31 @@ pub fn render_terminal_pane(
                 }
             } else {
                 term.selection = None;
+                // Click on the line you're typing on: move the text cursor there, like an editor.
+                if opts.is_focused
+                    && display_offset == 0
+                    && !term.mode().intersects(TermMode::ALT_SCREEN | TermMode::MOUSE_MODE)
+                    && let Some(pos) = pointer_pos
+                {
+                    let (col, row, side) = pos_to_cell(pos);
+                    let cur = term.grid().cursor.point;
+                    if row as i32 == cur.line.0 {
+                        let target = col + usize::from(side == Side::Right);
+                        let from = cur.column.0;
+                        if target != from {
+                            let app = term.mode().contains(TermMode::APP_CURSOR);
+                            let seq: &[u8] = match (target > from, app) {
+                                (true, true) => b"\x1bOC",
+                                (true, false) => b"\x1b[C",
+                                (false, true) => b"\x1bOD",
+                                (false, false) => b"\x1b[D",
+                            };
+                            for _ in 0..target.abs_diff(from).min(cols) {
+                                result.bytes_to_send.extend_from_slice(seq);
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1357,7 +1382,41 @@ fn is_reserved_app_shortcut(key: Key, mods: Modifiers) -> bool {
     false
 }
 
+/// xterm's modifier parameter: 1 + shift + 2·alt + 4·ctrl (so Ctrl → 5, Ctrl+Shift → 6).
+fn xterm_mod(mods: Modifiers) -> u8 {
+    1 + mods.shift as u8 + 2 * mods.alt as u8 + 4 * (mods.ctrl || mods.command) as u8
+}
+
+/// Arrows, Home/End, Insert/Delete and Page keys with Ctrl/Shift/Alt held, as shells expect them
+/// (`ESC [ 1 ; 5 D` = Ctrl+Left, which readline and PSReadLine turn into "back one word").
+fn encode_modified_nav(key: Key, mods: Modifiers) -> Option<Vec<u8>> {
+    let m = xterm_mod(mods);
+    if m == 1 {
+        return None;
+    }
+    let letter = |c: char| Some(format!("\x1b[1;{m}{c}").into_bytes());
+    let tilde = |n: u8| Some(format!("\x1b[{n};{m}~").into_bytes());
+    match key {
+        Key::ArrowUp => letter('A'),
+        Key::ArrowDown => letter('B'),
+        Key::ArrowRight => letter('C'),
+        Key::ArrowLeft => letter('D'),
+        Key::Home => letter('H'),
+        Key::End => letter('F'),
+        Key::Insert => tilde(2),
+        Key::Delete => tilde(3),
+        Key::PageUp => tilde(5),
+        Key::PageDown => tilde(6),
+        // Ctrl+Backspace deletes the previous word, like Ctrl+W.
+        Key::Backspace if mods.ctrl && !mods.alt && !mods.shift => Some(vec![0x17]),
+        _ => None,
+    }
+}
+
 fn encode_egui_key(key: Key, mods: Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
+    if let Some(seq) = encode_modified_nav(key, mods) {
+        return Some(seq);
+    }
     let prefix_alt = mods.alt;
     let mut out = Vec::new();
     if prefix_alt {
@@ -1699,6 +1758,7 @@ fn process_terminal_events(
 mod tests {
     use super::*;
     use alacritty_terminal::selection::{Selection, SelectionType};
+
     use ams_core::{SessionKind, ShellType};
 
     fn test_session() -> Arc<SessionHandle> {
@@ -2154,5 +2214,32 @@ mod zoom_tests {
         // Zooming out is symmetric.
         let out: i32 = (0..200).map(|f| run_zoom(&ctx, 0.9875, 10.0 + f as f64 * 0.016)).sum();
         assert!((-9..=-6).contains(&out), "got {out}");
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::{Key, Modifiers, encode_egui_key};
+
+    fn m(ctrl: bool, shift: bool, alt: bool) -> Modifiers {
+        Modifiers { ctrl, shift, alt, ..Default::default() }
+    }
+
+    #[test]
+    fn word_navigation_keys_carry_their_modifiers() {
+        assert_eq!(encode_egui_key(Key::ArrowLeft, m(true, false, false), false).unwrap(), b"\x1b[1;5D");
+        assert_eq!(encode_egui_key(Key::ArrowRight, m(true, false, false), true).unwrap(), b"\x1b[1;5C");
+        assert_eq!(encode_egui_key(Key::ArrowLeft, m(true, true, false), false).unwrap(), b"\x1b[1;6D");
+        assert_eq!(encode_egui_key(Key::ArrowLeft, m(false, false, true), false).unwrap(), b"\x1b[1;3D");
+        assert_eq!(encode_egui_key(Key::Home, m(true, false, false), false).unwrap(), b"\x1b[1;5H");
+        assert_eq!(encode_egui_key(Key::Delete, m(true, false, false), false).unwrap(), b"\x1b[3;5~");
+        assert_eq!(encode_egui_key(Key::Backspace, m(true, false, false), false).unwrap(), vec![0x17]);
+    }
+
+    #[test]
+    fn plain_arrows_are_unchanged() {
+        assert_eq!(encode_egui_key(Key::ArrowLeft, Modifiers::NONE, false).unwrap(), b"\x1b[D");
+        assert_eq!(encode_egui_key(Key::ArrowLeft, Modifiers::NONE, true).unwrap(), b"\x1bOD");
+        assert_eq!(encode_egui_key(Key::Backspace, Modifiers::NONE, false).unwrap(), vec![0x7f]);
     }
 }

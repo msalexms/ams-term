@@ -130,12 +130,7 @@ pub fn render_home_dashboard(
                                 ui.spacing_mut().item_spacing.x = 10.0;
                                 let (icon_rect, _) =
                                     ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-                                atlas.paint_colored(
-                                    ui.painter(),
-                                    PixelIcon::QuickConnect,
-                                    icon_rect,
-                                    theme.accent,
-                                );
+                                paint_prompt_glyph(ui.painter(), icon_rect, theme.accent);
                                 let text_w = (ui.available_width() - button_w - 10.0).max(120.0);
                                 let resp = ui.add_sized(
                                     [text_w, 36.0],
@@ -835,4 +830,17 @@ mod tests {
         assert_eq!(normalize_quick_connect("   ").as_deref(), None);
         assert_eq!(normalize_quick_connect("-p 2222").as_deref(), None);
     }
+}
+
+/// The quick-connect marker: a shell prompt `›_`, drawn with two strokes so it stays crisp at any
+/// size and in any icon pack.
+pub fn paint_prompt_glyph(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let w = rect.width().min(rect.height());
+    let c = rect.center();
+    let s = Stroke::new((w * 0.11).max(1.4), color);
+    let (h, x0) = (w * 0.26, c.x - w * 0.30);
+    painter.line_segment([Pos2::new(x0, c.y - h), Pos2::new(x0 + h * 1.1, c.y)], s);
+    painter.line_segment([Pos2::new(x0 + h * 1.1, c.y), Pos2::new(x0, c.y + h)], s);
+    let ux = c.x + w * 0.02;
+    painter.line_segment([Pos2::new(ux, c.y + h), Pos2::new(ux + w * 0.34, c.y + h)], s);
 }

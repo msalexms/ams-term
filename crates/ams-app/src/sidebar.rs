@@ -659,12 +659,7 @@ fn render_sessions_tab(
                     ui.spacing_mut().item_spacing.x = 7.0;
                     let (icon_rect, _) =
                         ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                    atlas.paint_colored(
-                        ui.painter(),
-                        PixelIcon::QuickConnect,
-                        icon_rect,
-                        theme.accent,
-                    );
+                    crate::home::paint_prompt_glyph(ui.painter(), icon_rect, theme.accent);
                     ui.add(
                         egui::TextEdit::singleline(&mut state.quick_connect)
                             .frame(egui::Frame::NONE)
