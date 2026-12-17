@@ -3307,6 +3307,13 @@ impl AmsTermApp {
                         });
                     }
                 }
+                AppAction::ForgetKnownHost(id) => {
+                    match ams_ssh::KnownHostsStore::load_default().forget(&id) {
+                        Ok(true) => self.set_toast(format!("Forgot {id}. Its key will be trusted again on the next connection.")),
+                        Ok(false) => {}
+                        Err(e) => self.set_error_toast(format!("Could not update the trusted servers: {e}")),
+                    }
+                }
                 AppAction::ToggleSessionLog(sid) => {
                     if let Some(stop) = self.recordings.remove(&sid) {
                         stop.store(true, std::sync::atomic::Ordering::Relaxed);

@@ -35,6 +35,8 @@ pub struct SettingsModalState {
     /// Command id waiting for its new shortcut to be pressed.
     pub capturing: Option<String>,
     pub shortcut_msg: Option<String>,
+    /// Trusted servers shown in the Sessions tab, loaded when it is opened or changed.
+    pub known_hosts: Option<Vec<(String, String, String)>>,
 }
 
 #[derive(Default)]
@@ -2200,6 +2202,38 @@ fn settings_section_body(
             ui.add_space(6.0);
             if ui.button("Import from ~/.ssh/config").clicked() {
                 actions.push(AppAction::ImportSshConfig);
+            }
+
+            ui.add_space(14.0);
+            section_heading(ui, "Trusted servers", theme);
+            ui.label(
+                RichText::new("The first time you connect to a server its key is remembered, and a different key later is refused (it could be someone in the middle). If a server really changed its key, forget it here and connect again.")
+                    .size(12.0)
+                    .color(theme.fg_muted),
+            );
+            ui.add_space(6.0);
+            let hosts = modal
+                .known_hosts
+                .get_or_insert_with(|| ams_ssh::KnownHostsStore::load_default().list())
+                .clone();
+            if hosts.is_empty() {
+                ui.label(RichText::new("No servers remembered yet.").size(12.0).color(theme.fg_muted));
+            }
+            for (id, algo, fp) in hosts {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&id).size(12.5).color(theme.fg_primary));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Forget").on_hover_text("Trust the next key this server shows").clicked() {
+                            actions.push(AppAction::ForgetKnownHost(id.clone()));
+                            modal.known_hosts = None;
+                        }
+                        if ui.small_button("Copy fingerprint").clicked() {
+                            ui.ctx().copy_text(fp.clone());
+                        }
+                    });
+                });
+                ui.label(RichText::new(format!("{algo}  {fp}")).monospace().size(10.5).color(theme.fg_muted));
+                ui.add_space(4.0);
             }
         }
         SettingsTab::Agents => {

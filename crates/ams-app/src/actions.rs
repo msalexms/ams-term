@@ -242,6 +242,8 @@ pub enum AppAction {
     /// Asks for confirmation before deleting a saved session.
     RequestDeleteSavedSession(String),
     ImportSshConfig,
+    /// Stop trusting a server's saved host key (`host:port`).
+    ForgetKnownHost(String),
     /// Pick a sessions `.json` (exported from AMS Term) and add what's new.
     ImportSessionsFile,
     /// Save every saved session to a `.json` file the user picks.

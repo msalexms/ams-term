@@ -61,6 +61,27 @@ impl KnownHostsStore {
         &self.entries
     }
 
+    /// Trusted servers for display: `("host:port", "ssh-ed25519", "SHA256:…")`.
+    pub fn list(&self) -> Vec<(String, String, String)> {
+        self.entries
+            .iter()
+            .map(|(id, stored)| match PublicKey::from_openssh(stored.trim()) {
+                Ok(key) => (id.clone(), key.algorithm().to_string(), key.fingerprint(HashAlg::Sha256).to_string()),
+                Err(_) => (id.clone(), String::new(), stored.trim().to_string()),
+            })
+            .collect()
+    }
+
+    /// Forgets a trusted server: the next connection trusts whatever key it then presents.
+    pub fn forget(&mut self, id: &str) -> anyhow::Result<bool> {
+        self.reload();
+        let had = self.entries.remove(id).is_some();
+        if had {
+            self.save()?;
+        }
+        Ok(had)
+    }
+
     /// Verifies `key` against the stored key for `host:port`.
     ///
     /// - Unknown hosts are accepted and persisted (TOFU).
@@ -218,6 +239,28 @@ mod tests {
             std::env::temp_dir().join(format!("ams_ssh_{tag}_{}_{}", std::process::id(), nanos));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    #[test]
+    fn trusted_servers_can_be_listed_and_forgotten() {
+        let dir = unique_temp_dir("known_hosts_forget");
+        let path = dir.join("known_hosts.toml");
+        let key = PublicKey::from_openssh(
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILagOJFgwaMNhBWQINinKOXmqS4Gh5NgxgriXwdOoINJ",
+        )
+        .expect("parse key");
+        let mut store = KnownHostsStore::load_from_path(&path);
+        store.verify_host_key("a.example", 22, &key, true).unwrap();
+        store.verify_host_key("b.example", 2222, &key, true).unwrap();
+        let list = store.list();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].0, "a.example:22");
+        assert!(list[0].2.starts_with("SHA256:"), "{:?}", list[0]);
+        assert!(store.forget("a.example:22").unwrap());
+        assert!(!store.forget("a.example:22").unwrap(), "second time there is nothing to forget");
+        let again = KnownHostsStore::load_from_path(&path);
+        assert_eq!(again.list().len(), 1, "the removal is on disk");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
