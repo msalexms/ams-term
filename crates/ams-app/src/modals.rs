@@ -1917,20 +1917,32 @@ fn settings_section_body(
         SettingsTab::Appearance => {
             let card_w = ((ui.available_width() - 18.0) * 0.5).floor();
             section_heading(ui, "Theme", theme);
-            egui::Grid::new("ams_settings_theme_grid")
-                .num_columns(2)
-                .spacing([10.0, 8.0])
-                .show(ui, |ui| {
-                    for (i, th) in ThemeName::ALL.into_iter().enumerate() {
-                        if theme_swatch_card(ui, th, settings.theme == th, card_w, theme).clicked()
-                        {
-                            actions.push(AppAction::SwitchTheme(th));
+            let (dark, light) = crate::theme::themes_by_brightness();
+            for (title, group, salt) in [("Dark", dark, "dark"), ("Light", light, "light")] {
+                if group.is_empty() {
+                    continue;
+                }
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("{title} · {}", group.len()))
+                        .size(10.5)
+                        .color(theme.fg_muted),
+                );
+                ui.add_space(2.0);
+                egui::Grid::new(("ams_settings_theme_grid", salt))
+                    .num_columns(2)
+                    .spacing([10.0, 8.0])
+                    .show(ui, |ui| {
+                        for (i, th) in group.into_iter().enumerate() {
+                            if theme_swatch_card(ui, th, settings.theme == th, card_w, theme).clicked() {
+                                actions.push(AppAction::SwitchTheme(th));
+                            }
+                            if i % 2 == 1 {
+                                ui.end_row();
+                            }
                         }
-                        if i % 2 == 1 {
-                            ui.end_row();
-                        }
-                    }
-                });
+                    });
+            }
             ui.add_space(14.0);
             section_heading(ui, "Icon style", theme);
             egui::Grid::new("ams_settings_icon_pack_grid")

@@ -1153,3 +1153,10 @@ mod tests {
         assert_eq!(cur, ThemeName::MonoIce);
     }
 }
+
+/// Themes split into (dark, light) groups, keeping their usual order.
+pub fn themes_by_brightness() -> (Vec<ams_core::ThemeName>, Vec<ams_core::ThemeName>) {
+    ams_core::ThemeName::ALL
+        .into_iter()
+        .partition(|t| AppTheme::from_name(*t).is_dark_ui)
+}

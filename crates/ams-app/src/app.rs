@@ -4480,16 +4480,18 @@ impl eframe::App for AmsTermApp {
                                 .id_salt("ams_status_appearance_scroll")
                                 .max_height(420.0)
                                 .show(ui, |ui| {
-                                    menu_section_label(
-                                        ui,
-                                        &format!("Theme · {}", ThemeName::ALL.len()),
-                                        &theme,
-                                    );
-                                    for th in ThemeName::ALL {
-                                        let is_cur = th == active_theme_name;
-                                        if appearance_theme_item(ui, th, is_cur, &theme) {
-                                            actions.push(AppAction::SwitchTheme(th));
-                                            ui.close();
+                                    let (dark, light) = crate::theme::themes_by_brightness();
+                                    for (title, group) in [("Dark themes", dark), ("Light themes", light)] {
+                                        if group.is_empty() {
+                                            continue;
+                                        }
+                                        menu_section_label(ui, &format!("{title} · {}", group.len()), &theme);
+                                        for th in group {
+                                            let is_cur = th == active_theme_name;
+                                            if appearance_theme_item(ui, th, is_cur, &theme) {
+                                                actions.push(AppAction::SwitchTheme(th));
+                                                ui.close();
+                                            }
                                         }
                                     }
                                     ui.add_space(4.0);
