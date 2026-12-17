@@ -74,6 +74,15 @@ pub enum BgMessage {
         doc_id: u64,
         message: String,
     },
+    /// A whole-file search found `sel` (byte range inside `bytes`, the window around it).
+    EditorFound {
+        doc_id: u64,
+        bytes: Vec<u8>,
+        stamp: Option<(u64, u64)>,
+        tail_of: Option<u64>,
+        win_start: u64,
+        sel: (usize, usize),
+    },
     EditorReloaded {
         doc_id: u64,
         bytes: Vec<u8>,
@@ -923,6 +932,17 @@ impl AmsTermApp {
                         d.poll_inflight = false;
                     }
                 }
+                BgMessage::EditorFound { doc_id, bytes, stamp, tail_of, win_start, sel } => {
+                    self.editor.find.message = None;
+                    let dirty = self.editor.doc_mut(doc_id).is_none_or(|d| d.dirty);
+                    if !dirty {
+                        self.editor.reload(doc_id, bytes.clone(), stamp, tail_of, win_start, false);
+                        self.editor.select_bytes(doc_id, &bytes, sel.0, sel.1);
+                        if let Some(d) = self.editor.doc_mut(doc_id) {
+                            d.follow = false;
+                        }
+                    }
+                }
                 BgMessage::EditorReloaded { doc_id, bytes, stamp, tail_of, win_start, to_end, user } => {
                     if let Some(d) = self.editor.doc_mut(doc_id) {
                         d.poll_inflight = false;
@@ -1508,6 +1528,101 @@ impl AmsTermApp {
                     let _ = tx.send(BgMessage::EditorSaveFailed { doc_id, error });
                 }
             }
+            ctx2.request_repaint();
+        });
+    }
+
+    /// Searches all of a huge file for `query`, then opens the window around the hit.
+    fn editor_find_file(
+        &mut self,
+        doc_id: u64,
+        query: String,
+        case_sensitive: bool,
+        forward: bool,
+        from: u64,
+        ctx: &egui::Context,
+    ) {
+        let Some(doc) = self.editor.doc_mut(doc_id) else { return };
+        if doc.dirty || query.is_empty() {
+            return;
+        }
+        let (sid, path) = (doc.session_id.clone(), doc.path.clone());
+        let sftp = if sid.is_empty() {
+            None
+        } else {
+            match self.manager.get_session(&sid).and_then(|s| s.sftp()) {
+                Some(f) => Some(f),
+                None => {
+                    self.set_error_toast("Search failed: the SSH session is closed".to_string());
+                    return;
+                }
+            }
+        };
+        let (tid, done, total) = self.begin_transfer(format!("Searching {path}"));
+        let tx = self.bg_tx.clone();
+        let ctx2 = ctx.clone();
+        self.runtime.spawn(async move {
+            use std::sync::atomic::Ordering;
+            let result: Result<Option<u64>, String> = async {
+                let size = match &sftp {
+                    Some(f) => f.stat(&path).await.map_err(|e| e.to_string())?.size,
+                    None => tokio::fs::metadata(&path).await.map_err(|e| e.to_string())?.len(),
+                };
+                total.store(size, Ordering::Relaxed);
+                let needle = if case_sensitive { query.clone() } else { query.to_ascii_lowercase() }.into_bytes();
+                let n = needle.len() as u64;
+                let mut scanned = 0u64;
+                for (a, b) in crate::filesearch::plan(size, from, n, forward, crate::filesearch::CHUNK) {
+                    let len = (b - a) as usize;
+                    let chunk = match &sftp {
+                        Some(f) => f.read_range(&path, a, len, None).await.map_err(|e| e.to_string())?,
+                        None => {
+                            use tokio::io::{AsyncReadExt, AsyncSeekExt};
+                            let mut file = tokio::fs::File::open(&path).await.map_err(|e| e.to_string())?;
+                            file.seek(std::io::SeekFrom::Start(a)).await.map_err(|e| e.to_string())?;
+                            let mut buf = Vec::new();
+                            file.take(len as u64).read_to_end(&mut buf).await.map_err(|e| e.to_string())?;
+                            buf
+                        }
+                    };
+                    if let Some(p) = crate::filesearch::find_bytes(&chunk, &needle, !case_sensitive, forward) {
+                        return Ok(Some(a + p as u64));
+                    }
+                    scanned += b - a;
+                    done.store(scanned.min(size), Ordering::Relaxed);
+                }
+                Ok(None)
+            }
+            .await;
+            match result {
+                Ok(Some(at)) => {
+                    // Open the window around the hit, a little above it so there's context.
+                    match fetch_for_editor(sftp.as_ref(), &path, None, None, Some(at.saturating_sub(16 * 1024))).await {
+                        Ok(f) if f.tail_of.is_some() => {
+                            let rel = (at - f.win_start.min(at)) as usize;
+                            let _ = tx.send(BgMessage::EditorFound {
+                                doc_id,
+                                sel: (rel, rel + query.len()),
+                                bytes: f.bytes,
+                                stamp: f.stamp,
+                                tail_of: f.tail_of,
+                                win_start: f.win_start,
+                            });
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            let _ = tx.send(BgMessage::ErrorToast(format!("Search failed: {e}")));
+                        }
+                    }
+                }
+                Ok(None) => {
+                    let _ = tx.send(BgMessage::InfoToast(format!("\"{query}\" is not in the file")));
+                }
+                Err(e) => {
+                    let _ = tx.send(BgMessage::ErrorToast(format!("Search failed: {e}")));
+                }
+            }
+            let _ = tx.send(BgMessage::TransferFinished(tid));
             ctx2.request_repaint();
         });
     }
@@ -2302,6 +2417,9 @@ impl AmsTermApp {
                 }
                 AppAction::EditorReload(doc_id) => self.editor_reload(doc_id, ctx),
                 AppAction::EditorWindow(doc_id, mv) => self.editor_move_window(doc_id, mv, ctx),
+                AppAction::EditorFindFile { doc_id, query, case_sensitive, forward, from } => {
+                    self.editor_find_file(doc_id, query, case_sensitive, forward, from, ctx)
+                }
                 AppAction::EditorToggleFollow(doc_id) => {
                     if let Some(d) = self.editor.doc_mut(doc_id) {
                         d.follow = !d.follow;

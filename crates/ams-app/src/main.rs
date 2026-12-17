@@ -4,6 +4,7 @@ mod actions;
 mod app;
 mod columns;
 mod editor;
+mod filesearch;
 mod fonts;
 mod home;
 mod keymap;

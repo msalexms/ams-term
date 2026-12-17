@@ -239,6 +239,15 @@ pub enum AppAction {
     EditorReload(u64),
     /// Move the visible window of a huge file.
     EditorWindow(u64, WindowMove),
+    /// Look for text in the whole of a huge file (not just the loaded window) and jump to it.
+    EditorFindFile {
+        doc_id: u64,
+        query: String,
+        case_sensitive: bool,
+        forward: bool,
+        /// Byte offset in the file to search from.
+        from: u64,
+    },
     EditorToggleFollow(u64),
     EditorDismissConflict(u64),
     EditorClose(u64),

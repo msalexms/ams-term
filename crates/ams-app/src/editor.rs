@@ -79,6 +79,8 @@ pub struct FindState {
     pub goto_open: bool,
     pub goto: String,
     pub message: Option<String>,
+    /// `(content hash, query, case, count)` so the match count isn't recomputed every frame.
+    pub count: Option<(u64, String, bool, usize)>,
 }
 
 #[derive(Default)]
@@ -284,6 +286,28 @@ impl EditorState {
         } else if moved {
             d.pending_sel = Some((0, 0));
             d.scroll_to_sel = true;
+        }
+    }
+
+    /// Selects `[from, to)` of the raw window bytes (as read from the file) in document `id`.
+    pub fn select_bytes(&mut self, id: u64, bytes: &[u8], from: usize, to: usize) {
+        let Some(d) = self.doc_mut(id) else { return };
+        if to > bytes.len() || from > to {
+            return;
+        }
+        // The text had CRLF folded to LF, so offsets shrink by the CRs before them.
+        let fold = |upto: usize| {
+            if d.crlf {
+                bytes[..upto].windows(2).filter(|w| w == b"\r\n").count()
+            } else {
+                0
+            }
+        };
+        let (a, b) = (from - fold(from), to - fold(to));
+        if b <= d.content.len() {
+            d.pending_sel = Some((a, b));
+            d.scroll_to_sel = true;
+            d.want_focus = true;
         }
     }
 
@@ -532,7 +556,20 @@ fn apply_op(
     }
 }
 
+#[cfg(test)]
 fn find_in(content: &str, query: &str, from: usize, case: bool, forward: bool) -> Option<(usize, usize)> {
+    find_in_wrap(content, query, from, case, forward, true)
+}
+
+/// Like `find_in`; with `wrap=false` it stops at the start/end of `content`.
+fn find_in_wrap(
+    content: &str,
+    query: &str,
+    from: usize,
+    case: bool,
+    forward: bool,
+    wrap: bool,
+) -> Option<(usize, usize)> {
     if query.is_empty() {
         return None;
     }
@@ -550,10 +587,10 @@ fn find_in(content: &str, query: &str, from: usize, case: bool, forward: bool) -
         hay[from..]
             .find(needle.as_ref())
             .map(|p| p + from)
-            .or_else(|| hay.find(needle.as_ref()))
+            .or_else(|| if wrap { hay.find(needle.as_ref()) } else { None })
     } else {
         let to = (0..=from).rev().find(|i| hay.is_char_boundary(*i)).unwrap_or(0);
-        hay[..to].rfind(needle.as_ref()).or_else(|| hay.rfind(needle.as_ref()))
+        hay[..to].rfind(needle.as_ref()).or_else(|| if wrap { hay.rfind(needle.as_ref()) } else { None })
     };
     hit.map(|p| (p, p + query.len()))
 }
@@ -1089,11 +1126,24 @@ pub fn render_editor(
                         }
                         r.request_focus();
                     }
-                    let total = count_matches(&ed.docs[ed.active].content, &ed.find.query, ed.find.case_sensitive);
+                    let key = hash_str(&ed.docs[ed.active].content);
+                    let total = match &ed.find.count {
+                        Some((k, q, c, n)) if *k == key && *q == ed.find.query && *c == ed.find.case_sensitive => *n,
+                        _ => {
+                            let n = count_matches(&ed.docs[ed.active].content, &ed.find.query, ed.find.case_sensitive);
+                            ed.find.count = Some((key, ed.find.query.clone(), ed.find.case_sensitive, n));
+                            n
+                        }
+                    };
+                    let windowed = ed.docs[ed.active].tail_of.is_some();
                     let label = if ed.find.query.is_empty() {
                         String::new()
                     } else {
-                        format!("{total} match{}", if total == 1 { "" } else { "es" })
+                        format!(
+                            "{total} match{}{}",
+                            if total == 1 { "" } else { "es" },
+                            if windowed { " in this part" } else { "" }
+                        )
                     };
                     ui.label(RichText::new(label).size(11.5).color(theme.fg_muted));
                     if chip(ui, if ed.find.case_sensitive { "Aa ✓" } else { "Aa" }, theme).clicked() {
@@ -1122,10 +1172,26 @@ pub fn render_editor(
                                 .unwrap_or(0)
                         });
                         let from = if prev { from.saturating_sub(1) } else { from };
-                        if let Some((s, e)) = find_in(&d.content, &q, from, cs, next) {
+                        // A huge file is searched in the loaded part first, then in the rest of the file.
+                        let hit = find_in_wrap(&d.content, &q, from, cs, next, d.tail_of.is_none());
+                        if let Some((s, e)) = hit {
                             d.pending_sel = Some((s, e));
                             d.scroll_to_sel = true;
                             ed.find.message = None;
+                        } else if d.tail_of.is_some() && !q.is_empty() {
+                            if d.dirty {
+                                ed.find.message = Some("Save your changes to search the rest of the file".to_string());
+                            } else {
+                                let edge = if next { d.win_start + d.size_bytes as u64 } else { d.win_start };
+                                actions.push(AppAction::EditorFindFile {
+                                    doc_id: d.id,
+                                    query: q.clone(),
+                                    case_sensitive: cs,
+                                    forward: next,
+                                    from: edge,
+                                });
+                                ed.find.message = Some("Searching the whole file…".to_string());
+                            }
                         } else {
                             ed.find.message = Some("No matches".to_string());
                         }
@@ -1432,6 +1498,56 @@ pub fn render_editor(
                         actions.push(AppAction::EditorWindow(doc.id, WindowMove::Earlier));
                     }
                 }
+                // Always-visible edge markers: what lies above/below the loaded part.
+                let mb = |b: u64| b as f64 / 1048576.0;
+                let end = doc.win_start + doc.size_bytes as u64;
+                let top_text = if doc.win_start > 0 {
+                    if at_top && !doc.dirty {
+                        format!("▲  {:.1} MB above  ·  keep scrolling to load it", mb(doc.win_start))
+                    } else if at_top {
+                        format!("▲  {:.1} MB above  ·  save to load it", mb(doc.win_start))
+                    } else {
+                        format!("▲  {:.1} MB above", mb(doc.win_start))
+                    }
+                } else if at_top {
+                    "Start of file".to_string()
+                } else {
+                    String::new()
+                };
+                let bottom_text = if end + 1 < total {
+                    if at_bottom && !doc.dirty {
+                        format!("▼  {:.1} MB below  ·  keep scrolling to load it", mb(total - end))
+                    } else if at_bottom {
+                        format!("▼  {:.1} MB below  ·  save to load it", mb(total - end))
+                    } else {
+                        format!("▼  {:.1} MB below", mb(total - end))
+                    }
+                } else if at_bottom {
+                    "End of file".to_string()
+                } else {
+                    String::new()
+                };
+                let pill = |text: &str, top: bool, lit: bool| {
+                    if text.is_empty() {
+                        return;
+                    }
+                    let galley = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(11.0), theme.fg_primary);
+                    let size = galley.size() + Vec2::new(22.0, 8.0);
+                    let cx = body_ui_rect.center().x;
+                    let y = if top { body_ui_rect.top() + 8.0 } else { body_ui_rect.bottom() - 8.0 - size.y };
+                    let r = Rect::from_min_size(Pos2::new(cx - size.x / 2.0, y), size);
+                    let a = if lit { 0.95 } else { 0.7 };
+                    ui.painter().rect_filled(r, CornerRadius::same(255), alpha(theme.bg_panel, a));
+                    ui.painter().rect_stroke(
+                        r,
+                        CornerRadius::same(255),
+                        Stroke::new(1.0, alpha(theme.accent, if lit { 0.8 } else { 0.35 })),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().galley(r.min + Vec2::new(11.0, 4.0), galley, theme.fg_primary);
+                };
+                pill(&top_text, true, at_top);
+                pill(&bottom_text, false, at_bottom);
             }
         });
 
@@ -1460,42 +1576,69 @@ pub fn render_editor(
             let d = &ed.docs[ed.active];
             if let Some(total) = d.tail_of {
                 let mb = |b: u64| b as f64 / 1048576.0;
+                let (did, win_start, win_len, busy, dirty) =
+                    (d.id, d.win_start, d.size_bytes as u64, d.poll_inflight, d.dirty);
+                let mid = win_start + win_len / 2;
+                let pct = (mid as f64 / total.max(1) as f64 * 100.0).round();
+                ui.label(
+                    RichText::new(" BIG FILE ")
+                        .size(10.0)
+                        .strong()
+                        .color(theme.status_warn)
+                        .background_color(alpha(theme.status_warn, 0.16)),
+                );
                 ui.label(
                     RichText::new(format!(
-                        "BIG FILE · {:.1}–{:.1} MB of {:.1} MB",
-                        mb(d.win_start),
-                        mb(d.win_start + d.size_bytes as u64),
+                        "showing {:.1}–{:.1} MB of {:.1} MB  ·  {pct:.0}%",
+                        mb(win_start),
+                        mb(win_start + win_len),
                         mb(total)
                     ))
                     .size(10.5)
-                    .color(theme.status_warn),
+                    .color(theme.fg_primary),
                 )
-                .on_hover_text("This file is too big to open whole, so you see it one window at a time. You can edit the window and save: only that part of the file is rewritten. Use the bar, or Start / Earlier / Later / End, to move through it (save first), and Follow at the end to watch it grow.");
-                // Scrub bar: shows where the window sits in the file; click or drag to jump.
-                let (did, win_start, win_len, busy, dirty) =
-                    (d.id, d.win_start, d.size_bytes as u64, d.poll_inflight, d.dirty);
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(150.0, 14.0), egui::Sense::click_and_drag());
-                let track = Rect::from_center_size(rect.center(), Vec2::new(rect.width(), 4.0));
-                ui.painter().rect_filled(track, CornerRadius::same(2), alpha(theme.fg_primary, 0.14));
+                .on_hover_text("This file is too big to open whole, so you see one part of it at a time. You can edit that part and save: only it is rewritten. Scroll past the top/bottom, use the bar, or Start / Earlier / Later / End to move (save first). Find searches the whole file. Follow at the end to watch it grow.");
+                // Position bar: the lit segment is the part loaded now. Click or drag to jump.
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(260.0, 18.0), egui::Sense::click_and_drag());
+                let track = Rect::from_center_size(rect.center(), Vec2::new(rect.width(), 6.0));
+                let hot = resp.hovered() || resp.dragged();
+                ui.painter().rect_filled(track, CornerRadius::same(3), alpha(theme.fg_primary, if hot { 0.2 } else { 0.13 }));
+                // Quarter ticks so distances read at a glance.
+                for q in 1..4 {
+                    let x = track.left() + track.width() * q as f32 / 4.0;
+                    ui.painter().line_segment(
+                        [Pos2::new(x, track.bottom() + 1.0), Pos2::new(x, track.bottom() + 4.0)],
+                        Stroke::new(1.0, alpha(theme.fg_muted, 0.4)),
+                    );
+                }
                 let frac = |b: u64| (b as f32 / total.max(1) as f32).clamp(0.0, 1.0);
-                let x0 = rect.left() + rect.width() * frac(win_start);
-                let x1 = (rect.left() + rect.width() * frac(win_start + win_len)).max(x0 + 4.0);
-                ui.painter().rect_filled(
-                    Rect::from_min_max(Pos2::new(x0, track.top() - 1.0), Pos2::new(x1, track.bottom() + 1.0)),
-                    CornerRadius::same(3),
-                    theme.accent,
-                );
-                let resp = resp.on_hover_text(if dirty {
-                    "Save your changes to move to another part of the file"
-                } else {
-                    "Click or drag to jump to another part of the file"
-                });
+                let x0 = track.left() + track.width() * frac(win_start);
+                let x1 = (track.left() + track.width() * frac(win_start + win_len)).max(x0 + 8.0).min(track.right());
+                let lit = Rect::from_min_max(Pos2::new(x0, track.top() - 2.0), Pos2::new(x1, track.bottom() + 2.0));
+                ui.painter().rect_filled(lit, CornerRadius::same(4), theme.accent);
+                if dirty {
+                    ui.painter().rect_stroke(lit.expand(1.5), CornerRadius::same(5), Stroke::new(1.0, theme.status_warn), egui::StrokeKind::Outside);
+                }
+                if let Some(h) = resp.hover_pos().filter(|_| !dirty) {
+                    let f = ((h.x - track.left()) / track.width()).clamp(0.0, 1.0);
+                    ui.painter().line_segment(
+                        [Pos2::new(h.x.clamp(track.left(), track.right()), rect.top() + 1.0), Pos2::new(h.x.clamp(track.left(), track.right()), rect.bottom() - 1.0)],
+                        Stroke::new(1.5, alpha(theme.fg_primary, 0.7)),
+                    );
+                    resp.clone().on_hover_text_at_pointer(format!(
+                        "Jump to {:.1} MB ({:.0}%)",
+                        mb((f * total as f32) as u64),
+                        f * 100.0
+                    ));
+                } else if dirty {
+                    resp.clone().on_hover_text("Save your changes to move to another part of the file");
+                }
                 if !dirty
                     && !busy
                     && (resp.drag_stopped() || resp.clicked())
                     && let Some(p) = resp.interact_pointer_pos().or(resp.hover_pos())
                 {
-                    let at = (((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0) * total as f32) as u64;
+                    let at = (((p.x - track.left()) / track.width()).clamp(0.0, 1.0) * total as f32) as u64;
                     actions.push(AppAction::EditorWindow(did, WindowMove::Seek(at)));
                 }
             } else if d.read_only {
@@ -1717,6 +1860,18 @@ mod tests {
         assert_eq!(d.content, "one\ntwo\n");
         assert!(d.crlf && !d.dirty && d.conflict.is_none());
         assert_eq!(d.stamp, Some((2, 12)));
+    }
+
+    #[test]
+    fn a_search_hit_is_selected_even_when_the_window_uses_crlf() {
+        let mut ed = EditorState::default();
+        let raw = b"alpha\r\nbeta\r\nNEEDLE here\r\n".to_vec();
+        ed.open_remote("s".into(), ("srv".into(), "u@h:22".into()), "/log".into(), "log".into(), raw.clone(), None);
+        let id = ed.docs[0].id;
+        let at = raw.windows(6).position(|w| w == b"NEEDLE").unwrap();
+        ed.select_bytes(id, &raw, at, at + 6);
+        let (a, b) = ed.docs[0].pending_sel.unwrap();
+        assert_eq!(&ed.docs[0].content[a..b], "NEEDLE");
     }
 
     #[test]

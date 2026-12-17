@@ -139,6 +139,7 @@ dependencies = [
  "chrono",
  "eframe",
  "egui",
+ "memchr",
  "parking_lot",
  "rfd",
  "syntect",
