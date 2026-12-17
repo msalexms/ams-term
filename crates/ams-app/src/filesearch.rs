@@ -88,3 +88,100 @@ mod tests {
         assert_eq!(b[0].0, 100, "backward starts just before `from`");
     }
 }
+
+/// Collects the lines of a file that contain a text, reading it chunk by chunk (a line may be
+/// split across two chunks). Line numbers start at 1.
+pub struct LineFilter {
+    needle: Vec<u8>,
+    ci: bool,
+    carry: Vec<u8>,
+    line_no: u64,
+    cap: usize,
+    pub hits: Vec<(u64, Vec<u8>)>,
+    pub capped: bool,
+}
+
+impl LineFilter {
+    /// With `ci`, `needle` is matched ASCII-case-insensitively.
+    pub fn new(needle: &str, ci: bool, cap: usize) -> Self {
+        let n = if ci { needle.to_ascii_lowercase() } else { needle.to_string() };
+        LineFilter { needle: n.into_bytes(), ci, carry: Vec::new(), line_no: 0, cap, hits: Vec::new(), capped: false }
+    }
+
+    fn check(&mut self, line: &[u8]) {
+        self.line_no += 1;
+        if self.capped || find_bytes(line, &self.needle, self.ci, true).is_none() {
+            return;
+        }
+        if self.hits.len() >= self.cap {
+            self.capped = true;
+        } else {
+            self.hits.push((self.line_no, line.to_vec()));
+        }
+    }
+
+    pub fn push(&mut self, chunk: &[u8]) {
+        let mut data = std::mem::take(&mut self.carry);
+        data.extend_from_slice(chunk);
+        let mut start = 0;
+        while let Some(p) = memchr::memchr(b'\n', &data[start..]) {
+            let mut line = &data[start..start + p];
+            if line.last() == Some(&b'\r') {
+                line = &line[..line.len() - 1];
+            }
+            let line = line.to_vec();
+            self.check(&line);
+            start += p + 1;
+        }
+        self.carry = data[start..].to_vec();
+    }
+
+    /// Flushes the last line (a file that doesn't end with a newline).
+    pub fn finish(&mut self) {
+        if !self.carry.is_empty() {
+            let line = std::mem::take(&mut self.carry);
+            self.check(&line);
+        }
+    }
+
+    /// The matches as text: `  line  content`.
+    pub fn render(&self) -> String {
+        let mut out = String::new();
+        for (n, l) in &self.hits {
+            out.push_str(&format!("{n:>9}  {}\n", String::from_utf8_lossy(l)));
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod line_filter_tests {
+    use super::LineFilter;
+
+    #[test]
+    fn collects_matching_lines_across_chunk_edges() {
+        let text = b"one\nERROR two\nthree\r\nwarn ERROR four\nfive ERR";
+        for cut in 1..text.len() {
+            let mut f = LineFilter::new("error", true, 100);
+            f.push(&text[..cut]);
+            f.push(&text[cut..]);
+            f.finish();
+            let got: Vec<(u64, String)> = f.hits.iter().map(|(n, l)| (*n, String::from_utf8_lossy(l).into_owned())).collect();
+            assert_eq!(got, vec![(2, "ERROR two".to_string()), (4, "warn ERROR four".to_string())], "cut at {cut}");
+        }
+        let mut f = LineFilter::new("ERROR", false, 100);
+        f.push(b"error\nERROR\n");
+        f.finish();
+        assert_eq!(f.hits.len(), 1);
+        assert!(f.render().contains("        2  ERROR"));
+    }
+
+    #[test]
+    fn stops_collecting_at_the_cap() {
+        let mut f = LineFilter::new("x", true, 3);
+        f.push(&b"x\n".repeat(10));
+        f.finish();
+        assert_eq!(f.hits.len(), 3);
+        assert!(f.capped);
+    }
+}

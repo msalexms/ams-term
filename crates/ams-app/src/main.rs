@@ -5,6 +5,7 @@ mod app;
 mod columns;
 mod editor;
 mod filesearch;
+mod logtime;
 mod sftp_view;
 mod fonts;
 mod home;

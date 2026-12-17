@@ -282,6 +282,22 @@ pub enum AppAction {
         from: u64,
     },
     EditorToggleFollow(u64),
+    /// List the lines of the whole file that contain a text, in a new read-only tab.
+    EditorFilterFile {
+        doc_id: u64,
+        query: String,
+        case_sensitive: bool,
+    },
+    /// Go to a moment (`17/12/2026 06:55`, `06:55`) in a log, wherever it is in the file.
+    EditorSeekTime {
+        doc_id: u64,
+        text: String,
+    },
+    /// Close every tab except `keep` (and, with `right_only`, only those to its right).
+    EditorCloseOthers {
+        keep: u64,
+        right_only: bool,
+    },
     EditorDismissConflict(u64),
     EditorClose(u64),
     EditorCloseAfterSave(u64),

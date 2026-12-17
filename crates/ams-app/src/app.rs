@@ -82,6 +82,17 @@ pub enum BgMessage {
         at: u64,
         base: u64,
     },
+    /// A time search found where to open the window.
+    EditorSeek {
+        doc_id: u64,
+        at: u64,
+    },
+    /// Whole-file line filter finished: open it as a read-only tab.
+    EditorFiltered {
+        name: String,
+        text: String,
+        capped: bool,
+    },
     EditorFound {
         doc_id: u64,
         bytes: Vec<u8>,
@@ -985,6 +996,17 @@ impl AmsTermApp {
                         self.editor_ensure_line_base(doc_id, &c);
                     }
                 }
+                BgMessage::EditorSeek { doc_id, at } => {
+                    if let Some(c) = self.egui_ctx.clone() {
+                        self.editor_move_window(doc_id, WindowMove::Seek(at), &c);
+                    }
+                }
+                BgMessage::EditorFiltered { name, text, capped } => {
+                    self.editor.open_filtered(name, text);
+                    if capped {
+                        self.set_toast("Too many matches — showing the first ones. Use a more specific filter.");
+                    }
+                }
                 BgMessage::EditorFound { doc_id, bytes, stamp, tail_of, win_start, sel } => {
                     self.editor.find.message = None;
                     let dirty = self.editor.doc_mut(doc_id).is_none_or(|d| d.dirty);
@@ -1005,7 +1027,11 @@ impl AmsTermApp {
                         if !user && d.dirty {
                             d.conflict = Some("changed outside the editor while you have unsaved edits".into());
                         } else {
+                            let (name, follow) = (d.name.clone(), d.follow);
                             self.editor.reload(doc_id, bytes, stamp, tail_of, win_start, to_end);
+                            if !user && !follow {
+                                self.set_toast(format!("{name} reloaded — it changed outside the editor"));
+                            }
                             if let Some(c) = self.egui_ctx.clone() {
                                 self.editor_ensure_line_base(doc_id, &c);
                             }
@@ -1647,6 +1673,153 @@ impl AmsTermApp {
     }
 
     /// Searches all of a huge file for `query`, then opens the window around the hit.
+    /// Opens a read-only tab with every line of the file that contains `query`.
+    fn editor_filter_file(&mut self, doc_id: u64, query: String, case_sensitive: bool, ctx: &egui::Context) {
+        let Some(doc) = self.editor.doc_mut(doc_id) else { return };
+        if query.is_empty() {
+            return;
+        }
+        const CAP: usize = 20_000;
+        let name = format!("{query} — {}", doc.name);
+        if doc.tail_of.is_none() {
+            // Small file: it is all in memory already.
+            let mut f = crate::filesearch::LineFilter::new(&query, !case_sensitive, CAP);
+            f.push(doc.content.as_bytes());
+            f.finish();
+            let (text, capped) = (f.render(), f.capped);
+            let n = f.hits.len();
+            if n == 0 {
+                self.set_toast(format!("No lines contain “{query}”"));
+                return;
+            }
+            self.editor.open_filtered(format!("{name} ({n})"), text);
+            if capped {
+                self.set_toast("Too many matches — showing the first ones");
+            }
+            return;
+        }
+        let (sid, path) = (doc.session_id.clone(), doc.path.clone());
+        let sftp = if sid.is_empty() {
+            None
+        } else {
+            match self.manager.get_session(&sid).and_then(|s| s.sftp()) {
+                Some(f) => Some(f),
+                None => {
+                    self.set_error_toast("Filter failed: the SSH session is closed".to_string());
+                    return;
+                }
+            }
+        };
+        let (tid, done, total) = self.begin_transfer(format!("Filtering {path}"));
+        let tx = self.bg_tx.clone();
+        let ctx2 = ctx.clone();
+        self.runtime.spawn(async move {
+            use std::sync::atomic::Ordering;
+            let result: Result<(String, usize, bool), String> = async {
+                let size = match &sftp {
+                    Some(f) => f.stat(&path).await.map_err(|e| e.to_string())?.size,
+                    None => tokio::fs::metadata(&path).await.map_err(|e| e.to_string())?.len(),
+                };
+                total.store(size, Ordering::Relaxed);
+                let mut filter = crate::filesearch::LineFilter::new(&query, !case_sensitive, CAP);
+                let mut off = 0u64;
+                while off < size && !filter.capped {
+                    let len = crate::filesearch::CHUNK.min(size - off) as usize;
+                    let chunk = match &sftp {
+                        Some(f) => f.read_range(&path, off, len, None).await.map_err(|e| e.to_string())?,
+                        None => {
+                            use tokio::io::{AsyncReadExt, AsyncSeekExt};
+                            let mut file = tokio::fs::File::open(&path).await.map_err(|e| e.to_string())?;
+                            file.seek(std::io::SeekFrom::Start(off)).await.map_err(|e| e.to_string())?;
+                            let mut buf = Vec::new();
+                            file.take(len as u64).read_to_end(&mut buf).await.map_err(|e| e.to_string())?;
+                            buf
+                        }
+                    };
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    off += chunk.len() as u64;
+                    filter.push(&chunk);
+                    done.store(off.min(size), Ordering::Relaxed);
+                }
+                filter.finish();
+                Ok((filter.render(), filter.hits.len(), filter.capped))
+            }
+            .await;
+            let _ = tx.send(BgMessage::TransferFinished(tid));
+            let _ = tx.send(match result {
+                Ok((_, 0, _)) => BgMessage::InfoToast(format!("No lines contain “{query}”")),
+                Ok((text, n, capped)) => BgMessage::EditorFiltered { name: format!("{name} ({n}{})", if capped { "+" } else { "" }), text, capped },
+                Err(e) => BgMessage::ErrorToast(format!("Filter failed: {e}")),
+            });
+            ctx2.request_repaint();
+        });
+    }
+
+    /// Jumps to a time in a log (`17/12/2026 06:55`, or `06:55` on the day the file is on).
+    fn editor_seek_time(&mut self, doc_id: u64, text: String, ctx: &egui::Context) {
+        let Some(doc) = self.editor.doc_mut(doc_id) else { return };
+        let day = crate::logtime::first_time(doc.content.as_bytes()).map(|t| t.date());
+        let Some(target) = crate::logtime::parse_target(&text, day) else {
+            self.set_error_toast("Type a line number, or a time like 06:55 or 17/12/2026 06:55:30");
+            return;
+        };
+        if doc.tail_of.is_none() {
+            // Whole file in memory: find the line and select it.
+            if !self.editor.goto_time(doc_id, target) {
+                self.set_toast("Nothing at or after that time in this file");
+            }
+            return;
+        }
+        if doc.dirty {
+            self.set_toast("Save your changes first to jump to another part of the file");
+            return;
+        }
+        let (sid, path) = (doc.session_id.clone(), doc.path.clone());
+        let total = doc.tail_of.unwrap_or(0);
+        let sftp = if sid.is_empty() {
+            None
+        } else {
+            match self.manager.get_session(&sid).and_then(|s| s.sftp()) {
+                Some(f) => Some(f),
+                None => {
+                    self.set_error_toast("The SSH session is closed".to_string());
+                    return;
+                }
+            }
+        };
+        self.set_toast("Looking for that time…");
+        let tx = self.bg_tx.clone();
+        let ctx2 = ctx.clone();
+        self.runtime.spawn(async move {
+            // Each probe is a small read; a 100 MB file takes about a dozen of them.
+            let reader = |at: u64, len: usize| {
+                let (sftp, path) = (sftp.clone(), path.clone());
+                async move {
+                    match &sftp {
+                        Some(f) => f.read_range(&path, at, len, None).await.unwrap_or_default(),
+                        None => {
+                            use tokio::io::{AsyncReadExt, AsyncSeekExt};
+                            let Ok(mut file) = tokio::fs::File::open(&path).await else { return Vec::new() };
+                            if file.seek(std::io::SeekFrom::Start(at)).await.is_err() {
+                                return Vec::new();
+                            }
+                            let mut buf = Vec::new();
+                            let _ = file.take(len as u64).read_to_end(&mut buf).await;
+                            buf
+                        }
+                    }
+                }
+            };
+            let _ = tx.send(match crate::logtime::seek_time(total, target, reader).await {
+                Some(at) => BgMessage::EditorSeek { doc_id, at },
+                None => BgMessage::ErrorToast("Could not find that time".to_string()),
+            });
+            ctx2.request_repaint();
+        });
+    }
+
     fn editor_find_file(
         &mut self,
         doc_id: u64,
@@ -1837,23 +2010,31 @@ impl AmsTermApp {
     /// Follow mode: every ~1.5 s check followed files and reload the ones that changed.
     fn editor_poll_follow(&mut self, ctx: &egui::Context) {
         let interval = Duration::from_millis(1500);
+        // Files that aren't being followed are checked every few seconds while they are on screen,
+        // so a change made elsewhere shows up (or raises the conflict banner) without a manual reload.
+        let watch_every = Duration::from_secs(4);
         let mut any = false;
-        let mut due: Vec<(u64, Option<(u64, u64)>)> = Vec::new();
-        for d in &mut self.editor.docs {
-            if !d.follow {
+        let mut due: Vec<(u64, Option<(u64, u64)>, bool)> = Vec::new();
+        let (visible, active) = (self.editor.visible, self.editor.active);
+        for (idx, d) in self.editor.docs.iter_mut().enumerate() {
+            let every = if d.follow {
+                interval
+            } else if visible && idx == active && d.tail_of.is_none() && !d.saving && d.conflict.is_none() && d.stamp.is_some() {
+                watch_every
+            } else {
                 continue;
-            }
+            };
             any = true;
-            if d.poll_inflight || d.last_poll.is_some_and(|t| t.elapsed() < interval) {
+            if d.poll_inflight || d.last_poll.is_some_and(|t| t.elapsed() < every) {
                 continue;
             }
             d.last_poll = Some(std::time::Instant::now());
-            due.push((d.id, d.stamp));
+            due.push((d.id, d.stamp, d.follow));
         }
         if any {
-            ctx.request_repaint_after(interval);
+            ctx.request_repaint_after(watch_every.min(interval));
         }
-        for (doc_id, known) in due {
+        for (doc_id, known, follow) in due {
             let Some(doc) = self.editor.doc_mut(doc_id) else { continue };
             let (sid, path) = (doc.session_id.clone(), doc.path.clone());
             doc.poll_inflight = true;
@@ -1887,7 +2068,7 @@ impl AmsTermApp {
                             stamp: f.stamp,
                             tail_of: f.tail_of,
                             win_start: f.win_start,
-                            to_end: true,
+                            to_end: follow,
                             user: false,
                         });
                     }
@@ -2440,6 +2621,35 @@ impl AmsTermApp {
                 AppAction::EditorWindow(doc_id, mv) => self.editor_move_window(doc_id, mv, ctx),
                 AppAction::EditorFindFile { doc_id, query, case_sensitive, forward, from } => {
                     self.editor_find_file(doc_id, query, case_sensitive, forward, from, ctx)
+                }
+                AppAction::EditorFilterFile { doc_id, query, case_sensitive } => {
+                    self.editor_filter_file(doc_id, query, case_sensitive, ctx)
+                }
+                AppAction::EditorSeekTime { doc_id, text } => self.editor_seek_time(doc_id, text, ctx),
+                AppAction::EditorCloseOthers { keep, right_only } => {
+                    let pos = self.editor.docs.iter().position(|d| d.id == keep).unwrap_or(0);
+                    let victims: Vec<u64> = self
+                        .editor
+                        .docs
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, d)| d.id != keep && (!right_only || *i > pos))
+                        .map(|(_, d)| d.id)
+                        .collect();
+                    let mut kept_dirty = 0;
+                    for id in victims {
+                        if self.editor.docs.iter().any(|d| d.id == id && d.dirty) {
+                            kept_dirty += 1;
+                        } else {
+                            self.editor.close_doc(id);
+                        }
+                    }
+                    if let Some(i) = self.editor.docs.iter().position(|d| d.id == keep) {
+                        self.editor.active = i;
+                    }
+                    if kept_dirty > 0 {
+                        self.set_toast(format!("{kept_dirty} file(s) with unsaved changes were left open"));
+                    }
                 }
                 AppAction::EditorToggleFollow(doc_id) => {
                     if let Some(d) = self.editor.doc_mut(doc_id) {

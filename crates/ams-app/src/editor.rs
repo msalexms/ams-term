@@ -284,6 +284,36 @@ impl EditorState {
         note
     }
 
+    /// Selects the first line at or after `target` in a document held whole in memory.
+    pub fn goto_time(&mut self, id: u64, target: chrono::NaiveDateTime) -> bool {
+        let Some(d) = self.doc_mut(id) else { return false };
+        let mut off = 0usize;
+        for l in d.content.split_inclusive('\n') {
+            if crate::logtime::parse_log_time(l.as_bytes()).is_some_and(|t| t >= target) {
+                d.pending_sel = Some((off, off));
+                d.scroll_to_sel = true;
+                d.want_focus = true;
+                return true;
+            }
+            off += l.len();
+        }
+        false
+    }
+
+    /// A read-only tab holding the result of a filter (not a file on disk or on a server).
+    pub fn open_filtered(&mut self, name: String, text: String) {
+        let path = format!("filter://{name}");
+        if let Some(idx) = self.docs.iter().position(|d| d.path == path) {
+            self.docs.remove(idx);
+        }
+        let n = text.len();
+        self.open_remote(String::new(), ("Filter".into(), String::new()), path, name, text.into_bytes(), None);
+        if let Some(d) = self.docs.last_mut() {
+            d.read_only = true;
+            d.size_bytes = n;
+        }
+    }
+
     pub fn close_doc(&mut self, id: u64) {
         if let Some(idx) = self.docs.iter().position(|d| d.id == id) {
             self.docs.remove(idx);
@@ -1026,6 +1056,34 @@ pub fn render_editor(
                                     actions.push(AppAction::EditorClose(d.id));
                                 }
                             }
+                            let many = ed.docs.len() > 1;
+                            resp.clone().context_menu(|ui| {
+                                if ui.button("Close").clicked() {
+                                    if d.dirty {
+                                        ed.confirm_close = Some(d.id);
+                                    } else {
+                                        actions.push(AppAction::EditorClose(d.id));
+                                    }
+                                    ui.close();
+                                }
+                                if many && ui.button("Close others").clicked() {
+                                    actions.push(AppAction::EditorCloseOthers { keep: d.id, right_only: false });
+                                    ui.close();
+                                }
+                                if many && ui.button("Close to the right").clicked() {
+                                    actions.push(AppAction::EditorCloseOthers { keep: d.id, right_only: true });
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if !d.path.starts_with("filter://") && ui.button("Copy path").clicked() {
+                                    ui.ctx().copy_text(d.path.clone());
+                                    ui.close();
+                                }
+                                if !d.session_id.is_empty() && ui.button("Go to its terminal").clicked() {
+                                    actions.push(AppAction::EditorGotoSession(d.session_id.clone()));
+                                    ui.close();
+                                }
+                            });
                             let where_ = if d.session_id.is_empty() {
                                 "On this PC".to_string()
                             } else {
@@ -1172,10 +1230,11 @@ pub fn render_editor(
                         actions.push(AppAction::EditorDismissConflict(cid));
                     }
                 } else if ed.find.goto_open {
-                    ui.label(RichText::new("Go to line").size(12.0).color(theme.fg_muted));
+                    ui.label(RichText::new("Go to line or time").size(12.0).color(theme.fg_muted));
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut ed.find.goto)
-                            .desired_width(90.0)
+                            .hint_text("1234  ·  06:55  ·  17/12/2026 06:55")
+                            .desired_width(230.0)
                             .font(FontId::monospace(12.5)),
                     );
                     if ed.find.focus {
@@ -1183,8 +1242,12 @@ pub fn render_editor(
                         ed.find.focus = false;
                     }
                     if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                        if let Ok(n) = ed.find.goto.trim().parse::<usize>() {
+                        if ed.find.goto.trim().parse::<usize>().is_err() && !ed.find.goto.trim().is_empty() {
+                            actions.push(AppAction::EditorSeekTime { doc_id: ed.docs[ed.active].id, text: ed.find.goto.clone() });
+                        } else if let Ok(n) = ed.find.goto.trim().parse::<usize>() {
                             let d = &mut ed.docs[ed.active];
+                            // Line numbers in a big file's window are the file's own numbers.
+                            let n = n.saturating_sub((d.line_base.max(1) - 1) as usize).max(1);
                             let mut off = 0;
                             for (i, l) in d.content.split_inclusive('\n').enumerate() {
                                 if i + 1 >= n {
@@ -1249,6 +1312,27 @@ pub fn render_editor(
                     }
                     if chip(ui, "↓", theme).clicked() {
                         next = true;
+                    }
+                    for word in ["ERROR", "WARN"] {
+                        if chip(ui, word, theme)
+                            .on_hover_text(format!("Jump to the next {word} (searches the whole file)"))
+                            .clicked()
+                        {
+                            ed.find.query = word.to_string();
+                            ed.find.case_sensitive = true;
+                            next = true;
+                        }
+                    }
+                    if chip(ui, "Filter", theme)
+                        .on_hover_text("Open a new tab with only the lines that contain this text (the whole file)")
+                        .clicked()
+                        && !ed.find.query.is_empty()
+                    {
+                        actions.push(AppAction::EditorFilterFile {
+                            doc_id: ed.docs[ed.active].id,
+                            query: ed.find.query.clone(),
+                            case_sensitive: ed.find.case_sensitive,
+                        });
                     }
                     if chip(ui, if ed.find.replace_open { "Replace ▾" } else { "Replace ▸" }, theme).clicked() {
                         ed.find.replace_open = !ed.find.replace_open;
@@ -1859,7 +1943,9 @@ pub fn render_editor(
             {
                 let col = origin_color(theme, d);
                 let remote = !d.session_id.is_empty();
-                let text = if remote {
+                let text = if d.path.starts_with("filter://") {
+                    "●  Filtered view — read-only".to_string()
+                } else if remote {
                     origin_label(&d.origin, &d.origin_detail)
                 } else {
                     "●  This PC".to_string()
@@ -2302,6 +2388,29 @@ mod tests {
         let v = mini_rows(text, 5);
         assert_eq!(v.len(), 5);
         assert!(v.iter().any(|(_, f)| *f == 2) && v.iter().any(|(_, f)| *f == 1));
+    }
+
+    #[test]
+    fn a_filter_result_is_a_read_only_tab_that_replaces_its_older_self() {
+        let mut ed = EditorState::default();
+        ed.open_filtered("ERROR — a.log (2)".into(), "        2  ERROR x\n".into());
+        ed.open_filtered("ERROR — a.log (2)".into(), "        2  ERROR y\n".into());
+        assert_eq!(ed.docs.len(), 1);
+        assert!(ed.docs[0].read_only && ed.docs[0].path.starts_with("filter://"));
+        assert!(ed.docs[0].content.contains("ERROR y"));
+    }
+
+    #[test]
+    fn go_to_a_time_selects_that_line() {
+        let mut ed = EditorState::default();
+        let text = "[17/12/2026 00:00:00] a\n    trace\n[17/12/2026 00:00:05] b\n[17/12/2026 00:00:09] c\n";
+        ed.open_remote("".into(), ("x".into(), "".into()), "/l".into(), "l".into(), text.as_bytes().to_vec(), None);
+        let id = ed.docs[0].id;
+        let at = |s: &str| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").unwrap();
+        assert!(ed.goto_time(id, at("2026-12-17 00:00:04")));
+        let b = text.find("[17/12/2026 00:00:05]").unwrap();
+        assert_eq!(ed.docs[0].pending_sel, Some((b, b)));
+        assert!(!ed.goto_time(id, at("2027-01-01 00:00:00")));
     }
 
     #[test]
