@@ -236,6 +236,25 @@ fn island_panel(id: &'static str, side: ams_core::IslandSide) -> (egui::Panel, e
     }
 }
 
+thread_local! {
+    /// CPU time of each `ui()` call, only read by the `AMS_BENCH` dev aid.
+    static CPU_MS: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct CpuTimer(Instant);
+
+impl Drop for CpuTimer {
+    fn drop(&mut self) {
+        let ms = self.0.elapsed().as_secs_f32() * 1000.0;
+        CPU_MS.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.len() < 100_000 {
+                c.push(ms);
+            }
+        });
+    }
+}
+
 struct PendingDrop {
     session_id: SessionId,
     host: String,
@@ -314,6 +333,7 @@ pub struct AmsTermApp {
     island_w: [f32; 2],
     /// Place the dock from settings on the next frame (startup / reset); afterwards egui remembers drags.
     dock_place: bool,
+    dock_last_screen: Vec2,
     applied_glass: Option<bool>,
     clipboard: Option<arboard::Clipboard>,
     bg_tx: mpsc::UnboundedSender<BgMessage>,
@@ -393,6 +413,7 @@ impl AmsTermApp {
             island_drag: None,
             island_w: [300.0, 360.0],
             dock_place: true,
+            dock_last_screen: Vec2::ZERO,
             applied_glass: None,
             clipboard: arboard::Clipboard::new().ok(),
             bg_tx,
@@ -2841,6 +2862,7 @@ impl AmsTermApp {
 
 impl eframe::App for AmsTermApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let _cpu = CpuTimer(Instant::now());
         let ctx = ui.ctx().clone();
         if let Some((target, last, dts)) = &mut self.bench {
             dts.push(last.elapsed().as_secs_f32() * 1000.0);
@@ -2854,6 +2876,12 @@ impl eframe::App for AmsTermApp {
                     "AMS_BENCH frames={} p50={:.1}ms p95={:.1}ms max={:.1}ms",
                     v.len(), p(0.5), p(0.95), v[v.len() - 1]
                 );
+                let mut c: Vec<f32> = CPU_MS.with(|c| c.borrow().iter().skip(30).copied().collect());
+                c.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                if !c.is_empty() {
+                    let q = |f: f32| c[((c.len() - 1) as f32 * f) as usize];
+                    eprintln!("AMS_BENCH ui_cpu p50={:.2}ms p95={:.2}ms max={:.2}ms", q(0.5), q(0.95), c[c.len() - 1]);
+                }
                 std::process::exit(0);
             }
         }
@@ -4462,6 +4490,10 @@ impl eframe::App for AmsTermApp {
         // ====================================================================
         // 6. Floating dock
         // ====================================================================
+        // Until the user moves it, the dock stays glued to the bottom; a saved spot scales with the window.
+        let screen_size = ctx.content_rect().size();
+        let dock_resized = (screen_size - self.dock_last_screen).abs().max_elem() > 0.5;
+        self.dock_last_screen = screen_size;
         render_dock(
             &ctx,
             &self.atlas,
@@ -4487,7 +4519,7 @@ impl eframe::App for AmsTermApp {
                 },
                 opacity: settings.dock_opacity.clamp(0.3, 1.0),
                 saved_pos: settings.dock_pos,
-                place: self.dock_place,
+                place: self.dock_place || dock_resized || settings.dock_pos.is_none(),
             },
             &settings.keybindings,
             &theme,
@@ -5035,6 +5067,16 @@ fn render_dock(
         };
         area = area.current_pos(pos);
     }
+    let drag_flag = egui::Id::NULL.with("ams_dock_dragging");
+    let dragging = ctx.data(|d| d.get_temp::<bool>(drag_flag)).unwrap_or(false);
+    if dragging {
+        area = egui::Area::new(egui::Id::NULL.with("ams_dock"))
+            .order(egui::Order::Foreground)
+            .movable(true)
+            .sense(egui::Sense::click_and_drag())
+            .constrain(true)
+            .pivot(egui::Align2::CENTER_BOTTOM);
+    }
     let out = area
         .show(ctx, |ui| {
             egui::Frame::new()
@@ -5172,6 +5214,7 @@ fn render_dock(
                 });
         });
     let r = out.response;
+    ctx.data_mut(|d| d.insert_temp(drag_flag, r.dragged()));
     if r.drag_stopped() && screen.width() > 1.0 && screen.height() > 1.0 {
         actions.push(AppAction::SetDockPos(Some([
             r.rect.center().x / screen.width(),

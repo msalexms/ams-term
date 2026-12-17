@@ -26,6 +26,8 @@ const FIND_H: f32 = 40.0;
 struct HlCache {
     key: u64,
     job: Arc<LayoutJob>,
+    /// The laid-out result for this job at one display scale, so unchanged frames skip layout.
+    galley: Option<(u32, Arc<egui::Galley>)>,
 }
 
 pub struct EditorDoc {
@@ -57,6 +59,9 @@ pub struct EditorDoc {
     pub poll_inflight: bool,
     pub last_poll: Option<std::time::Instant>,
     hl: Option<HlCache>,
+    /// (content hash, cursor char index) → (line, col); (content hash) → line count.
+    cur_cache: Option<(u64, usize, (usize, usize))>,
+    lines_cache: Option<(u64, usize)>,
     syn: Option<syntax::SyntectCache>,
     pending_sel: Option<(usize, usize)>,
     scroll_to_sel: bool,
@@ -89,10 +94,35 @@ pub struct EditorState {
     next_id: u64,
 }
 
+/// Fast non-cryptographic hash (8 bytes per step) — about 10× quicker than SipHash on big text,
+/// which matters because the editor fingerprints the whole document every frame.
 fn hash_str(s: &str) -> u64 {
-    let mut h = DefaultHasher::new();
-    s.hash(&mut h);
-    h.finish()
+    let b = s.as_bytes();
+    let mut h: u64 = 0x9E37_79B9_7F4A_7C15 ^ (b.len() as u64);
+    let mut chunks = b.chunks_exact(8);
+    for c in &mut chunks {
+        let v = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        h = (h ^ v).wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+        h ^= h >> 32;
+    }
+    for &x in chunks.remainder() {
+        h = (h ^ x as u64).wrapping_mul(0x0100_0000_01B3);
+    }
+    h ^ (h >> 29)
+}
+
+/// 1-based line and column of the character at `char_idx`.
+fn line_col(content: &str, char_idx: usize) -> (usize, usize) {
+    let (mut ln, mut col) = (1usize, 1usize);
+    for ch in content.chars().take(char_idx) {
+        if ch == '\n' {
+            ln += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    (ln, col)
 }
 
 impl EditorState {
@@ -168,6 +198,8 @@ impl EditorState {
             poll_inflight: false,
             last_poll: None,
             hl: None,
+            cur_cache: None,
+            lines_cache: None,
             syn: None,
             pending_sel: None,
             scroll_to_sel: false,
@@ -1099,7 +1131,18 @@ pub fn render_editor(
     let (row_h, cell_w) = ctx.fonts_mut(|f| (f.row_height(&font), f.glyph_width(&font, '0')));
     let pal = Palette::from_theme(theme);
     let theme_key = theme.kind as u8 as u64;
-    let line_count = ed.docs[ed.active].content.bytes().filter(|b| *b == b'\n').count() + 1;
+    let content_key = hash_str(&ed.docs[ed.active].content);
+    let line_count = {
+        let d = &mut ed.docs[ed.active];
+        match d.lines_cache {
+            Some((k, n)) if k == content_key => n,
+            _ => {
+                let n = d.content.bytes().filter(|b| *b == b'\n').count() + 1;
+                d.lines_cache = Some((content_key, n));
+                n
+            }
+        }
+    };
     let digits = line_count.to_string().len().max(3);
     let gutter_w = if settings.editor_line_numbers { digits as f32 * cell_w + 26.0 } else { 10.0 };
 
@@ -1184,12 +1227,20 @@ pub fn render_editor(
                         let s = text.as_str();
                         let ww = if wrap { wrap_width } else { f32::INFINITY };
                         let mut h = DefaultHasher::new();
-                        s.hash(&mut h);
+                        hash_str(s).hash(&mut h);
                         ww.to_bits().hash(&mut h);
                         font_size.to_bits().hash(&mut h);
                         lang.id.hash(&mut h);
                         theme_key.hash(&mut h);
                         let key = h.finish();
+                        let ppp = ui.ctx().pixels_per_point().to_bits();
+                        if let Some(c) = &doc.hl
+                            && c.key == key
+                            && let Some((p, g)) = &c.galley
+                            && *p == ppp
+                        {
+                            return g.clone();
+                        }
                         let job = match &doc.hl {
                             Some(c) if c.key == key => c.job.clone(),
                             _ => {
@@ -1198,12 +1249,12 @@ pub fn render_editor(
                                 } else {
                                     syntax::highlight_doc(&mut doc.syn, s, &doc_name, lang, rule.syntax != "auto", &pal, font.clone(), ww)
                                 };
-                                let job = Arc::new(job);
-                                doc.hl = Some(HlCache { key, job: job.clone() });
-                                job
+                                Arc::new(job)
                             }
                         };
-                        ui.fonts_mut(|f| f.layout_job((*job).clone()))
+                        let galley = ui.fonts_mut(|f| f.layout_job((*job).clone()));
+                        doc.hl = Some(HlCache { key, job, galley: Some((ppp, galley.clone())) });
+                        galley
                     };
                     let mut edit = |ui: &mut Ui| {
                         egui::TextEdit::multiline(&mut doc.content)
@@ -1244,9 +1295,15 @@ pub fn render_editor(
                             Pos2::new(clip.right(), r.bottom()),
                         );
                         ui.painter().rect_filled(line_rect, CornerRadius::ZERO, alpha(theme.fg_primary, 0.035));
-                        let prefix: String = doc_chars_before(&doc.content, prim.index.0);
-                        let ln = prefix.matches('\n').count() + 1;
-                        let col = prefix.rsplit('\n').next().map(|l| l.chars().count()).unwrap_or(0) + 1;
+                        let (ln, col) = match doc.cur_cache {
+                            Some((k, i, lc)) if k == content_key && i == prim.index.0 => lc,
+                            _ => {
+                                let lc = line_col(&doc.content, prim.index.0);
+                                // Text edited this very frame: don't cache under the old fingerprint.
+                                doc.cur_cache = (!changed).then_some((content_key, prim.index.0, lc));
+                                lc
+                            }
+                        };
                         let sel = if range.is_empty() {
                             0
                         } else {
@@ -1476,11 +1533,6 @@ impl EditorState {
             d.want_focus = true;
         }
     }
-}
-
-fn doc_chars_before(content: &str, char_idx: usize) -> String {
-    // Only the current line prefix and newline count are needed; cheap for typical files.
-    content.chars().take(char_idx).collect()
 }
 
 fn fmt_size(n: usize) -> String {

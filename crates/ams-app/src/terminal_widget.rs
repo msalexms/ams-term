@@ -714,7 +714,7 @@ pub fn render_terminal_pane(
                     .min(0.05);
                 let d = target - prev;
                 if d.x.abs() <= cell_w * 10.0 && d.y.abs() <= cell_h * 3.0 {
-                    let k = 1.0 - (-dt / 0.05).exp();
+                    let k = 1.0 - (-dt / 0.022).exp();
                     pos = prev + d * k;
                     if (target - pos).length() < 0.4 {
                         pos = target;
@@ -755,14 +755,14 @@ pub fn render_terminal_pane(
             let col = theme.cursor_bg;
             match shape {
                 CursorShape::Beam => {
-                    let w = 1.6;
+                    let w = 2.2;
                     let h = cell_h * open.max(0.001);
                     let r = Rect::from_min_size(
                         Pos2::new(pos.x, pos.y + (cell_h - h) * 0.5),
                         Vec2::new(w, h),
                     );
                     let c = if capture_keys { col } else { col.gamma_multiply(0.55) };
-                    painter.rect_filled(r, CornerRadius::same(1), c);
+                    painter.rect_filled(r, CornerRadius::same(2), c);
                 }
                 CursorShape::Underline => {
                     let w = cell_w * open.max(0.001);
