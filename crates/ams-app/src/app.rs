@@ -2678,6 +2678,37 @@ impl AmsTermApp {
                         ctx2.request_repaint();
                     });
                 }
+                AppAction::SftpRename { session_id, from, to } => {
+                    let Some(sess) = self.manager.get_session(&session_id) else {
+                        continue;
+                    };
+                    let Some(sftp) = sess.sftp() else { continue };
+                    let cur = self.sidebar.sftp.current_path.clone();
+                    let tx = self.bg_tx.clone();
+                    let ctx2 = ctx.clone();
+                    self.runtime.spawn(async move {
+                        match sftp.rename(&from, &to).await {
+                            Ok(()) => {
+                                if let Ok(entries) = sftp.list_dir(&cur).await {
+                                    let _ = tx.send(BgMessage::SftpListed {
+                                        session_id,
+                                        path: cur,
+                                        entries,
+                                        resolved_home: None,
+                                    });
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx.send(BgMessage::SftpError {
+                                    session_id,
+                                    error: format!("Rename failed: {e}"),
+                                    from_follow: false,
+                                });
+                            }
+                        }
+                        ctx2.request_repaint();
+                    });
+                }
                 AppAction::SftpDownloadMany { session_id, items } => {
                     let Some(dir) = rfd::FileDialog::new().set_title("Download to folder").pick_folder() else {
                         continue;

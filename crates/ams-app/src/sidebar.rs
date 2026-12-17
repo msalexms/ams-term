@@ -1500,6 +1500,41 @@ fn render_sftp_tab(
         });
     }
 
+    // Rename: an inline field under the toolbar.
+    if state.sftp.renaming.is_some() {
+        let mut outcome: Option<bool> = None;
+        if let Some((_, buf)) = state.sftp.renaming.as_mut() {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Rename").size(11.0).color(theme.accent));
+                let r = ui.add(egui::TextEdit::singleline(buf).desired_width((ui.available_width() - 96.0).max(60.0)));
+                if !r.has_focus() && !r.lost_focus() {
+                    r.request_focus();
+                }
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if ui.small_button("OK").clicked() || enter {
+                    outcome = Some(true);
+                } else if ui.small_button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    outcome = Some(false);
+                }
+            });
+        }
+        if let Some(ok) = outcome {
+            if let Some((path, name)) = state.sftp.renaming.take()
+                && ok
+            {
+                let name = name.trim().to_string();
+                let (parent, old) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
+                if !name.is_empty() && name != old && !name.contains('/') {
+                    actions.push(AppAction::SftpRename {
+                        session_id: sid.to_string(),
+                        to: format!("{parent}/{name}"),
+                        from: path,
+                    });
+                }
+            }
+        }
+    }
+
     // Several entries selected (Ctrl/Shift-click): quick actions.
     let sel_n = state.sftp.selected.len();
     if let Some(items) = state.sftp.pending_delete_many.clone() {
@@ -1606,13 +1641,9 @@ fn render_sftp_tab(
                     Sense::click(),
                 );
                 let row_id = response.id;
-                let perms_str = entry
-                    .permissions
-                    .map(|p| format!("{:04o}", p & 0o7777))
-                    .unwrap_or_default();
                 let response = response
                     .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text(format!("{}  {}", entry.path, perms_str));
+                    .on_hover_text(entry_tooltip(entry));
                 // `contains_pointer`, not `hovered`: the row's own buttons sit on top and would steal hover,
     // making them vanish as soon as the pointer reaches them.
     let row_hovered = response.contains_pointer();
@@ -1760,6 +1791,19 @@ fn render_sftp_tab(
                         });
                     }
                 }
+
+                // Right-click: like a file manager, acts on the selection if the row is in it,
+                // otherwise on this row alone.
+                if entry.name != ".." {
+                    if response.secondary_clicked() && !state.sftp.selected.contains(&entry.path) {
+                        state.sftp.selected.clear();
+                        state.sftp.selected.insert(entry.path.clone());
+                        state.sftp.sel_anchor = Some(entry.path.clone());
+                    }
+                    response.context_menu(|ui| {
+                        sftp_context_menu(ui, state, entry, &entries, sid, actions);
+                    });
+                }
             }
         });
 }
@@ -1808,6 +1852,143 @@ mod select_tests {
         let mut got: Vec<_> = sel.iter().cloned().collect();
         got.sort();
         assert_eq!(got, ["a", "b"]);
+    }
+}
+
+/// Hover card for a remote entry: path, kind, size, modified time and permissions.
+fn entry_tooltip(e: &ams_core::SftpEntry) -> String {
+    let kind = if e.is_symlink {
+        "Link"
+    } else if e.is_dir {
+        "Folder"
+    } else {
+        "File"
+    };
+    let mut t = format!("{}\n{kind}", e.path);
+    if !e.is_dir {
+        t.push_str(&format!("  ·  {} ({} bytes)", format_bytes(e.size), e.size));
+    }
+    if let Some(m) = e.modified_unix
+        && let Some(dt) = chrono::DateTime::from_timestamp(m as i64, 0)
+    {
+        t.push_str(&format!(
+            "\nModified  {}",
+            dt.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S")
+        ));
+    }
+    if let Some(p) = e.permissions {
+        t.push_str(&format!("\nPermissions  {}  ({:04o})", perm_string(p, e.is_dir, e.is_symlink), p & 0o7777));
+    }
+    t
+}
+
+/// `rwxr-xr-x` style permissions with a leading type letter.
+fn perm_string(mode: u32, is_dir: bool, is_symlink: bool) -> String {
+    let mut s = String::from(if is_symlink {
+        'l'
+    } else if is_dir {
+        'd'
+    } else {
+        '-'
+    });
+    for (i, c) in "rwxrwxrwx".chars().enumerate() {
+        s.push(if mode & (1 << (8 - i)) != 0 { c } else { '-' });
+    }
+    s
+}
+
+fn sftp_context_menu(
+    ui: &mut Ui,
+    state: &mut SidebarState,
+    entry: &ams_core::SftpEntry,
+    entries: &[ams_core::SftpEntry],
+    sid: &str,
+    actions: &mut Vec<AppAction>,
+) {
+    let multi = state.sftp.selected.len() > 1 && state.sftp.selected.contains(&entry.path);
+    let picked: Vec<&ams_core::SftpEntry> = if multi {
+        entries.iter().filter(|e| state.sftp.selected.contains(&e.path)).collect()
+    } else {
+        vec![entry]
+    };
+    if multi {
+        ui.label(RichText::new(format!("{} selected", picked.len())).size(11.0).weak());
+        ui.separator();
+    } else if ui.button(if entry.is_dir { "Open folder" } else { "Open in editor" }).clicked() {
+        actions.push(if entry.is_dir {
+            AppAction::SftpNavigate { session_id: sid.to_string(), path: entry.path.clone() }
+        } else {
+            AppAction::SftpOpenPreview {
+                session_id: sid.to_string(),
+                remote_path: entry.path.clone(),
+                file_name: entry.name.clone(),
+            }
+        });
+        ui.close();
+    }
+    let files: Vec<(String, String)> = picked.iter().filter(|e| !e.is_dir).map(|e| (e.path.clone(), e.name.clone())).collect();
+    if !files.is_empty() && ui.button(if files.len() > 1 { format!("Download {} files…", files.len()) } else { "Download…".to_string() }).clicked() {
+        actions.push(if files.len() == 1 {
+            AppAction::SftpDownload {
+                session_id: sid.to_string(),
+                remote_path: files[0].0.clone(),
+                file_name: files[0].1.clone(),
+            }
+        } else {
+            AppAction::SftpDownloadMany { session_id: sid.to_string(), items: files }
+        });
+        ui.close();
+    }
+    if ui.button(if multi { "Copy paths" } else { "Copy path" }).clicked() {
+        let text = picked.iter().map(|e| e.path.as_str()).collect::<Vec<_>>().join("\n");
+        ui.ctx().copy_text(text);
+        ui.close();
+    }
+    if !multi && ui.button("Rename…").clicked() {
+        state.sftp.renaming = Some((entry.path.clone(), entry.name.clone()));
+        ui.close();
+    }
+    ui.separator();
+    if ui.button(if multi { format!("Delete {} items…", picked.len()) } else { "Delete".to_string() }).clicked() {
+        if multi {
+            state.sftp.pending_delete_many = Some(picked.iter().map(|e| (e.path.clone(), e.is_dir)).collect());
+        } else {
+            state.sftp.pending_delete = Some((entry.path.clone(), entry.is_dir));
+        }
+        ui.close();
+    }
+    if multi && ui.button("Clear selection").clicked() {
+        state.sftp.selected.clear();
+        ui.close();
+    }
+}
+
+#[cfg(test)]
+mod entry_info_tests {
+    use super::{entry_tooltip, perm_string};
+
+    #[test]
+    fn permissions_read_like_ls() {
+        assert_eq!(perm_string(0o755, false, false), "-rwxr-xr-x");
+        assert_eq!(perm_string(0o640, false, false), "-rw-r-----");
+        assert_eq!(perm_string(0o700, true, false), "drwx------");
+    }
+
+    #[test]
+    fn tooltip_lists_size_date_and_permissions() {
+        let e = ams_core::SftpEntry {
+            name: "a.log".into(),
+            path: "/var/log/a.log".into(),
+            is_dir: false,
+            is_symlink: false,
+            size: 2048,
+            modified_unix: Some(1_700_000_000),
+            permissions: Some(0o100644),
+        };
+        let t = entry_tooltip(&e);
+        assert!(t.contains("/var/log/a.log") && t.contains("2.0 KB") && t.contains("2048 bytes"));
+        assert!(t.contains("Modified  2023-11-1"), "{t}");
+        assert!(t.contains("-rw-r--r--") && t.contains("0644"), "{t}");
     }
 }
 

@@ -45,6 +45,8 @@ pub struct SftpBrowserState {
     pub sel_anchor: Option<String>,
     /// Several entries waiting for delete confirmation: (path, is_dir).
     pub pending_delete_many: Option<Vec<(String, bool)>>,
+    /// Entry being renamed: (full path, new name being typed).
+    pub renaming: Option<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -280,6 +282,11 @@ pub enum AppAction {
         session_id: SessionId,
         path: String,
         is_dir: bool,
+    },
+    SftpRename {
+        session_id: SessionId,
+        from: String,
+        to: String,
     },
     /// Delete several entries: (path, is_dir).
     SftpDeleteMany {
