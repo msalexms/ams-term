@@ -37,6 +37,7 @@ impl AppTheme {
     /// Makes the background layers see-through independently (`backdrop` for the window
     /// rail/gutters, `panel` for floating side islands, `terminal` for terminal & editor cards).
     /// Text, borders, menus, modals and the dock stay 100% opaque so chrome remains crisp.
+    #[allow(dead_code)]
     pub fn with_layered_opacity(mut self, backdrop: f32, panel: f32, terminal: f32) -> Self {
         let scale = |c: Color32, op: f32| {
             if op < 0.999 {
@@ -1135,6 +1136,121 @@ fn dim_color(c: Color32) -> Color32 {
     )
 }
 
+/// Generates the built-in ambient backdrop texture painted behind floating islands.
+pub fn generate_backdrop_image(style: ams_core::BackdropStyle, is_dark_ui: bool) -> egui::ColorImage {
+    use ams_core::BackdropStyle;
+    if style == BackdropStyle::Solid {
+        return egui::ColorImage::from_rgba_unmultiplied([2, 2], &[0u8; 16]);
+    }
+    const W: usize = 320;
+    const H: usize = 200;
+    let mut rgba = vec![0u8; W * H * 4];
+    let blob = |nx: f32, ny: f32, cx: f32, cy: f32, sx: f32, sy: f32, falloff: f32| -> f32 {
+        let dx = (nx - cx) * sx;
+        let dy = (ny - cy) * sy;
+        (-falloff * (dx * dx + dy * dy)).exp()
+    };
+
+    for y in 0..H {
+        let ny = y as f32 / (H - 1) as f32;
+        for x in 0..W {
+            let nx = x as f32 / (W - 1) as f32;
+            let (r, g, b) = match (style, is_dark_ui) {
+                (BackdropStyle::Midnight, true) => {
+                    let g1 = blob(nx, ny, 0.20, 0.14, 1.40, 1.25, 3.2);
+                    let g2 = blob(nx, ny, 0.80, 0.84, 1.25, 1.30, 3.6);
+                    let g3 = blob(nx, ny, 0.48, 0.08, 1.20, 1.35, 4.8);
+                    (
+                        11.0 + ny * 1.5 + g1 * 3.8 + g2 * 7.2 + g3 * 4.5,
+                        12.0 + (1.0 - ny) * 2.5 + g1 * 9.5 + g2 * 4.2 + g3 * 10.0,
+                        16.0 + (1.0 - ny) * 4.5 + g1 * 14.5 + g2 * 11.5 + g3 * 15.5,
+                    )
+                }
+                (BackdropStyle::Midnight, false) => {
+                    let g1 = blob(nx, ny, 0.20, 0.14, 1.40, 1.25, 3.2);
+                    let g2 = blob(nx, ny, 0.80, 0.84, 1.25, 1.30, 3.6);
+                    (
+                        228.0 - g1 * 9.0 - g2 * 4.0,
+                        232.0 - g1 * 4.0 - g2 * 7.0,
+                        239.0 + g1 * 6.0 + g2 * 5.0,
+                    )
+                }
+                (BackdropStyle::Nebula, true) => {
+                    let g1 = blob(nx, ny, 0.16, 0.22, 1.35, 1.05, 3.0);
+                    let g2 = blob(nx, ny, 0.82, 0.74, 1.15, 1.25, 3.2);
+                    let g3 = blob(nx, ny, 0.52, 0.12, 1.10, 1.20, 4.4);
+                    let g4 = blob(nx, ny, 0.26, 0.82, 1.25, 1.15, 4.0);
+                    (
+                        12.0 + ny * 7.0 + g1 * 18.0 + g2 * 68.0 + g3 * 36.0 + g4 * 42.0,
+                        15.0 + nx * 6.0 + g1 * 56.0 + g2 * 28.0 + g3 * 42.0 + g4 * 22.0,
+                        28.0 + (1.0 - ny) * 10.0 + g1 * 104.0 + g2 * 114.0 + g3 * 92.0 + g4 * 82.0,
+                    )
+                }
+                (BackdropStyle::Nebula, false) => {
+                    let g1 = blob(nx, ny, 0.18, 0.22, 1.30, 1.05, 3.0);
+                    let g2 = blob(nx, ny, 0.82, 0.76, 1.15, 1.20, 3.2);
+                    (
+                        226.0 - ny * 6.0 - g1 * 16.0 - g2 * 4.0,
+                        230.0 - nx * 4.0 - g1 * 6.0 - g2 * 14.0,
+                        240.0 + g1 * 12.0 + g2 * 10.0,
+                    )
+                }
+                (BackdropStyle::Aurora, true) => {
+                    let g1 = blob(nx, ny, 0.18, 0.22, 1.35, 1.10, 3.0);
+                    let g2 = blob(nx, ny, 0.80, 0.72, 1.20, 1.25, 3.4);
+                    let g3 = blob(nx, ny, 0.50, 0.14, 1.15, 1.25, 4.8);
+                    (
+                        10.0 + ny * 5.0 + g1 * 12.0 + g2 * 20.0 + g3 * 14.0,
+                        18.0 + nx * 8.0 + g1 * 76.0 + g2 * 56.0 + g3 * 64.0,
+                        26.0 + (1.0 - ny) * 10.0 + g1 * 74.0 + g2 * 102.0 + g3 * 88.0,
+                    )
+                }
+                (BackdropStyle::Aurora, false) => {
+                    let g1 = blob(nx, ny, 0.20, 0.24, 1.30, 1.10, 3.0);
+                    let g2 = blob(nx, ny, 0.80, 0.74, 1.20, 1.20, 3.2);
+                    (
+                        224.0 - g1 * 18.0 - g2 * 12.0,
+                        236.0 + g1 * 10.0 - g2 * 2.0,
+                        238.0 + g1 * 8.0 + g2 * 12.0,
+                    )
+                }
+                (BackdropStyle::Ember, true) => {
+                    let g1 = blob(nx, ny, 0.20, 0.22, 1.30, 1.10, 3.2);
+                    let g2 = blob(nx, ny, 0.82, 0.74, 1.20, 1.25, 3.2);
+                    let g3 = blob(nx, ny, 0.48, 0.14, 1.15, 1.20, 4.8);
+                    (
+                        16.0 + ny * 6.0 + g1 * 56.0 + g2 * 92.0 + g3 * 46.0,
+                        12.0 + nx * 4.0 + g1 * 28.0 + g2 * 46.0 + g3 * 24.0,
+                        24.0 + (1.0 - ny) * 8.0 + g1 * 76.0 + g2 * 30.0 + g3 * 54.0,
+                    )
+                }
+                (BackdropStyle::Ember, false) => {
+                    let g1 = blob(nx, ny, 0.22, 0.24, 1.25, 1.10, 3.0);
+                    let g2 = blob(nx, ny, 0.80, 0.74, 1.20, 1.20, 3.2);
+                    (
+                        238.0 + g1 * 6.0 + g2 * 10.0,
+                        232.0 - g1 * 6.0 - g2 * 8.0,
+                        228.0 + g1 * 8.0 - g2 * 14.0,
+                    )
+                }
+                (BackdropStyle::Solid, _) => unreachable!(),
+            };
+            // Subtle deterministic 1-LSB dither to prevent smooth dark gradient banding.
+            let h = (x as u32)
+                .wrapping_mul(0x9E37_79B1)
+                ^ (y as u32).wrapping_mul(0x85EB_CA77);
+            let h = (h ^ (h >> 15)).wrapping_mul(0xC2B2_AE35);
+            let dither = ((h & 0xFF) as f32 / 255.0) - 0.5;
+            let idx = (y * W + x) * 4;
+            rgba[idx] = (r + dither).clamp(0.0, 255.0).round() as u8;
+            rgba[idx + 1] = (g + dither).clamp(0.0, 255.0).round() as u8;
+            rgba[idx + 2] = (b + dither).clamp(0.0, 255.0).round() as u8;
+            rgba[idx + 3] = 255;
+        }
+    }
+    egui::ColorImage::from_rgba_unmultiplied([W, H], &rgba)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1180,6 +1296,27 @@ mod tests {
         assert_eq!(layered.bg_hover.a(), 255);
         assert_eq!(layered.fg_primary.a(), 255);
         assert_eq!(layered.border.a(), 255);
+    }
+
+    #[test]
+    fn nebula_backdrop_generates_smooth_opaque_image() {
+        let midnight = generate_backdrop_image(ams_core::BackdropStyle::Midnight, true);
+        assert_eq!(midnight.resolution(), [320, 200]);
+        assert!(midnight.pixels().iter().all(|c| c.a() == 255));
+        let top_center = midnight.pixels()[154 + 16 * 320];
+        let bot_right = midnight.pixels()[256 + 168 * 320];
+        assert!(top_center.b() <= 52 && top_center.r() <= 24, "subtle dark midnight: {top_center:?}");
+        assert!(top_center.b() > top_center.r(), "cool slate-blue bias: {top_center:?}");
+        assert_ne!(top_center, bot_right);
+
+        let img = generate_backdrop_image(ams_core::BackdropStyle::Nebula, true);
+        assert_eq!(img.resolution(), [320, 200]);
+        assert!(img.pixels().iter().all(|c| c.a() == 255));
+        let top_left = img.pixels()[32 + 40 * 320];
+        let bot_right = img.pixels()[265 + 150 * 320];
+        assert!(top_left.b() > top_left.r(), "sapphire glow: {top_left:?}");
+        assert!(bot_right.r() > top_left.r(), "purple glow: {bot_right:?}");
+        assert_ne!(top_left, bot_right);
     }
 }
 

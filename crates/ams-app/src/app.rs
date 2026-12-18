@@ -476,6 +476,7 @@ pub struct AmsTermApp {
     dock_place: bool,
     dock_last_screen: Vec2,
     applied_glass: Option<bool>,
+    backdrop_tex: Option<(ams_core::BackdropStyle, bool, egui::TextureHandle)>,
     clipboard: Option<arboard::Clipboard>,
     bg_tx: mpsc::UnboundedSender<BgMessage>,
     bg_rx: mpsc::UnboundedReceiver<BgMessage>,
@@ -590,6 +591,7 @@ impl AmsTermApp {
             dock_place: true,
             dock_last_screen: Vec2::ZERO,
             applied_glass: None,
+            backdrop_tex: None,
             clipboard: arboard::Clipboard::new().ok(),
             bg_tx,
             bg_rx,
@@ -4556,10 +4558,8 @@ impl eframe::App for AmsTermApp {
         }
 
         let settings = self.manager.settings();
-        let any_transparent = settings.backdrop_opacity < 0.995
-            || settings.panel_opacity < 0.995
-            || settings.terminal_opacity < 0.995;
-        let glass = any_transparent && settings.frosted_glass;
+        let os_see_through = settings.backdrop_opacity < 0.995;
+        let glass = os_see_through && settings.frosted_glass;
         if self.applied_glass != Some(glass) {
             crate::winfx::set_frosted_backdrop(glass);
             self.applied_glass = Some(glass);
@@ -4579,11 +4579,9 @@ impl eframe::App for AmsTermApp {
             self.last_font_family = settings.font_family.clone();
         }
         let solid_theme = AppTheme::from_name(active_theme_name);
-        let theme = solid_theme.clone().with_layered_opacity(
-            settings.backdrop_opacity,
-            settings.panel_opacity,
-            settings.terminal_opacity,
-        );
+        // Islands, terminal, editor, modals, menus and dock always stay 100% opaque;
+        // only the ambient backdrop behind them responds to `backdrop_opacity`.
+        let theme = solid_theme.clone();
         self.atlas.set_vector_tint(if theme.is_dark_ui {
             Color32::from_rgb(0xC9, 0xD1, 0xDE)
         } else {
@@ -4642,6 +4640,45 @@ impl eframe::App for AmsTermApp {
         }
 
         // ====================================================================
+        // 0. Ambient canvas backdrop (painted behind rails & floating islands)
+        // ====================================================================
+        let has_ambient = settings.backdrop_style != ams_core::BackdropStyle::Solid;
+        if has_ambient {
+            let need_tex = self.backdrop_tex.as_ref().is_none_or(|(st, dark, _)| {
+                *st != settings.backdrop_style || *dark != solid_theme.is_dark_ui
+            });
+            if need_tex {
+                let img = crate::theme::generate_backdrop_image(
+                    settings.backdrop_style,
+                    solid_theme.is_dark_ui,
+                );
+                let tex = ctx.load_texture(
+                    "ams_ambient_backdrop",
+                    img,
+                    egui::TextureOptions::LINEAR,
+                );
+                self.backdrop_tex = Some((settings.backdrop_style, solid_theme.is_dark_ui, tex));
+            }
+            if let Some((_, _, tex)) = &self.backdrop_tex {
+                let a = (settings.backdrop_opacity.clamp(0.20, 1.0) * 255.0).round() as u8;
+                ctx.layer_painter(egui::LayerId::background()).image(
+                    tex.id(),
+                    ctx.content_rect(),
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::from_white_alpha(a),
+                );
+            }
+        }
+        let rail_fill = if has_ambient {
+            Color32::TRANSPARENT
+        } else {
+            with_alpha(
+                solid_theme.bg_rail,
+                settings.backdrop_opacity.clamp(0.20, 1.0),
+            )
+        };
+
+        // ====================================================================
         // 1. Top bar: brand · tabs · layout · command
         // ====================================================================
         const TAB_STRIP_H: f32 = 46.0;
@@ -4657,7 +4694,7 @@ impl eframe::App for AmsTermApp {
             .exact_size(TAB_STRIP_H)
             .frame(
                 egui::Frame::new()
-                    .fill(theme.bg_rail)
+                    .fill(rail_fill)
                     .inner_margin(egui::Margin::symmetric(10, 0)),
             )
             .show(ui, |ui| {
@@ -5480,7 +5517,7 @@ impl eframe::App for AmsTermApp {
             .exact_size(58.0)
             .frame(
                 egui::Frame::new()
-                    .fill(theme.bg_rail)
+                    .fill(rail_fill)
                     .inner_margin(egui::Margin::symmetric(14, 0)),
             )
             .show(ui, |ui| {
@@ -5776,7 +5813,7 @@ impl eframe::App for AmsTermApp {
 
         let mut toast_anchor: Option<Pos2> = None;
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme.bg_rail))
+            .frame(egui::Frame::new().fill(rail_fill))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let raw_body = ui.available_rect_before_wrap();
@@ -6077,7 +6114,7 @@ impl eframe::App for AmsTermApp {
                         .map(|t| t.root.leaf_count())
                         .unwrap_or(0)
                 },
-                opacity: settings.dock_opacity.clamp(0.3, 1.0),
+                opacity: 1.0,
                 saved_pos: settings.dock_pos,
                 place: self.dock_place || dock_resized || settings.dock_pos.is_none(),
             },

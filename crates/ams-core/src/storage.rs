@@ -485,6 +485,18 @@ pub fn default_editor_rules() -> Vec<EditorRule> {
     v
 }
 
+/// Built-in ambient backdrop rendered behind floating islands and translucent rails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BackdropStyle {
+    #[default]
+    Midnight,
+    Nebula,
+    Aurora,
+    Ember,
+    Solid,
+}
+
 /// Which side of the workspace a dockable island (sessions panel, files browser) sits on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -564,13 +576,16 @@ pub struct AppSettings {
     pub sidebar_side: IslandSide,
     /// Legacy uniform opacity (kept for backward compatibility with older configs).
     pub ui_opacity: f32,
-    /// Opacity of the outer window backdrop, top/bottom rails and gutters between islands (0.2–1.0).
+    /// Built-in ambient canvas behind the floating islands (`midnight` / `nebula` / `aurora` / `ember` / `solid`).
+    #[serde(default)]
+    pub backdrop_style: BackdropStyle,
+    /// Opacity of the window backdrop against desktop windows behind it (0.2–1.0; 1.0 blocks desktop).
     #[serde(default = "default_backdrop_opacity")]
     pub backdrop_opacity: f32,
-    /// Opacity of floating side islands (`Sessions`, `Files`; 0.35–1.0).
+    /// Legacy floating side island opacity (kept for backward-compatible TOML deserialization; islands stay solid).
     #[serde(default = "default_panel_opacity")]
     pub panel_opacity: f32,
-    /// Opacity of terminal and editor cards (0.35–1.0).
+    /// Legacy terminal/editor opacity (kept for backward-compatible TOML deserialization; cards stay solid).
     #[serde(default = "default_terminal_opacity")]
     pub terminal_opacity: f32,
     /// Blur what's behind the window when the surfaces are see-through (Windows 11).
@@ -635,11 +650,11 @@ fn default_explorer_font_size() -> f32 {
 }
 
 fn default_backdrop_opacity() -> f32 {
-    0.80
+    1.0
 }
 
 fn default_panel_opacity() -> f32 {
-    0.96
+    1.0
 }
 
 fn default_terminal_opacity() -> f32 {
@@ -710,7 +725,7 @@ impl Default for AppSettings {
             sidebar_width: 288.0,
             compact_toolbar: false,
             sftp_follow_terminal: true,
-            appearance_version: 4,
+            appearance_version: 6,
             editor_font_size: default_editor_font_size(),
             editor_line_numbers: true,
             editor_highlight_current_line: true,
@@ -721,11 +736,12 @@ impl Default for AppSettings {
             cursor_smooth: true,
             sidebar_side: IslandSide::Left,
             ui_opacity: 1.0,
+            backdrop_style: BackdropStyle::Midnight,
             backdrop_opacity: default_backdrop_opacity(),
             panel_opacity: default_panel_opacity(),
             terminal_opacity: default_terminal_opacity(),
             frosted_glass: true,
-            dock_opacity: 0.94,
+            dock_opacity: 1.0,
             dock_pos: None,
             sftp_side: IslandSide::Right,
             files_outer: false,
@@ -796,6 +812,31 @@ impl AppSettings {
                 settings.font_family = "OpenMono".to_string();
             }
             settings.appearance_version = 4;
+            let _ = settings.save_default();
+        }
+        if settings.appearance_version < 5 {
+            // Use the built-in ambient nebula backdrop and keep OS desktop occluded by default.
+            settings.backdrop_style = BackdropStyle::Nebula;
+            if (settings.backdrop_opacity - 0.80).abs() < 0.02 {
+                settings.backdrop_opacity = 1.0;
+            }
+            if (settings.panel_opacity - 0.96).abs() < 0.02 {
+                settings.panel_opacity = 0.90;
+            }
+            settings.appearance_version = 5;
+            let _ = settings.save_default();
+        }
+        if settings.appearance_version < 6 {
+            // Default to the subtle dark Midnight backdrop and keep all reading/writing
+            // islands 100% opaque; only the ambient backdrop behind them can be translucent.
+            settings.backdrop_style = BackdropStyle::Midnight;
+            if (settings.backdrop_opacity - 0.80).abs() < 0.02 {
+                settings.backdrop_opacity = 1.0;
+            }
+            settings.panel_opacity = 1.0;
+            settings.terminal_opacity = 1.0;
+            settings.dock_opacity = 1.0;
+            settings.appearance_version = 6;
             let _ = settings.save_default();
         }
         settings
@@ -1260,7 +1301,7 @@ font_size = 13.0
         let defaults = AppSettings::default();
         assert_eq!(defaults.theme, ThemeName::MonoIce);
         assert_eq!(defaults.icon_pack, IconPack::Signal);
-        assert_eq!(defaults.appearance_version, 4);
+        assert_eq!(defaults.appearance_version, 6);
     }
 
     #[test]
@@ -1302,13 +1343,15 @@ host = "10.0.0.1"
     fn layered_opacity_and_editor_defaults_survive_legacy_toml() {
         let legacy = "font_size = 13.0\n";
         let parsed: AppSettings = toml::from_str(legacy).unwrap();
-        assert!((parsed.backdrop_opacity - 0.80).abs() < f32::EPSILON);
-        assert!((parsed.panel_opacity - 0.96).abs() < f32::EPSILON);
+        assert_eq!(parsed.backdrop_style, BackdropStyle::Midnight);
+        assert!((parsed.backdrop_opacity - 1.0).abs() < f32::EPSILON);
+        assert!((parsed.panel_opacity - 1.0).abs() < f32::EPSILON);
         assert!((parsed.terminal_opacity - 1.0).abs() < f32::EPSILON);
         assert!(parsed.editor_highlight_current_line);
         assert!(parsed.editor_show_minimap);
 
         let mut custom = AppSettings::default();
+        custom.backdrop_style = BackdropStyle::Nebula;
         custom.backdrop_opacity = 0.65;
         custom.panel_opacity = 0.88;
         custom.terminal_opacity = 0.95;
@@ -1316,6 +1359,7 @@ host = "10.0.0.1"
         custom.editor_show_minimap = false;
         let encoded = toml::to_string_pretty(&custom).unwrap();
         let decoded: AppSettings = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded.backdrop_style, BackdropStyle::Nebula);
         assert!((decoded.backdrop_opacity - 0.65).abs() < f32::EPSILON);
         assert!((decoded.panel_opacity - 0.88).abs() < f32::EPSILON);
         assert!((decoded.terminal_opacity - 0.95).abs() < f32::EPSILON);

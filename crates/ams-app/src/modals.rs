@@ -2548,86 +2548,46 @@ fn settings_section_body(
                 }
             });
 
-            settings_card(ui, Some("Transparency & floating glass"), theme, |ui| {
-                const PRESETS: [(f32, f32, f32); 4] = [
-                    (1.00, 1.00, 1.00),
-                    (0.80, 0.96, 1.00),
-                    (0.70, 0.88, 1.00),
-                    (0.65, 0.82, 0.88),
+            settings_card(ui, Some("Backdrop & transparency"), theme, |ui| {
+                use ams_core::BackdropStyle;
+                const STYLES: [BackdropStyle; 5] = [
+                    BackdropStyle::Midnight,
+                    BackdropStyle::Nebula,
+                    BackdropStyle::Aurora,
+                    BackdropStyle::Ember,
+                    BackdropStyle::Solid,
                 ];
-                let approx = |a: f32, b: f32| (a - b).abs() < 0.025;
-                let cur_preset = PRESETS
+                let cur_style = STYLES
                     .iter()
-                    .position(|&(b, p, t)| {
-                        approx(settings.backdrop_opacity, b)
-                            && approx(settings.panel_opacity, p)
-                            && approx(settings.terminal_opacity, t)
-                    })
-                    .unwrap_or(usize::MAX);
+                    .position(|&s| s == settings.backdrop_style)
+                    .unwrap_or(0);
                 if let Some(i) = settings_choice_row(
                     ui,
-                    "Glass preset",
-                    Some("Keep text, menus and modals 100% solid while only window layers turn translucent."),
-                    &["Solid", "Floating", "Frosted", "Glass"],
-                    cur_preset,
+                    "Ambient backdrop",
+                    Some("Built-in canvas behind floating islands. Panels, terminal and editor always stay solid."),
+                    &["Midnight", "Nebula", "Aurora", "Ember", "Solid"],
+                    cur_style,
                     theme,
                 ) {
-                    let (b, p, t) = PRESETS[i];
-                    manager.update_settings(|s| {
-                        s.backdrop_opacity = b;
-                        s.panel_opacity = p;
-                        s.terminal_opacity = t;
-                    });
+                    let chosen = STYLES[i];
+                    manager.update_settings(|s| s.backdrop_style = chosen);
                 }
                 card_divider(ui, theme);
                 if let Some(v) = settings_slider_row(
                     ui,
-                    "Window & gutters",
-                    Some("Outer frame, top/bottom rails and gaps behind the floating islands."),
+                    "Backdrop opacity",
+                    Some("Only the backdrop behind floating islands turns translucent; reading and writing surfaces stay 100% opaque."),
                     settings.backdrop_opacity,
-                    0.20..=1.0,
+                    0.30..=1.0,
                     theme,
                 ) {
                     manager.update_settings(|s| s.backdrop_opacity = v);
                 }
                 card_divider(ui, theme);
-                if let Some(v) = settings_slider_row(
-                    ui,
-                    "Floating islands",
-                    Some("Sessions & Files side island surfaces."),
-                    settings.panel_opacity,
-                    0.35..=1.0,
-                    theme,
-                ) {
-                    manager.update_settings(|s| s.panel_opacity = v);
-                }
-                card_divider(ui, theme);
-                if let Some(v) = settings_slider_row(
-                    ui,
-                    "Terminal & editor",
-                    Some("Background opacity of terminal panes and editor cards."),
-                    settings.terminal_opacity,
-                    0.35..=1.0,
-                    theme,
-                ) {
-                    manager.update_settings(|s| s.terminal_opacity = v);
-                }
-                card_divider(ui, theme);
-                if let Some(v) = settings_slider_row(
-                    ui,
-                    "Dock opacity",
-                    Some("Floating dock background. Drag anywhere; double-click to reset position."),
-                    settings.dock_opacity,
-                    0.30..=1.0,
-                    theme,
-                ) {
-                    manager.update_settings(|s| s.dock_opacity = v);
-                }
-                card_divider(ui, theme);
                 if let Some(v) = settings_toggle_row(
                     ui,
                     "Frosted glass blur",
-                    Some("Blur whatever sits behind translucent window areas (Windows 11)."),
+                    Some("Blur windows behind translucent backdrop areas when Backdrop opacity is below 100% (Windows 11)."),
                     settings.frosted_glass,
                     theme,
                 ) {
