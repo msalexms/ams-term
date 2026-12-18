@@ -688,7 +688,7 @@ fn primary_button(ui: &mut Ui, label: &str, width: f32, height: f32, theme: &App
         .clicked()
 }
 
-fn normalize_quick_connect(raw: &str) -> Option<String> {
+pub(crate) fn normalize_quick_connect(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;

@@ -229,6 +229,43 @@ impl TileNode {
         true
     }
 
+    /// A copy of the tree with only its terminals (other tiles pruned, their splits collapsed).
+    pub fn terminals_only(&self) -> Option<TileNode> {
+        match self {
+            Self::Leaf(TileKind::Terminal(_)) => Some(self.clone()),
+            Self::Leaf(_) => None,
+            Self::Split { dir, ratio, first, second } => match (first.terminals_only(), second.terminals_only()) {
+                (Some(a), Some(b)) => Some(Self::Split { dir: *dir, ratio: *ratio, first: Box::new(a), second: Box::new(b) }),
+                (a, b) => a.or(b),
+            },
+        }
+    }
+
+    /// Puts a whole group of tiles beside the terminal group (used to join two tabs).
+    pub fn attach_beside_terminals(&mut self, group: TileNode, dir: SplitDir, ratio: f32) {
+        let total = self.terminal_count();
+        fn rec(node: &mut TileNode, total: usize, group: TileNode, dir: SplitDir, ratio: f32) {
+            if total > 0
+                && let TileNode::Split { first, second, .. } = node
+            {
+                if first.terminal_count() == total {
+                    return rec(first, total, group, dir, ratio);
+                }
+                if second.terminal_count() == total {
+                    return rec(second, total, group, dir, ratio);
+                }
+            }
+            let current = std::mem::replace(node, TileNode::Leaf(TileKind::Editor));
+            *node = TileNode::Split {
+                dir,
+                ratio: ratio.clamp(0.12, 0.88),
+                first: Box::new(current),
+                second: Box::new(group),
+            };
+        }
+        rec(self, total, group, dir, ratio);
+    }
+
     pub fn dock_at_root(&mut self, dir: SplitDir, new_tile: TileKind, place_first: bool, ratio: f32) {
         let placeholder = Self::Leaf(TileKind::Editor);
         let current = std::mem::replace(self, placeholder);
@@ -984,5 +1021,36 @@ mod tests {
         };
         assert_eq!(t.leaf_kinds_len(), 3);
         assert_eq!(TileNode::Leaf(TileKind::Files).leaf_kinds_len(), 1);
+    }
+
+    #[test]
+    fn joining_tabs_puts_the_other_terminals_beside_the_terminal_group() {
+        // Sessions | (T1 / T2)  joined with  (T3 | Files)
+        let mut a = TileNode::Split {
+            dir: SplitDir::Horizontal,
+            ratio: 0.2,
+            first: Box::new(TileNode::Leaf(TileKind::Sessions)),
+            second: Box::new(TileNode::Split {
+                dir: SplitDir::Vertical,
+                ratio: 0.5,
+                first: Box::new(TileNode::Leaf(TileKind::Terminal(1))),
+                second: Box::new(TileNode::Leaf(TileKind::Terminal(2))),
+            }),
+        };
+        let b = TileNode::Split {
+            dir: SplitDir::Horizontal,
+            ratio: 0.7,
+            first: Box::new(TileNode::Leaf(TileKind::Terminal(3))),
+            second: Box::new(TileNode::Leaf(TileKind::Files)),
+        };
+        let group = b.terminals_only().unwrap();
+        assert!(matches!(group, TileNode::Leaf(TileKind::Terminal(3))));
+        a.attach_beside_terminals(group, SplitDir::Horizontal, 0.66);
+        assert_eq!(a.terminal_count(), 3);
+        // Sessions stays the outer column; the terminals share the rest.
+        let TileNode::Split { first, second, .. } = &a else { panic!() };
+        assert!(matches!(first.as_ref(), TileNode::Leaf(TileKind::Sessions)));
+        assert_eq!(second.terminal_count(), 3);
+        assert!(!a.contains(&TileKind::Files));
     }
 }

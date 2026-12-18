@@ -309,6 +309,7 @@ pub(crate) mod mem {
                 size: match n { Node::File(d) => d.len() as u64, Node::Dir => 0 },
                 modified_unix: None,
                 permissions: None,
+                owner: None,
             }
         }
     }

@@ -1648,9 +1648,21 @@ pub fn render_command_palette(
                                 return;
                             }
                             let row_width = ui.available_width();
+                            let browsing = palette.query.trim().is_empty();
+                            let mut last_group = None;
                             for (idx, item) in filtered.iter().enumerate() {
+                                if browsing {
+                                    let g = palette_group(item);
+                                    if last_group != Some(g.0) {
+                                        if last_group.is_some() {
+                                            ui.add_space(4.0);
+                                        }
+                                        last_group = Some(g.0);
+                                        crate::menu::section(ui, g.1, theme);
+                                    }
+                                }
                                 let (rect, response) = ui.allocate_exact_size(
-                                    Vec2::new(row_width, 38.0),
+                                    Vec2::new(row_width, 32.0),
                                     Sense::click(),
                                 );
                                 let selected = idx == selected_idx;
@@ -1659,7 +1671,7 @@ pub fn render_command_palette(
                                 if selected {
                                     painter.rect_filled(
                                         rect,
-                                        CornerRadius::same(9),
+                                        CornerRadius::same(7),
                                         Color32::from_rgba_unmultiplied(
                                             theme.accent.r(),
                                             theme.accent.g(),
@@ -1667,31 +1679,17 @@ pub fn render_command_palette(
                                             34,
                                         ),
                                     );
-                                    painter.rect_stroke(
-                                        rect,
-                                        CornerRadius::same(9),
-                                        Stroke::new(
-                                            1.0,
-                                            Color32::from_rgba_unmultiplied(
-                                                theme.accent.r(),
-                                                theme.accent.g(),
-                                                theme.accent.b(),
-                                                72,
-                                            ),
-                                        ),
-                                        StrokeKind::Inside,
-                                    );
                                 } else if hovered {
                                     painter.rect_filled(
                                         rect,
-                                        CornerRadius::same(9),
+                                        CornerRadius::same(7),
                                         theme.bg_hover,
                                     );
                                 }
 
                                 let icon_rect = Rect::from_min_size(
-                                    Pos2::new(rect.left() + 14.0, rect.center().y - 8.5),
-                                    Vec2::splat(17.0),
+                                    Pos2::new(rect.left() + 12.0, rect.center().y - 7.5),
+                                    Vec2::splat(15.0),
                                 );
                                 atlas.paint_colored(
                                     painter,
@@ -1705,63 +1703,47 @@ pub fn render_command_palette(
                                 );
 
                                 let mut right_x = rect.right() - 12.0;
+                                // Same as the menus: the shortcut in quiet text on the right,
+                                // and the kind of item only when results are mixed (a query).
                                 if let Some(shortcut) = item.shortcut {
                                     let key_galley = painter.layout_no_wrap(
                                         shortcut.to_string(),
-                                        FontId::monospace(10.5),
-                                        theme.fg_primary,
+                                        FontId::proportional(11.0),
+                                        theme.fg_muted,
                                     );
-                                    let key_w = key_galley.size().x + 14.0;
-                                    let key_rect = Rect::from_min_size(
-                                        Pos2::new(right_x - key_w, rect.center().y - 10.0),
-                                        Vec2::new(key_w, 20.0),
-                                    );
-                                    painter.rect_filled(
-                                        key_rect,
-                                        CornerRadius::same(6),
-                                        theme.bg_rail,
-                                    );
-                                    painter.rect_stroke(
-                                        key_rect,
-                                        CornerRadius::same(6),
-                                        Stroke::new(1.0, theme.border),
-                                        StrokeKind::Inside,
-                                    );
-                                    painter.galley_with_override_text_color(
-                                        Pos2::new(
-                                            (key_rect.center().x - key_galley.size().x * 0.5)
-                                                .round(),
-                                            (key_rect.center().y - key_galley.size().y * 0.5)
-                                                .round(),
-                                        ),
+                                    let left = right_x - key_galley.size().x;
+                                    painter.galley(
+                                        Pos2::new(left.round(), (rect.center().y - key_galley.size().y * 0.5).round()),
                                         key_galley,
                                         theme.fg_muted,
                                     );
-                                    right_x = key_rect.left() - 10.0;
+                                    right_x = left - 14.0;
                                 }
 
-                                let tag_galley = painter.layout_no_wrap(
-                                    item.category.clone(),
-                                    FontId::proportional(10.0),
-                                    theme.fg_muted,
-                                );
-                                let tag_left = right_x - tag_galley.size().x;
-                                painter.galley_with_override_text_color(
-                                    Pos2::new(
-                                        tag_left.round(),
-                                        (rect.center().y - tag_galley.size().y * 0.5).round(),
-                                    ),
-                                    tag_galley,
-                                    theme.fg_muted.gamma_multiply(0.9),
-                                );
-                                right_x = tag_left - 12.0;
+                                if !browsing {
+                                    let tag_galley = painter.layout_no_wrap(
+                                        item.category.clone(),
+                                        FontId::proportional(10.0),
+                                        theme.fg_muted,
+                                    );
+                                    let tag_left = right_x - tag_galley.size().x;
+                                    painter.galley_with_override_text_color(
+                                        Pos2::new(
+                                            tag_left.round(),
+                                            (rect.center().y - tag_galley.size().y * 0.5).round(),
+                                        ),
+                                        tag_galley,
+                                        theme.fg_muted.gamma_multiply(0.75),
+                                    );
+                                    right_x = tag_left - 12.0;
+                                }
 
-                                let title_left = icon_rect.right() + 11.0;
+                                let title_left = icon_rect.right() + 10.0;
                                 let title_right =
                                     (right_x).max(title_left + 24.0);
                                 let title_galley = painter.layout_no_wrap(
                                     item.label.clone(),
-                                    FontId::proportional(13.0),
+                                    FontId::proportional(12.5),
                                     theme.fg_primary,
                                 );
                                 let title_clip = Rect::from_min_max(
@@ -1859,7 +1841,7 @@ fn build_palette_items(
         items.push(PaletteItem {
             icon: icon_for_shell_type(&sh.shell_type),
             label: format!("Open {}", sh.label),
-            category: "Local Shell".to_string(),
+            category: "Shell".to_string(),
             shortcut: None,
             action: AppAction::OpenLocalShell {
                 shell: sh.id.clone(),
@@ -1871,8 +1853,8 @@ fn build_palette_items(
     }
     items.push(PaletteItem {
         icon: PixelIcon::NewSession,
-        label: "New Local Shell".to_string(),
-        category: "Local Shell".to_string(),
+        label: "New local shell".to_string(),
+        category: "Shell".to_string(),
         shortcut: Some("Ctrl+T"),
         action: AppAction::OpenLocalShell {
             shell: "powershell".to_string(),
@@ -1889,9 +1871,9 @@ fn build_palette_items(
             icon_for_shell_type(&ShellType::from_shell_hint(s.shell.as_deref()))
         };
         let category = if s.protocol == SavedProtocol::Ssh {
-            "SSH Session"
+            "SSH"
         } else {
-            "Saved Session"
+            "Local"
         };
         items.push(PaletteItem {
             icon,
@@ -1907,8 +1889,8 @@ fn build_palette_items(
     for sess in manager.list_sessions() {
         items.push(PaletteItem {
             icon: icon_for_shell_type(&sess.shell_type),
-            label: format!("Focus Tab: {}", sess.title),
-            category: "Open Tab".to_string(),
+            label: format!("Go to tab {}", sess.title),
+            category: "Tab".to_string(),
             shortcut: None,
             action: AppAction::FocusSession(sess.id.clone()),
             rank: 2,
@@ -1924,7 +1906,7 @@ fn build_palette_items(
         };
         items.push(PaletteItem {
             icon: PixelIcon::Snippets,
-            label: format!("Run Snippet: {}", sn.name),
+            label: format!("Run snippet {}", sn.name),
             category: category.clone(),
             shortcut: None,
             action: AppAction::RunSnippet {
@@ -1938,10 +1920,10 @@ fn build_palette_items(
     }
 
     for (preset, icon, label) in [
-        (LayoutPreset::Single, PixelIcon::SplitSingle, "1-Pane"),
-        (LayoutPreset::TwoCols, PixelIcon::SplitH, "2-Col"),
-        (LayoutPreset::TwoRows, PixelIcon::SplitV, "2-Row"),
-        (LayoutPreset::FourGrid, PixelIcon::SplitQuad, "4-Grid"),
+        (LayoutPreset::Single, PixelIcon::SplitSingle, "one pane"),
+        (LayoutPreset::TwoCols, PixelIcon::SplitH, "two columns"),
+        (LayoutPreset::TwoRows, PixelIcon::SplitV, "two rows"),
+        (LayoutPreset::FourGrid, PixelIcon::SplitQuad, "grid of four"),
     ] {
         items.push(PaletteItem {
             icon,
@@ -1950,30 +1932,30 @@ fn build_palette_items(
             shortcut: None,
             action: AppAction::ApplyLayoutPreset(preset),
             rank: 4,
-            keywords: format!("layout preset {label}"),
+            keywords: format!("layout preset {label} 1-pane 2-col 2-row 4-grid"),
         });
     }
     items.push(PaletteItem {
         icon: PixelIcon::SplitH,
-        label: "Split Horizontal".to_string(),
+        label: "Split right".to_string(),
         category: "Layout".to_string(),
         shortcut: Some("Ctrl+Shift+D"),
         action: AppAction::SplitActivePane(SplitDir::Horizontal),
         rank: 4,
-        keywords: "split pane horizontally left right".to_string(),
+        keywords: "split pane horizontally horizontal left right".to_string(),
     });
     items.push(PaletteItem {
         icon: PixelIcon::SplitV,
-        label: "Split Vertical".to_string(),
+        label: "Split down".to_string(),
         category: "Layout".to_string(),
         shortcut: Some("Ctrl+Shift+E"),
         action: AppAction::SplitActivePane(SplitDir::Vertical),
         rank: 4,
-        keywords: "split pane vertically top bottom".to_string(),
+        keywords: "split pane vertically vertical top bottom".to_string(),
     });
     items.push(PaletteItem {
         icon: PixelIcon::SplitSingle,
-        label: "Maximize / Restore Tile".to_string(),
+        label: "Maximize or restore tile".to_string(),
         category: "Layout".to_string(),
         shortcut: Some("Ctrl+Shift+M"),
         action: AppAction::ToggleZoomTile(None),
@@ -1998,7 +1980,7 @@ fn build_palette_items(
     }
     items.push(PaletteItem {
         icon: PixelIcon::SidebarDock,
-        label: "Cycle Dock Position".to_string(),
+        label: "Next dock position".to_string(),
         category: "View".to_string(),
         shortcut: Some("Ctrl+Shift+J"),
         action: AppAction::CycleDockMode,
@@ -2007,7 +1989,7 @@ fn build_palette_items(
     });
     items.push(PaletteItem {
         icon: PixelIcon::FileCode,
-        label: "Sync Editors by Timestamp".to_string(),
+        label: "Sync editors by time".to_string(),
         category: "Editor".to_string(),
         shortcut: None,
         action: AppAction::EditorToggleTimeSync,
@@ -2017,16 +1999,16 @@ fn build_palette_items(
 
     items.push(PaletteItem {
         icon: PixelIcon::MultiExec,
-        label: "Toggle MultiExec".to_string(),
+        label: "Broadcast typing to all panes".to_string(),
         category: "Terminal".to_string(),
         shortcut: None,
         action: AppAction::ToggleMultiExec,
         rank: 5,
-        keywords: "toggle multi exec broadcast".to_string(),
+        keywords: "toggle multi exec multiexec broadcast".to_string(),
     });
     items.push(PaletteItem {
         icon: PixelIcon::SidebarDock,
-        label: "Toggle Sidebar".to_string(),
+        label: "Show or hide the sidebar".to_string(),
         category: "View".to_string(),
         shortcut: Some("Ctrl+B"),
         action: AppAction::ToggleSidebar,
@@ -2035,7 +2017,7 @@ fn build_palette_items(
     });
     items.push(PaletteItem {
         icon: PixelIcon::Search,
-        label: "Search Scrollback".to_string(),
+        label: "Search the terminal".to_string(),
         category: "Terminal".to_string(),
         shortcut: Some("Ctrl+F"),
         action: AppAction::OpenSearchOverlay,
@@ -2044,7 +2026,7 @@ fn build_palette_items(
     });
     items.push(PaletteItem {
         icon: PixelIcon::FileCode,
-        label: "Open File in Editor…".to_string(),
+        label: "Open file…".to_string(),
         category: "Editor".to_string(),
         shortcut: Some("Ctrl+O"),
         action: AppAction::EditorOpenLocalDialog,
@@ -2053,22 +2035,18 @@ fn build_palette_items(
     });
     items.push(PaletteItem {
         icon: PixelIcon::Settings,
-        label: "Open Settings".to_string(),
-        category: "Preferences".to_string(),
+        label: "Settings".to_string(),
+        category: "View".to_string(),
         shortcut: None,
         action: AppAction::OpenSettingsModal,
         rank: 7,
-        keywords: "open settings preferences".to_string(),
+        keywords: "open settings preferences options".to_string(),
     });
     let follow_sftp = manager.settings().sftp_follow_terminal;
     items.push(PaletteItem {
         icon: PixelIcon::Sftp,
-        label: "Toggle SFTP Follow Terminal Folder".to_string(),
-        category: if follow_sftp {
-            "SFTP (On)".to_string()
-        } else {
-            "SFTP (Off)".to_string()
-        },
+        label: if follow_sftp { "Files: stop following the terminal's folder".to_string() } else { "Files: follow the terminal's folder".to_string() },
+        category: "Files".to_string(),
         shortcut: None,
         action: AppAction::SetSftpFollowTerminal(!follow_sftp),
         rank: 6,
@@ -2176,12 +2154,32 @@ fn palette_item_score(query_lower: &str, item: &PaletteItem) -> Option<i32> {
     best.filter(|&score| score > 0)
 }
 
+/// The section an item is listed under while the palette has no query.
+fn palette_group(item: &PaletteItem) -> (u8, &'static str) {
+    match item.rank {
+        0 if matches!(item.action, AppAction::EditorActivate(_)) => (0, "Open files"),
+        2 => (1, "Tabs"),
+        0 | 1 => (2, "Sessions"),
+        3 => (3, "Snippets"),
+        4 => (4, "Layout"),
+        5 => (5, "Terminal"),
+        _ if item.category == "Editor" => (6, "Editor"),
+        6 | 7 => (7, "View"),
+        _ => (8, "Appearance"),
+    }
+}
+
 fn filter_palette_items(items: &[PaletteItem], query: &str) -> Vec<PaletteItem> {
     let q = query.trim().to_lowercase();
     let mut scored: Vec<(&PaletteItem, i32)> = items
         .iter()
         .filter_map(|item| palette_item_score(&q, item).map(|score| (item, score)))
         .collect();
+    if q.is_empty() {
+        // No query: browse by section, in a fixed order (the sort is stable).
+        scored.sort_by_key(|(item, _)| palette_group(item).0);
+        return scored.into_iter().map(|(item, _)| item.clone()).collect();
+    }
     scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.rank.cmp(&b.0.rank)));
     scored.into_iter().map(|(item, _)| item.clone()).collect()
 }
@@ -2511,6 +2509,16 @@ fn settings_section_body(
                 if d != 0 {
                     let v = (settings.island_gap + d as f32 * 2.0).clamp(4.0, 24.0);
                     manager.update_settings(|s| s.island_gap = v);
+                }
+                card_divider(ui, theme);
+                if let Some(v) = settings_toggle_row(
+                    ui,
+                    "Dim panels without focus",
+                    Some("With two or more terminals or editors on screen, the ones that do not receive the keyboard are slightly darkened."),
+                    settings.dim_unfocused,
+                    theme,
+                ) {
+                    manager.update_settings(|s| s.dim_unfocused = v);
                 }
                 card_divider(ui, theme);
                 use ams_core::DockMode;
@@ -4492,27 +4500,27 @@ mod tests {
 
         assert!(items
             .iter()
-            .any(|i| i.label == "New Local Shell" && i.shortcut == Some("Ctrl+T")));
+            .any(|i| i.label == "New local shell" && i.shortcut == Some("Ctrl+T")));
         assert!(items
             .iter()
-            .any(|i| i.label == "Split Horizontal" && i.shortcut == Some("Ctrl+Shift+D")));
+            .any(|i| i.label == "Split right" && i.shortcut == Some("Ctrl+Shift+D")));
         assert!(items
             .iter()
-            .any(|i| i.label == "Split Vertical" && i.shortcut == Some("Ctrl+Shift+E")));
+            .any(|i| i.label == "Split down" && i.shortcut == Some("Ctrl+Shift+E")));
         assert!(items
             .iter()
-            .any(|i| i.label == "Toggle Sidebar" && i.shortcut == Some("Ctrl+B")));
+            .any(|i| i.label == "Show or hide the sidebar" && i.shortcut == Some("Ctrl+B")));
         assert!(items
             .iter()
-            .any(|i| i.label == "Search Scrollback" && i.shortcut == Some("Ctrl+F")));
-        assert!(items.iter().any(|i| i.label == "Toggle MultiExec"));
-        assert!(items.iter().any(|i| i.label == "Open Settings"));
+            .any(|i| i.label == "Search the terminal" && i.shortcut == Some("Ctrl+F")));
+        assert!(items.iter().any(|i| i.label == "Broadcast typing to all panes"));
+        assert!(items.iter().any(|i| i.label == "Settings"));
 
         for (preset, label) in [
-            (LayoutPreset::Single, "1-Pane"),
-            (LayoutPreset::TwoCols, "2-Col"),
-            (LayoutPreset::TwoRows, "2-Row"),
-            (LayoutPreset::FourGrid, "4-Grid"),
+            (LayoutPreset::Single, "one pane"),
+            (LayoutPreset::TwoCols, "two columns"),
+            (LayoutPreset::TwoRows, "two rows"),
+            (LayoutPreset::FourGrid, "grid of four"),
         ] {
             assert!(items.iter().any(|i| {
                 i.label.contains(label)
@@ -4537,8 +4545,8 @@ mod tests {
         assert!(filtered.len() >= 2);
         assert!(filtered[0].label.to_lowercase().starts_with("split"));
         assert!(filtered[1].label.to_lowercase().starts_with("split"));
-        assert!(filtered.iter().any(|i| i.label == "Split Horizontal"));
-        assert!(filtered.iter().any(|i| i.label == "Split Vertical"));
+        assert!(filtered.iter().any(|i| i.label == "Split right"));
+        assert!(filtered.iter().any(|i| i.label == "Split down"));
 
         let fuzzy = filter_palette_items(&items, "thppr");
         assert!(fuzzy.iter().any(|i| i.label == "Theme: Paper Light"));

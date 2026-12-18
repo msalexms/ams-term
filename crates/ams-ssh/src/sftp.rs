@@ -51,6 +51,16 @@ impl SshSftpClient {
     }
 }
 
+/// `user:group` from the attributes: names when sent, numeric ids otherwise.
+fn owner_of(m: &FileAttributes) -> Option<String> {
+    let user = m.user.clone().or_else(|| m.uid.map(|u| u.to_string()))?;
+    let group = m.group.clone().or_else(|| m.gid.map(|g| g.to_string()));
+    Some(match group {
+        Some(g) => format!("{user}:{g}"),
+        None => user,
+    })
+}
+
 fn entry_from_metadata(path: &str, metadata: &FileAttributes) -> SftpEntry {
     let trimmed = path.trim_end_matches('/');
     let name = trimmed
@@ -67,6 +77,7 @@ fn entry_from_metadata(path: &str, metadata: &FileAttributes) -> SftpEntry {
         size: metadata.size.unwrap_or(0),
         modified_unix: metadata.mtime.map(u64::from),
         permissions: metadata.permissions,
+        owner: owner_of(metadata),
     }
 }
 
@@ -97,6 +108,7 @@ impl SftpClient for SshSftpClient {
                 size: metadata.size.unwrap_or(0),
                 modified_unix: metadata.mtime.map(u64::from),
                 permissions: metadata.permissions,
+                owner: owner_of(&metadata),
             });
         }
         Ok(entries)

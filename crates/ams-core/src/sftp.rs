@@ -14,6 +14,9 @@ pub struct SftpEntry {
     pub size: u64,
     pub modified_unix: Option<u64>,
     pub permissions: Option<u32>,
+    /// `user:group` (names when the server sends them, else numeric ids).
+    #[serde(default)]
+    pub owner: Option<String>,
 }
 
 /// Bytes moved so far; shared with the UI so it can draw a progress bar.

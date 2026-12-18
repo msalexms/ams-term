@@ -98,6 +98,8 @@ pub struct SftpBrowserState {
     pub remote_search: RemoteSearchState,
     /// Several entries waiting for delete confirmation: (path, is_dir).
     pub pending_delete_many: Option<Vec<(String, bool)>>,
+    /// Items dropped onto a folder, waiting for the move to be confirmed: (items, folder).
+    pub pending_move: Option<(Vec<String>, String)>,
     /// Entry being renamed: (full path, new name being typed).
     pub renaming: Option<(String, String)>,
     pub sort: crate::sftp_view::SortKey,

@@ -170,19 +170,20 @@ pub fn render_sftp_island(
 
 /// A two-line menu entry: what it does, then what to expect.
 fn menu_row(ui: &mut Ui, title: &str, desc: &str, theme: &AppTheme) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(270.0), 44.0), Sense::click());
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(270.0), 38.0), Sense::click());
     if resp.hovered() {
-        ui.painter().rect_filled(rect, CornerRadius::same(8), theme.bg_hover);
+        ui.painter().rect_filled(rect, CornerRadius::same(6), theme.bg_hover);
     }
     ui.painter().text(
-        Pos2::new(rect.left() + 12.0, rect.top() + 15.0),
+        Pos2::new(rect.left() + 10.0, rect.top() + 12.0),
         egui::Align2::LEFT_CENTER,
         title,
         FontId::proportional(12.5),
         theme.fg_primary,
     );
     ui.painter().text(
-        Pos2::new(rect.left() + 12.0, rect.top() + 32.0),
+        Pos2::new(rect.left() + 10.0, rect.top() + 27.0),
         egui::Align2::LEFT_CENTER,
         desc,
         FontId::proportional(10.5),
@@ -635,54 +636,15 @@ fn render_sessions_tab(
     theme: &AppTheme,
     actions: &mut Vec<AppAction>,
 ) {
-    // Quick SSH connect
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        let button_w = 24.0;
-        let field_w = (ui.available_width() - button_w - 6.0).max(120.0);
-        let text_w = (field_w - 20.0 - 14.0 - 7.0 - 8.0).max(60.0);
-        let quick = egui::Frame::new()
-            .fill(theme.bg_surface)
-            .stroke(Stroke::new(1.0, theme.border))
-            .corner_radius(CornerRadius::same(9))
-            .inner_margin(egui::Margin::symmetric(10, 4))
-            .show(ui, |ui| {
-                ui.set_min_width(field_w - 20.0);
-                ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 7.0;
-                    let (icon_rect, _) =
-                        ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                    crate::home::paint_prompt_glyph(ui.painter(), icon_rect, theme.accent);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.quick_connect)
-                            .frame(egui::Frame::NONE)
-                            .margin(egui::Margin::ZERO)
-                            .font(FontId::proportional(12.5))
-                            .text_color(theme.fg_primary)
-                            .hint_text("Quick SSH · user@host[:22]")
-                            .desired_width(text_w),
-                    )
-                })
-                .inner
-            })
-            .inner;
-        let enter_pressed = (quick.lost_focus() || quick.has_focus())
-            && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        let connect_clicked =
-            icon_button(ui, atlas, PixelIcon::QuickConnect, 15.0, "Connect with SSH").clicked();
-        if (connect_clicked || enter_pressed) && !state.quick_connect.trim().is_empty() {
-            actions.push(AppAction::QuickConnectSsh(
-                state.quick_connect.trim().to_string(),
-            ));
-        }
-    });
-
-    ui.add_space(6.0);
+    // One field for both: it filters the sessions as you type, and a `user@host` (or
+    // `ssh …`) typed in it connects on Enter.
+    let saved_for_enter = manager.saved_sessions();
+    let mut submit = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let field_w = (ui.available_width() - 24.0 * 2.0 - 6.0 * 2.0).max(110.0);
         let text_w = (field_w - 20.0 - 14.0 - 7.0 - 8.0).max(40.0);
-        egui::Frame::new()
+        let field = egui::Frame::new()
             .fill(theme.bg_surface)
             .stroke(Stroke::new(1.0, theme.border))
             .corner_radius(CornerRadius::same(9))
@@ -705,11 +667,14 @@ fn render_sessions_tab(
                             .margin(egui::Margin::ZERO)
                             .font(FontId::proportional(12.5))
                             .text_color(theme.fg_primary)
-                            .hint_text("Search sessions…")
+                            .hint_text(if text_w >= 140.0 { "Search or user@host…" } else { "Search…" })
                             .desired_width(text_w),
                     )
-                });
-            });
+                })
+                .inner
+            })
+            .inner;
+        submit = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         if icon_button(ui, atlas, PixelIcon::NewSession, 15.0, "New session").clicked() {
             actions.push(AppAction::OpenSessionEditor(None));
         }
@@ -732,6 +697,38 @@ fn render_sessions_tab(
             }
         });
     });
+
+    // What Enter would do, said under the field: connect to the typed host, or open the
+    // only session that matches.
+    let typed = state.filter.trim().to_string();
+    let spec = (typed.contains('@') || typed.to_ascii_lowercase().starts_with("ssh "))
+        .then(|| crate::home::normalize_quick_connect(&typed))
+        .flatten();
+    let low = typed.to_lowercase();
+    let hits: Vec<&SavedSession> = if typed.is_empty() {
+        Vec::new()
+    } else {
+        saved_for_enter
+            .iter()
+            .filter(|s| format!("{} {} {} {}", s.name, s.host, s.username, s.folder).to_lowercase().contains(&low))
+            .collect()
+    };
+    if let Some(spec) = &spec {
+        ui.add_space(4.0);
+        let r = crate::menu::row(
+            ui,
+            &format!("Connect to {spec}"),
+            crate::menu::Opts { icon: Some((atlas, PixelIcon::QuickConnect)), shortcut: Some("Enter"), ..Default::default() },
+            theme,
+        );
+        if r.clicked() || submit {
+            actions.push(AppAction::QuickConnectSsh(spec.clone()));
+            state.filter.clear();
+        }
+    } else if submit && hits.len() == 1 {
+        actions.push(AppAction::LaunchSavedSession(hits[0].id.clone()));
+        state.filter.clear();
+    }
 
     ui.add_space(10.0);
 
@@ -1109,15 +1106,11 @@ fn render_saved_session_row(
     let star_response = ui
         .interact(star_rect, row_id.with("star"), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(if item.favorite {
-            "Unstar Favorite"
-        } else {
-            "Pin to Favorites"
-        });
+        .on_hover_text(if item.favorite { "Unpin" } else { "Pin to the top" });
     let edit_response = ui
         .interact(edit_rect, row_id.with("edit"), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text("Edit Session");
+        .on_hover_text("Edit session");
     let trash_response = ui
         .interact(trash_rect, row_id.with("trash"), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand)
@@ -1241,67 +1234,61 @@ fn render_saved_session_row(
         "Click: connect (or go to it if already open; click again for another connection)\nCtrl+click / double-click: new connection",
     );
     response.context_menu(|ui| {
-        if ui.button("Connect in New Tab").clicked() {
+        use crate::menu;
+        ui.set_min_width(210.0);
+        if menu::item(ui, "Connect in new tab", Some("Double-click"), theme) {
             actions.push(AppAction::LaunchSavedNew(item.id.clone()));
             ui.close();
         }
-        if ui.button("Open in Horizontal Split").clicked() {
+        if menu::item(ui, "Open split right", None, theme) {
             actions.push(AppAction::LaunchSavedInSplit {
                 saved_id: item.id.clone(),
                 dir: SplitDir::Horizontal,
             });
             ui.close();
         }
-        if ui.button("Open in Vertical Split").clicked() {
+        if menu::item(ui, "Open split down", None, theme) {
             actions.push(AppAction::LaunchSavedInSplit {
                 saved_id: item.id.clone(),
                 dir: SplitDir::Vertical,
             });
             ui.close();
         }
-        ui.separator();
-        if ui
-            .button(if item.favorite {
-                "Unstar Favorite"
-            } else {
-                "Pin to Favorites"
-            })
-            .clicked()
-        {
+        menu::divider(ui, theme);
+        if menu::item(ui, if item.favorite { "Unpin" } else { "Pin to the top" }, None, theme) {
             actions.push(AppAction::ToggleFavorite(item.id.clone()));
             ui.close();
         }
-        if ui.button("Edit Session...").clicked() {
+        if menu::item(ui, "Edit session…", None, theme) {
             actions.push(AppAction::OpenSessionEditor(Some(item.clone())));
             ui.close();
         }
-        if ui.button("Duplicate").clicked() {
+        if menu::item(ui, "Duplicate", None, theme) {
             actions.push(AppAction::DuplicateSavedSession(item.id.clone()));
             ui.close();
         }
-        ui.menu_button("Color label", |ui| {
+        menu::submenu(ui, "Color label", theme, |ui| {
             for c in 0u8..=6 {
-                let mut t = RichText::new(format!(
-                    "{} {}",
-                    if session_color(c).is_some() { "●" } else { "○" },
-                    session_color_name(c)
-                ));
-                if let Some(col) = session_color(c) {
-                    t = t.color(col);
-                }
-                if ui.selectable_label(item.color == c, t).clicked() {
+                let resp = menu::row(ui, session_color_name(c), menu::Opts { checked: item.color == c, indent: true, ..Default::default() }, theme);
+                // colour swatch in the indent column
+                let dot = Pos2::new(resp.rect.left() + 16.0, resp.rect.center().y);
+                match session_color(c) {
+                    Some(col) => ui.painter().circle_filled(dot, 4.5, col),
+                    None => ui.painter().circle_stroke(dot, 4.0, Stroke::new(1.0, theme.fg_muted)),
+                };
+                if resp.clicked() {
                     actions.push(AppAction::SetSessionColor { id: item.id.clone(), color: c });
                     ui.close();
                 }
             }
         });
-        ui.menu_button("Move to folder", |ui| {
-            if !item.folder.trim().is_empty() && ui.button("(no folder)").clicked() {
+        menu::submenu(ui, "Move to folder", theme, |ui| {
+            if !item.folder.trim().is_empty() && menu::item(ui, "No folder", None, theme) {
                 actions.push(AppAction::MoveSessionToFolder { id: item.id.clone(), folder: String::new() });
                 ui.close();
             }
             for f in folders.iter().filter(|f| **f != item.folder) {
-                if ui.button(f).clicked() {
+                if menu::item(ui, f, None, theme) {
                     actions.push(AppAction::MoveSessionToFolder { id: item.id.clone(), folder: f.clone() });
                     ui.close();
                 }
@@ -1310,8 +1297,8 @@ fn render_saved_session_row(
                 ui.label(RichText::new("No folders yet — set one when editing the session").size(11.0).color(theme.fg_muted));
             }
         });
-        ui.separator();
-        if ui.button("Delete").clicked() {
+        menu::divider(ui, theme);
+        if menu::danger(ui, "Delete…", None, theme) {
             actions.push(AppAction::RequestDeleteSavedSession(item.id.clone()));
             ui.close();
         }
@@ -1342,12 +1329,17 @@ fn paint_check(painter: &egui::Painter, rect: Rect, on: bool, theme: &AppTheme) 
         painter.line_segment([c + Vec2::new(-3.5 * k, 0.2 * k), c + Vec2::new(-1.0 * k, 3.0 * k)], st);
         painter.line_segment([c + Vec2::new(-1.0 * k, 3.0 * k), c + Vec2::new(4.0 * k, -3.0 * k)], st);
     } else {
-        painter.rect_stroke(rect, r, Stroke::new(1.4, mix(theme.fg_muted, theme.bg_panel, 0.2)), StrokeKind::Inside);
+        // Empty boxes stay clearly visible on dark panels.
+        painter.rect_filled(rect, r, alpha_c(theme.fg_primary, 10));
+        painter.rect_stroke(rect, r, Stroke::new(1.5, mix(theme.fg_muted, theme.fg_primary, 0.35)), StrokeKind::Inside);
     }
 }
 
 fn check_box(ui: &mut Ui, on: bool, theme: &AppTheme) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect.expand(2.0), CornerRadius::same(7), theme.bg_hover);
+    }
     paint_check(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(16.0)), on, theme);
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
@@ -1449,6 +1441,63 @@ fn tool_button(
     }
     let resp = resp.on_hover_text(tip);
     if enabled { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp }
+}
+
+/// A row of icon buttons that share one frame (back / forward / up). Returns the clicked one.
+fn nav_segments(ui: &mut Ui, atlas: &PixelIconAtlas, segs: &[(Glyph, bool, &str)], theme: &AppTheme) -> Option<usize> {
+    const SEG_W: f32 = 25.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(SEG_W * segs.len() as f32, 28.0), Sense::hover());
+    let painter = ui.painter().clone();
+    painter.rect_filled(rect, CornerRadius::same(8), theme.bg_surface);
+    let mut clicked = None;
+    for (i, (glyph, enabled, tip)) in segs.iter().enumerate() {
+        let r = Rect::from_min_size(Pos2::new(rect.left() + SEG_W * i as f32, rect.top()), Vec2::new(SEG_W, 28.0));
+        let resp = ui.interact(
+            r,
+            ui.scope_id().with(("ams_nav_seg", i)),
+            if *enabled { Sense::click() } else { Sense::hover() },
+        );
+        let hovered = resp.hovered() && *enabled;
+        if hovered {
+            let cr = CornerRadius {
+                nw: if i == 0 { 8 } else { 0 },
+                sw: if i == 0 { 8 } else { 0 },
+                ne: if i + 1 == segs.len() { 8 } else { 0 },
+                se: if i + 1 == segs.len() { 8 } else { 0 },
+            };
+            painter.rect_filled(r, cr, theme.bg_hover);
+        }
+        if i > 0 {
+            painter.line_segment(
+                [Pos2::new(r.left(), r.top() + 7.0), Pos2::new(r.left(), r.bottom() - 7.0)],
+                Stroke::new(1.0, alpha_c(theme.border, 160)),
+            );
+        }
+        let ink = if *enabled { theme.fg_primary } else { alpha_c(theme.fg_muted, 90) };
+        let gc = r.center();
+        let st = Stroke::new(1.7, ink);
+        match glyph {
+            Glyph::Back => {
+                painter.line_segment([gc + Vec2::new(1.5, -4.5), gc + Vec2::new(-2.5, 0.0)], st);
+                painter.line_segment([gc + Vec2::new(-2.5, 0.0), gc + Vec2::new(1.5, 4.5)], st);
+            }
+            Glyph::Fwd => {
+                painter.line_segment([gc + Vec2::new(-1.5, -4.5), gc + Vec2::new(2.5, 0.0)], st);
+                painter.line_segment([gc + Vec2::new(2.5, 0.0), gc + Vec2::new(-1.5, 4.5)], st);
+            }
+            Glyph::Icon(icon) => atlas.paint_tinted(&painter, *icon, Rect::from_center_size(gc, Vec2::splat(14.0)), ink),
+            _ => {}
+        }
+        let resp = resp.on_hover_text(*tip);
+        if *enabled && resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            clicked = Some(i);
+        }
+    }
+    painter.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, theme.border), StrokeKind::Inside);
+    clicked
 }
 
 /// Framed strip for the selection / clipboard / confirmation messages above the list.
@@ -1758,21 +1807,25 @@ fn render_sftp_tab(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         let normal = BtnKind::Normal;
-        if tool_button(ui, atlas, Glyph::Back, None, false, normal, state.sftp.history.can_back(), "Back", theme).clicked()
-            && let Some(p) = state.sftp.history.back()
-        {
+        // Back / forward / up as one segmented control: one unit, less border noise.
+        let nav = nav_segments(
+            ui,
+            atlas,
+            &[
+                (Glyph::Back, state.sftp.history.can_back(), "Back"),
+                (Glyph::Fwd, state.sftp.history.can_forward(), "Forward"),
+                (Glyph::Icon(PixelIcon::FileParent), state.sftp.current_path != "/", "Parent folder"),
+            ],
+            theme,
+        );
+        let target = match nav {
+            Some(0) => state.sftp.history.back(),
+            Some(1) => state.sftp.history.forward(),
+            Some(_) => Some(parent_posix_path(&state.sftp.current_path)),
+            None => None,
+        };
+        if let Some(p) = target {
             actions.push(AppAction::SftpNavigate { session_id: sid.to_string(), path: p });
-        }
-        if tool_button(ui, atlas, Glyph::Fwd, None, false, normal, state.sftp.history.can_forward(), "Forward", theme).clicked()
-            && let Some(p) = state.sftp.history.forward()
-        {
-            actions.push(AppAction::SftpNavigate { session_id: sid.to_string(), path: p });
-        }
-        if tool_button(ui, atlas, Glyph::Icon(PixelIcon::FileParent), None, false, normal, true, "Parent folder", theme).clicked() {
-            actions.push(AppAction::SftpNavigate {
-                session_id: sid.to_string(),
-                path: parent_posix_path(&state.sftp.current_path),
-            });
         }
         // Places: bookmarks of this server and the folders visited lately.
         let bookmarked = manager.settings().sftp_bookmarks.get(&host_key).is_some_and(|v| v.contains(&state.sftp.current_path));
@@ -1801,10 +1854,10 @@ fn render_sftp_tab(
             }
             let marks = manager.settings().sftp_bookmarks.get(&host_key).cloned().unwrap_or_default();
             if !marks.is_empty() {
-                ui.separator();
-                ui.label(RichText::new("Bookmarks").size(10.5).color(theme.fg_muted));
+                crate::menu::divider(ui, theme);
+                crate::menu::section(ui, "Bookmarks", theme);
                 for m in marks {
-                    if ui.button(&m).clicked() {
+                    if crate::menu::row(ui, &m, crate::menu::Opts { icon: Some((atlas, PixelIcon::StarFilled)), ..Default::default() }, theme).clicked() {
                         actions.push(AppAction::SftpNavigate { session_id: sid.to_string(), path: m });
                         ui.close();
                     }
@@ -1812,10 +1865,10 @@ fn render_sftp_tab(
             }
             let recent = state.sftp.history.recent(8);
             if !recent.is_empty() {
-                ui.separator();
-                ui.label(RichText::new("Recent").size(10.5).color(theme.fg_muted));
+                crate::menu::divider(ui, theme);
+                crate::menu::section(ui, "Recent", theme);
                 for r in recent {
-                    if ui.button(&r).clicked() {
+                    if crate::menu::row(ui, &r, crate::menu::Opts { indent: true, ..Default::default() }, theme).clicked() {
                         actions.push(AppAction::SftpNavigate { session_id: sid.to_string(), path: r });
                         ui.close();
                     }
@@ -1825,31 +1878,33 @@ fn render_sftp_tab(
         // New: folder, file, or upload (subtle bordered button).
         let new_btn = tool_button(ui, atlas, Glyph::Plus, Some("New"), true, BtnKind::Normal, true, "New folder or file, or upload here", theme);
         egui::Popup::menu(&new_btn).show(|ui| {
-            ui.set_min_width(190.0);
-            if ui.button("New folder…").clicked() {
+            use crate::menu;
+            ui.set_min_width(200.0);
+            if menu::item(ui, "New folder…", None, theme) {
                 state.sftp.new_entry = Some((true, String::new()));
                 ui.close();
             }
-            if ui.button("New empty file…").clicked() {
+            if menu::item(ui, "New empty file…", None, theme) {
                 state.sftp.new_entry = Some((false, String::new()));
                 ui.close();
             }
-            ui.separator();
-            if ui.button("Upload files…").clicked() {
+            menu::divider(ui, theme);
+            if menu::item(ui, "Upload files…", None, theme) {
                 actions.push(AppAction::SftpOp {
                     session_id: sid.to_string(),
                     op: SftpOp::Upload { remote_dir: state.sftp.current_path.clone(), folder: false },
                 });
                 ui.close();
             }
-            if ui.button("Upload folder…").clicked() {
+            if menu::item(ui, "Upload folder…", None, theme) {
                 actions.push(AppAction::SftpOp {
                     session_id: sid.to_string(),
                     op: SftpOp::Upload { remote_dir: state.sftp.current_path.clone(), folder: true },
                 });
                 ui.close();
             }
-            ui.label(RichText::new("You can also drop files here from Explorer").size(10.5).color(theme.fg_muted));
+            ui.add_space(2.0);
+            ui.label(RichText::new("  Or drop files here from Explorer").size(10.5).color(theme.fg_muted));
         });
         // Filter + remote folder search toggle + view options.
         let search_btn_w = 28.0 + 4.0;
@@ -1875,50 +1930,67 @@ fn render_sftp_tab(
         egui::Popup::menu(&gear)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
+                use crate::menu;
                 ui.set_min_width(245.0);
-                let mut follow = cur_settings.sftp_follow_terminal;
-                if ui.checkbox(&mut follow, "Follow the terminal's folder").changed() {
-                    actions.push(AppAction::SetSftpFollowTerminal(follow));
+                if menu::check(ui, "Follow the terminal's folder", cur_settings.sftp_follow_terminal, theme) {
+                    actions.push(AppAction::SetSftpFollowTerminal(!cur_settings.sftp_follow_terminal));
                 }
-                let mut show = !state.sftp.hide_hidden;
-                if ui.checkbox(&mut show, "Show hidden files").on_hover_text("Names that start with a dot").changed() {
-                    state.sftp.hide_hidden = !show;
+                if menu::row(ui, "Show hidden files", menu::Opts { checked: !state.sftp.hide_hidden, ..Default::default() }, theme)
+                    .on_hover_text("Names that start with a dot")
+                    .clicked()
+                {
+                    state.sftp.hide_hidden = !state.sftp.hide_hidden;
                 }
-                let mut select_mode = state.sftp.select_mode || !state.sftp.selected.is_empty();
-                if ui.checkbox(&mut select_mode, "Select files").on_hover_text("Show checkboxes to pick multiple files").changed() {
-                    state.sftp.select_mode = select_mode;
-                    if !select_mode {
+                let select_mode = state.sftp.select_mode || !state.sftp.selected.is_empty();
+                if menu::row(ui, "Select multiple", menu::Opts { checked: select_mode, ..Default::default() }, theme)
+                    .on_hover_text("Show checkboxes to pick several files")
+                    .clicked()
+                {
+                    state.sftp.select_mode = !select_mode;
+                    if select_mode {
                         state.sftp.selected.clear();
                         state.sftp.sel_anchor = None;
                     }
                 }
-                ui.separator();
-                ui.label(RichText::new("Explorer appearance").size(10.5).color(theme.fg_muted));
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Density:").size(11.5).color(theme.fg_primary));
-                    for d in [ams_core::ExplorerDensity::Compact, ams_core::ExplorerDensity::Comfortable] {
-                        if ui.selectable_label(cur_settings.explorer_density == d, d.label()).clicked() {
-                            actions.push(AppAction::SetExplorerDensity(d));
+                menu::divider(ui, theme);
+                menu::section(ui, "Appearance", theme);
+                for d in [ams_core::ExplorerDensity::Compact, ams_core::ExplorerDensity::Comfortable] {
+                    if menu::check(ui, &format!("{} rows", d.label()), cur_settings.explorer_density == d, theme) {
+                        actions.push(AppAction::SetExplorerDensity(d));
+                    }
+                }
+                if menu::check(ui, "Monospace filenames", cur_settings.explorer_mono_names, theme) {
+                    actions.push(AppAction::SetExplorerMonoNames(!cur_settings.explorer_mono_names));
+                }
+                {
+                    let r = menu::row(ui, "Font size", menu::Opts::default(), theme);
+                    let rr = r.rect;
+                    let minus = Rect::from_center_size(Pos2::new(rr.right() - 74.0, rr.center().y), Vec2::splat(20.0));
+                    let plus = Rect::from_center_size(Pos2::new(rr.right() - 16.0, rr.center().y), Vec2::splat(20.0));
+                    ui.painter().text(
+                        Pos2::new(rr.right() - 45.0, rr.center().y),
+                        Align2::CENTER_CENTER,
+                        format!("{:.1}", cur_settings.explorer_font_size),
+                        FontId::monospace(11.0),
+                        theme.fg_primary,
+                    );
+                    for (rect, txt, d) in [(minus, "−", -0.5f32), (plus, "+", 0.5)] {
+                        let b = ui.interact(rect, r.id.with(txt), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                        if b.hovered() {
+                            ui.painter().rect_filled(rect, CornerRadius::same(5), theme.bg_surface);
+                        }
+                        ui.painter().text(rect.center(), Align2::CENTER_CENTER, txt, FontId::proportional(13.0), theme.fg_primary);
+                        if b.clicked() {
+                            actions.push(AppAction::AdjustExplorerFontSize(d));
                         }
                     }
-                });
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Font size:").size(11.5).color(theme.fg_primary));
-                    if ui.small_button("−").clicked() {
-                        actions.push(AppAction::AdjustExplorerFontSize(-0.5));
-                    }
-                    ui.label(RichText::new(format!("{:.1} px", cur_settings.explorer_font_size)).size(11.5).monospace());
-                    if ui.small_button("+").clicked() {
-                        actions.push(AppAction::AdjustExplorerFontSize(0.5));
-                    }
-                });
-                let mut mono_names = cur_settings.explorer_mono_names;
-                if ui.checkbox(&mut mono_names, "Monospace filenames").changed() {
-                    actions.push(AppAction::SetExplorerMonoNames(mono_names));
                 }
                 if let Some(cwd) = session.detected_cwd() {
-                    ui.separator();
-                    if ui.button("Go to the terminal's folder now").on_hover_text(cwd).clicked() {
+                    menu::divider(ui, theme);
+                    if menu::row(ui, "Go to the terminal's folder now", menu::Opts::default(), theme)
+                        .on_hover_text(cwd)
+                        .clicked()
+                    {
                         actions.push(AppAction::SftpSyncToTerminal(sid.to_string()));
                         ui.close();
                     }
@@ -2440,10 +2512,25 @@ fn render_sftp_tab(
                 ui.data(|d| d.get_temp::<Option<ams_core::SftpEntry>>(footer_target_id)).flatten();
             let detail_entry = prev_hover.or(focused_entry_fallback);
             if detail_entry.is_some() || area_rect.height() >= 84.0 {
-                let footer_text = detail_entry
-                    .as_ref()
-                    .map(format_entry_footer)
-                    .unwrap_or_else(|| "↑↓ navigate · Enter open · F2 rename · Del delete".to_string());
+                // Nothing hovered: the keyboard hints only matter while the list has focus;
+                // otherwise a short summary of the folder is more useful.
+                let footer_text = detail_entry.as_ref().map(format_entry_footer).unwrap_or_else(|| {
+                    if state.sftp.has_focus {
+                        "↑↓ navigate · Enter open · F2 rename · Del delete".to_string()
+                    } else {
+                        let (dirs, files) = entries
+                            .iter()
+                            .filter(|e| e.name != "..")
+                            .fold((0usize, 0usize), |(d, f), e| if e.is_dir { (d + 1, f) } else { (d, f + 1) });
+                        let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+                        match (dirs, files) {
+                            (0, 0) => "Empty folder".to_string(),
+                            (0, f) => plural(f, "file", "files"),
+                            (d, 0) => plural(d, "folder", "folders"),
+                            (d, f) => format!("{} · {}", plural(d, "folder", "folders"), plural(f, "file", "files")),
+                        }
+                    }
+                });
                 let (footer_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
                 ui.painter().rect_filled(footer_rect, CornerRadius::same(6), theme.bg_panel);
                 ui.painter().rect_stroke(footer_rect, CornerRadius::same(6), Stroke::new(1.0, theme.border), StrokeKind::Inside);
@@ -2487,7 +2574,37 @@ fn render_sftp_tab(
                 });
             }
 
-            if let Some((del_path, is_dir)) = state.sftp.pending_delete.clone() {
+            if let Some((items, to_dir)) = state.sftp.pending_move.clone() {
+                let name_of = |p: &str| p.trim_end_matches('/').rsplit(['/', '\\']).next().unwrap_or(p).to_string();
+                let what = if items.len() == 1 {
+                    format!("\"{}\"", name_of(&items[0]))
+                } else {
+                    format!("{} items", items.len())
+                };
+                bar(ui, neutral(theme), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                        ui.label(
+                            RichText::new(format!("Move {what} into \"{}\"?", name_of(&to_dir)))
+                                .size(11.5)
+                                .color(theme.fg_primary),
+                        )
+                        .on_hover_text(format!("{}\n→ {to_dir}", items.join("\n")));
+                        let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                        if tool_button(ui, atlas, Glyph::None, Some("Move"), false, BtnKind::Primary, true, "Move them there", theme).clicked() {
+                            actions.push(AppAction::SftpOp {
+                                session_id: sid.to_string(),
+                                op: SftpOp::Move { items: items.clone(), to_dir: to_dir.clone() },
+                            });
+                            state.sftp.selected.clear();
+                            state.sftp.select_mode = false;
+                            state.sftp.pending_move = None;
+                        } else if tool_button(ui, atlas, Glyph::None, Some("Cancel"), false, BtnKind::Normal, true, "Leave them where they are (Esc)", theme).clicked() || cancel {
+                            state.sftp.pending_move = None;
+                        }
+                    });
+                });
+            } else if let Some((del_path, is_dir)) = state.sftp.pending_delete.clone() {
                 bar(ui, theme.status_warn, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
@@ -2737,12 +2854,8 @@ fn render_sftp_tab(
                                     if entry.is_dir && let Some(payload) = response.dnd_release_payload::<Vec<String>>() {
                                         let items: Vec<String> = payload.iter().filter(|p| **p != entry.path).cloned().collect();
                                         if !items.is_empty() {
-                                            actions.push(AppAction::SftpOp {
-                                                session_id: sid.to_string(),
-                                                op: SftpOp::Move { items, to_dir: entry.path.clone() },
-                                            });
-                                            state.sftp.selected.clear();
-                                            state.sftp.select_mode = false;
+                                            // Confirmed in the bar above the list, like deleting.
+                                            state.sftp.pending_move = Some((items, entry.path.clone()));
                                         }
                                     }
 
@@ -2946,6 +3059,9 @@ fn entry_facts(e: &ams_core::SftpEntry) -> Vec<(&'static str, String)> {
     if let Some(p) = e.permissions {
         v.push(("Permissions", format!("{}  ({:04o})", perm_string(p, e.is_dir, e.is_symlink), p & 0o7777)));
     }
+    if let Some(o) = &e.owner {
+        v.push(("Owner", o.clone()));
+    }
     v
 }
 
@@ -3044,46 +3160,11 @@ fn sftp_menu_item(
     danger: bool,
     theme: &AppTheme,
 ) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(SFTP_MENU_W, 28.0), Sense::click());
-    let hovered = resp.hovered();
-    let painter = ui.painter();
-    if hovered {
-        let fill = if danger {
-            theme.status_err.gamma_multiply(0.14)
-        } else {
-            theme.bg_hover
-        };
-        painter.rect_filled(rect, CornerRadius::same(6), fill);
-    }
-    let fg = if danger { theme.status_err } else { theme.fg_primary };
-    painter.text(
-        Pos2::new(rect.left() + 10.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(12.5),
-        fg,
-    );
-    if let Some(sc) = shortcut {
-        painter.text(
-            Pos2::new(rect.right() - 10.0, rect.center().y),
-            Align2::RIGHT_CENTER,
-            sc,
-            FontId::monospace(10.5),
-            theme.fg_muted,
-        );
-    }
-    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+    crate::menu::row(ui, label, crate::menu::Opts { shortcut, danger, ..Default::default() }, theme).clicked()
 }
 
 fn sftp_menu_divider(ui: &mut Ui, theme: &AppTheme) {
-    ui.add_space(3.0);
-    let (r, _) = ui.allocate_exact_size(Vec2::new(SFTP_MENU_W, 1.0), Sense::hover());
-    ui.painter().rect_filled(
-        Rect::from_min_max(Pos2::new(r.left() + 6.0, r.top()), Pos2::new(r.right() - 6.0, r.bottom())),
-        CornerRadius::ZERO,
-        theme.border.gamma_multiply(0.75),
-    );
-    ui.add_space(3.0);
+    crate::menu::divider(ui, theme);
 }
 
 /// `rwxr-xr-x` style permissions with a leading type letter.
@@ -3222,7 +3303,7 @@ fn sftp_context_menu(
     sftp_menu_divider(ui, theme);
     if !multi {
         let is_sel = state.sftp.selected.contains(&entry.path);
-        if sftp_menu_item(ui, if is_sel { "Deselect" } else { "Select" }, None, false, theme) {
+        if sftp_menu_item(ui, if is_sel { "Deselect" } else { "Select multiple" }, None, false, theme) {
             if is_sel {
                 state.sftp.selected.remove(&entry.path);
             } else {
@@ -3349,6 +3430,12 @@ fn sftp_dialogs(ctx: &egui::Context, state: &mut SidebarState, sid: &str, theme:
                     }
                     ui.label(RichText::new(perm_string(*mode, entry.is_dir, false)).monospace().color(theme.fg_muted));
                 });
+                if let Some(o) = &entry.owner {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Owner").size(11.5).color(theme.fg_muted));
+                        ui.label(RichText::new(o).size(12.0).color(theme.fg_primary));
+                    });
+                }
                 if entry.is_dir {
                     ui.add_space(2.0);
                     let (line, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
@@ -3436,6 +3523,7 @@ mod entry_info_tests {
             size: 2048,
             modified_unix: Some(1_700_000_000),
             permissions: Some(0o100644),
+            owner: None,
         };
         let f = entry_facts(&e);
         let get = |k: &str| f.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone()).unwrap_or_default();
@@ -4188,6 +4276,7 @@ mod dialog_tests {
             size: 0,
             modified_unix: Some(1_700_000_000),
             permissions: Some(0o100664),
+            owner: None,
         }
     }
 

@@ -138,7 +138,7 @@ mod tests {
     use super::*;
 
     fn e(name: &str, dir: bool, size: u64, m: Option<u64>) -> SftpEntry {
-        SftpEntry { name: name.into(), path: format!("/{name}"), is_dir: dir, is_symlink: false, size, modified_unix: m, permissions: None }
+        SftpEntry { name: name.into(), path: format!("/{name}"), is_dir: dir, is_symlink: false, size, modified_unix: m, permissions: None, owner: None }
     }
     fn names(v: &[SftpEntry]) -> Vec<&str> {
         v.iter().map(|x| x.name.as_str()).collect()

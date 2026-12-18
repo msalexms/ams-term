@@ -646,6 +646,8 @@ pub struct AppSettings {
     pub workspace_tabs: Vec<SavedTab>,
     /// Space between the floating islands and around the workspace, in pixels.
     pub island_gap: f32,
+    /// Dim the terminals / editors that do not have the keyboard focus.
+    pub dim_unfocused: bool,
     pub workspace_tab_active: usize,
     /// Keyboard shortcut overrides: command id → `Ctrl+Shift+X` (empty = unassigned).
     #[serde(default)]
@@ -796,6 +798,7 @@ impl Default for AppSettings {
             workspace_files: Vec::new(),
             workspace_tabs: Vec::new(),
             island_gap: 12.0,
+            dim_unfocused: true,
             workspace_tab_active: 0,
             keybindings: Default::default(),
             sftp_bookmarks: Default::default(),

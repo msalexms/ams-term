@@ -2045,6 +2045,7 @@ mod tests {
                     size: 10,
                     modified_unix: None,
                     permissions: None,
+                    owner: None,
                 }]),
             }
         }
@@ -2253,6 +2254,7 @@ mod tests {
                     size: self.files.lock().unwrap().values().next().map(|v| v.len() as u64).unwrap_or(0),
                     modified_unix: None,
                     permissions: None,
+                    owner: None,
                 })
             })
         }

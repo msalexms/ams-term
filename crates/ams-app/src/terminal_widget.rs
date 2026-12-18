@@ -97,6 +97,8 @@ pub struct TerminalPaneOpts<'a> {
     pub auto_reconnect_in_secs: Option<u64>,
     /// The tile is mid-animation: keep the PTY size until it settles.
     pub defer_resize: bool,
+    /// The only tile of its tab: the header would just repeat the tab, so it is left out.
+    pub solo: bool,
     /// Broadcast is on but this pane was left out of it.
     pub broadcast_skip: bool,
     /// The workspace has other tiles, so this one can be maximized.
@@ -171,7 +173,7 @@ pub fn render_terminal_pane(
 
     // Slim header: status LED · shell · title ........ size (· pane controls)
     let mut term_rect = rect;
-    if rect.height() > 64.0 {
+    if rect.height() > 64.0 && !(opts.solo && !opts.recording) {
         let header_h = 34.0;
         let header_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), header_h));
         painter.line_segment(
@@ -1500,6 +1502,52 @@ pub fn render_terminal_pane(
         }
     }
 
+    // Still connecting: a quiet spinner in the middle, so the pane never sits there black and
+    // silent. It waits a moment first, so a local shell that starts at once never flashes it.
+    let wait_key = egui::Id::NULL.with(("ams_connecting_since", &session.id));
+    if matches!(status, SessionStatus::Connecting) {
+        let now = ui.input(|i| i.time);
+        let since = ui.ctx().data_mut(|d| *d.get_temp_mut_or_insert_with(wait_key, || now));
+        let waited = (now - since) as f32;
+        if waited > 0.35 {
+            let fade = ((waited - 0.35) / 0.25).clamp(0.0, 1.0);
+            let target = match &session.kind {
+                ams_core::SessionKind::Ssh { host, username, .. } => format!("{username}@{host}"),
+                _ => "local shell".to_owned(),
+            };
+            let c = term_rect.center();
+            let t = now as f32 * 5.0;
+            for i in 0..8 {
+                let a = t + i as f32 * std::f32::consts::TAU / 8.0;
+                let lit = ((i as f32 / 8.0 + t / std::f32::consts::TAU).fract()).powf(1.6);
+                painter.circle_filled(
+                    c + Vec2::new(a.cos(), a.sin()) * 10.0 - Vec2::new(0.0, 14.0),
+                    2.0,
+                    theme.accent.gamma_multiply((0.25 + 0.75 * lit) * fade),
+                );
+            }
+            painter.text(
+                c + Vec2::new(0.0, 12.0),
+                egui::Align2::CENTER_CENTER,
+                format!("Connecting to {target}\u{2026}"),
+                FontId::proportional(12.5),
+                theme.fg_primary.gamma_multiply(fade),
+            );
+            if waited > 4.0 {
+                painter.text(
+                    c + Vec2::new(0.0, 30.0),
+                    egui::Align2::CENTER_CENTER,
+                    format!("{:.0}s", waited),
+                    FontId::monospace(10.5),
+                    theme.fg_muted.gamma_multiply(fade),
+                );
+            }
+        }
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
+    } else {
+        ui.ctx().data_mut(|d| d.remove::<f64>(wait_key));
+    }
+
     // Disconnected / exited session: show an opaque alert card on the terminal with Press R to retry.
     if dead {
         let is_ssh = matches!(session.kind, ams_core::SessionKind::Ssh { .. });
@@ -1583,11 +1631,14 @@ pub fn render_terminal_pane(
             .max(94.0)
             .min(card_w - 32.0);
         let btn_h = 30.0;
+        // A quiet "Close" next to the main button, so a pane that will not come back can go.
+        let show_close = opts.can_close && !opts.reconnecting;
+        let close_w = if show_close { 62.0 } else { 0.0 };
 
         let text_max_w = if stacked {
             (card_w - 34.0).max(120.0)
         } else {
-            (card_w - 34.0 - btn_w - 14.0).max(120.0)
+            (card_w - 34.0 - btn_w - 14.0 - if show_close { close_w + 8.0 } else { 0.0 }).max(120.0)
         };
         let title_galley = ui.fonts_mut(|f| f.layout(heading, title_font, theme.fg_primary, text_max_w));
         let detail_galley = ui.fonts_mut(|f| f.layout(detail, detail_font, theme.fg_muted, text_max_w));
@@ -1658,6 +1709,40 @@ pub fn render_terminal_pane(
                 Vec2::new(btn_w, btn_h),
             )
         };
+
+        if show_close {
+            let close_rect = if stacked {
+                Rect::from_min_size(Pos2::new(btn_rect.right() + 8.0, btn_rect.top()), Vec2::new(close_w, btn_h))
+            } else {
+                Rect::from_min_size(Pos2::new(btn_rect.left() - 8.0 - close_w, btn_rect.top()), Vec2::new(close_w, btn_h))
+            };
+            let close = ui.interact(
+                close_rect,
+                ui.make_persistent_id(("ams_dead_close", &session.id)),
+                Sense::click(),
+            );
+            if close.hovered() {
+                painter.rect_filled(close_rect, CornerRadius::same(8), theme.bg_hover);
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            painter.rect_stroke(
+                close_rect,
+                CornerRadius::same(8),
+                Stroke::new(1.0, theme.border),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                close_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Close",
+                FontId::proportional(12.0),
+                if close.hovered() { theme.fg_primary } else { theme.fg_muted },
+            );
+            if close.clicked() {
+                result.clicked = true;
+                actions.push(AppAction::ClosePane(opts.pane_id));
+            }
+        }
 
         if opts.reconnecting {
             painter.rect_filled(btn_rect, CornerRadius::same(8), theme.bg_hover);
@@ -2576,6 +2661,7 @@ mod tests {
                         reconnecting: false,
                         auto_reconnect_in_secs: None,
                         defer_resize: false,
+                        solo: false,
                         broadcast_skip: false,
                         can_zoom: false,
                         zoomed: false,

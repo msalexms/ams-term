@@ -5325,6 +5325,35 @@ impl AmsTermApp {
         });
     }
 
+    /// Moves every terminal of tab `from` into tab `into`, beside its terminals,
+    /// and closes the emptied tab (its sessions keep running in the joined tab).
+    fn join_tabs(&mut self, from: usize, into: usize) {
+        if from == into || from >= self.tabs.len() || into >= self.tabs.len() {
+            return;
+        }
+        let Some(group) = self.tabs[from].tiles.terminals_only() else { return };
+        let (n_from, n_into) = (group.terminal_count(), self.tabs[into].tiles.terminal_count());
+        let src = self.tabs.remove(from);
+        let into = if from < into { into - 1 } else { into };
+        self.tab_custom_titles.remove(&src.id);
+        let tab = &mut self.tabs[into];
+        tab.zoomed = None;
+        let ratio = n_into as f32 / (n_into + n_from).max(1) as f32;
+        tab.tiles.attach_beside_terminals(group, SplitDir::Horizontal, ratio);
+        tab.pane_sessions.extend(src.pane_sessions);
+        tab.active_pane = src.active_pane;
+        tab.focused_tile = TileKind::Terminal(src.active_pane);
+        self.active_tab_idx = into;
+        self.show_home = false;
+        self.editor_focus = false;
+        let sid = self.active_session_id();
+        self.manager.set_active_session_id(sid);
+        self.set_toast(format!(
+            "Joined {n_from} terminal{} into this tab — drag a pane header out to rearrange",
+            if n_from == 1 { "" } else { "s" }
+        ));
+    }
+
     /// A tab dragged out of an editor and dropped on the workspace: onto an
     /// editor's centre it joins that editor; anywhere else it becomes the side
     /// editor docked there (or, if it's the main editor's only tab, the main
@@ -5700,7 +5729,7 @@ impl AmsTermApp {
                             ui,
                             &self.atlas,
                             PixelIcon::SplitH,
-                            "Split horizontally",
+                            "Split right",
                             Some("Ctrl+Shift+D"),
                             &theme,
                         ) {
@@ -5711,7 +5740,7 @@ impl AmsTermApp {
                             ui,
                             &self.atlas,
                             PixelIcon::SplitV,
-                            "Split vertically",
+                            "Split down",
                             Some("Ctrl+Shift+E"),
                             &theme,
                         ) {
@@ -5875,6 +5904,7 @@ impl AmsTermApp {
                     let mut tab_drag_from: Option<usize> = None;
                     let mut tab_dropped: Option<usize> = None;
                     let mut pending_move: Option<(usize, usize)> = None;
+                    let mut pending_join: Option<(usize, usize)> = None;
 
                     if scroll_rect.width() > 8.0 {
                         let mut scroll_ui =
@@ -6267,11 +6297,11 @@ impl AmsTermApp {
                                         tab_resp.context_menu(|ui| {
                                             ui.set_width(TAB_MENU_W);
                                             ui.set_max_width(TAB_MENU_W);
-                                            if tab_menu_item(ui, "Duplicate Tab", None, false, &solid_theme) {
+                                            if tab_menu_item(ui, "Duplicate tab", None, false, &solid_theme) {
                                                 actions.push(AppAction::DuplicateTab(idx));
                                                 ui.close();
                                             }
-                                            if tab_menu_item(ui, "Rename Tab…", None, false, &solid_theme) {
+                                            if tab_menu_item(ui, "Rename tab…", None, false, &solid_theme) {
                                                 tab_to_focus = Some(idx);
                                                 pending_rename = Some((
                                                     tab.id,
@@ -6286,14 +6316,14 @@ impl AmsTermApp {
                                                 ui.close();
                                             }
                                             tab_menu_divider(ui, &solid_theme);
-                                            if tab_menu_item(ui, "Split Horizontal", None, false, &solid_theme) {
+                                            if tab_menu_item(ui, "Split right", None, false, &solid_theme) {
                                                 tab_to_focus = Some(idx);
                                                 actions.push(AppAction::SplitActivePane(
                                                     SplitDir::Horizontal,
                                                 ));
                                                 ui.close();
                                             }
-                                            if tab_menu_item(ui, "Split Vertical", None, false, &solid_theme) {
+                                            if tab_menu_item(ui, "Split down", None, false, &solid_theme) {
                                                 tab_to_focus = Some(idx);
                                                 actions.push(AppAction::SplitActivePane(
                                                     SplitDir::Vertical,
@@ -6301,18 +6331,65 @@ impl AmsTermApp {
                                                 ui.close();
                                             }
                                             tab_menu_divider(ui, &solid_theme);
-                                            if tab_menu_item(ui, "Close Other Tabs", None, false, &solid_theme) {
+                                            if tab_menu_item(ui, "Close other tabs", None, false, &solid_theme) {
                                                 actions.push(AppAction::CloseOtherTabs(idx));
                                                 ui.close();
                                             }
-                                            if tab_menu_item(ui, "Close Tab", Some("Ctrl+W"), true, &solid_theme) {
+                                            if tab_menu_item(ui, "Close tab", Some("Ctrl+W"), true, &solid_theme) {
                                                 tab_to_close = Some(idx);
                                                 ui.close();
                                             }
                                         });
                                     }
                                     // Dragging a tab: show the drop position, then reorder on release.
-                                    if let (Some(_), Some(pos)) = (
+                                    // Over the middle of another tab: join the two tabs instead.
+                                    let join_target = match (
+                                        tab_drag_from.or(tab_dropped),
+                                        ui.input(|i| i.pointer.interact_pos()),
+                                    ) {
+                                        (Some(from), Some(pos)) => tab_rects.iter().position(|r| {
+                                            r.expand2(Vec2::new(0.0, 6.0)).contains(pos)
+                                                && (pos.x - r.center().x).abs() < r.width() * 0.28
+                                        }).filter(|t| *t != from),
+                                        _ => None,
+                                    };
+                                    if let Some(t) = join_target {
+                                        let r = tab_rects[t];
+                                        let painter = ui.painter().with_clip_rect(scroll_rect);
+                                        painter.rect_filled(r, CornerRadius::same(9), with_alpha(theme.accent, 0.16));
+                                        painter.rect_stroke(
+                                            r,
+                                            CornerRadius::same(9),
+                                            Stroke::new(1.5, with_alpha(theme.accent, 0.9)),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        if tab_drag_from.is_some() {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                                            let lp = ui.ctx().layer_painter(egui::LayerId::new(
+                                                egui::Order::Tooltip,
+                                                egui::Id::NULL.with("ams_tab_join_hint"),
+                                            ));
+                                            let g = lp.layout_no_wrap(
+                                                "Join terminals into this tab".to_string(),
+                                                egui::FontId::proportional(11.0),
+                                                theme.fg_primary,
+                                            );
+                                            let hint = Rect::from_center_size(
+                                                Pos2::new(r.center().x, r.bottom() + 18.0),
+                                                g.size() + Vec2::new(18.0, 8.0),
+                                            );
+                                            lp.rect_filled(hint, CornerRadius::same(8), theme.bg_surface);
+                                            lp.rect_stroke(
+                                                hint,
+                                                CornerRadius::same(8),
+                                                Stroke::new(1.0, theme.accent),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            lp.galley(hint.center() - g.size() * 0.5, g, theme.fg_primary);
+                                        } else if let Some(from) = tab_dropped {
+                                            pending_join = Some((from, t));
+                                        }
+                                    } else if let (Some(_), Some(pos)) = (
                                         tab_drag_from.or(tab_dropped),
                                         ui.input(|i| i.pointer.interact_pos()),
                                     ) && let (Some(first), Some(last)) =
@@ -6384,6 +6461,11 @@ impl AmsTermApp {
                             .memory_mut(|m| m.request_focus(tab_rename_id(id)));
                     }
 
+                    if let Some((from, into)) = pending_join {
+                        self.join_tabs(from, into);
+                        tab_to_focus = None;
+                        tab_to_close = None;
+                    }
                     if let Some((from, to)) = pending_move
                         && from < self.tabs.len()
                     {
@@ -6676,16 +6758,20 @@ impl AmsTermApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 3.0;
                         // Appearance menu
+                        // Just a swatch of the theme: its name is in the tooltip and the menu.
                         let appearance_resp = status_button(
                             ui,
                             Some(&self.atlas),
                             Some(PixelIcon::Settings),
-                            active_theme_name.label(),
+                            "",
                             Some(theme.accent),
                             false,
                             &theme,
                         )
-                        .on_hover_text("Appearance — themes and icon packs");
+                        .on_hover_text(format!(
+                            "Theme: {} — click for themes and icon packs, right-click for the next one",
+                            active_theme_name.label()
+                        ));
                         egui::Popup::menu(&appearance_resp).show(|ui| {
                             ui.set_min_width(236.0);
                             egui::ScrollArea::vertical()
@@ -6728,19 +6814,45 @@ impl AmsTermApp {
 
                         v_divider(ui, 14.0, theme.border);
 
-                        // Zoom controls
-                        if status_mini_button(ui, "+", "Zoom in", &theme).clicked() {
-                            actions.push(AppAction::AdjustFontSize(1.0));
+                        // Text size: one quiet label; click for − / + / reset, or scroll on it.
+                        let size_resp = status_button(
+                            ui,
+                            None,
+                            None,
+                            &format!("{:.0} pt", settings.font_size),
+                            None,
+                            false,
+                            &theme,
+                        )
+                        .on_hover_text("Text size — click, or scroll on it (Ctrl + / Ctrl − anywhere)");
+                        if size_resp.hovered() {
+                            let wheel: f32 = ui.input(|i| {
+                                i.raw.events.iter().map(|e| match e {
+                                    egui::Event::MouseWheel { delta, .. } => delta.y,
+                                    _ => 0.0,
+                                }).sum()
+                            });
+                            if wheel.abs() > 0.5 {
+                                actions.push(AppAction::AdjustFontSize(wheel.signum()));
+                            }
                         }
-                        ui.label(
-                            RichText::new(format!("{:.0} pt", settings.font_size))
-                                .size(11.0)
-                                .monospace()
-                                .color(theme.fg_muted),
-                        );
-                        if status_mini_button(ui, "−", "Zoom out", &theme).clicked() {
-                            actions.push(AppAction::AdjustFontSize(-1.0));
-                        }
+                        egui::Popup::menu(&size_resp)
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                            .show(|ui| {
+                                use crate::menu;
+                                ui.set_min_width(180.0);
+                                if menu::item(ui, "Bigger", Some("Ctrl +"), &theme) {
+                                    actions.push(AppAction::AdjustFontSize(1.0));
+                                }
+                                if menu::item(ui, "Smaller", Some("Ctrl −"), &theme) {
+                                    actions.push(AppAction::AdjustFontSize(-1.0));
+                                }
+                                menu::divider(ui, &theme);
+                                if menu::item(ui, "Default size", Some("Ctrl 0"), &theme) {
+                                    actions.push(AppAction::ResetFontSize);
+                                    ui.close();
+                                }
+                            });
 
                         v_divider(ui, 14.0, theme.border);
 
@@ -6751,10 +6863,14 @@ impl AmsTermApp {
                             AgentPermissionMode::ReadOnly => theme.status_warn,
                             AgentPermissionMode::Paused => theme.status_err,
                         };
-                        let mcp_label = if self.agent_port > 0 {
-                            format!("MCP :{}", self.agent_port)
-                        } else {
+                        // Short at rest; the port is in the tooltip.
+                        let mcp_label = if self.agent_port == 0 {
                             "MCP off".to_string()
+                        } else {
+                            match perm {
+                                AgentPermissionMode::FullAccess => "MCP".to_string(),
+                                m => format!("MCP · {}", m.label()),
+                            }
                         };
                         let mcp_resp = status_button(
                             ui,
@@ -6765,7 +6881,11 @@ impl AmsTermApp {
                             false,
                             &theme,
                         )
-                        .on_hover_text("Agent permissions and AI Hub");
+                        .on_hover_text(if self.agent_port > 0 {
+                            format!("Agent server on port {} — permissions and AI Hub", self.agent_port)
+                        } else {
+                            "Agent server is off — permissions and AI Hub".to_string()
+                        });
                         egui::Popup::menu(&mcp_resp).show(|ui| {
                             ui.set_min_width(236.0);
                             menu_section_label(ui, "Agent permissions", &theme);
@@ -7205,15 +7325,46 @@ impl AmsTermApp {
                             if is_focused {
                                 active_pane_rect = rect;
                             }
-                            let Some(sid) = self.tabs[tab_idx].find_session(pid) else {
-                                ui.painter().rect_filled(
-                                    rect,
-                                    CornerRadius::same(16),
-                                    theme.bg_terminal,
+                            let sess = self.tabs[tab_idx]
+                                .find_session(pid)
+                                .and_then(|sid| self.manager.get_session(&sid).map(|s| (sid, s)));
+                            let Some((sid, sess)) = sess else {
+                                // The pane lost its session (a restore or a connection that never
+                                // came): say so, instead of leaving a black island.
+                                let p = ui.painter();
+                                p.rect_filled(rect, CornerRadius::same(16), theme.bg_terminal);
+                                let c = rect.center();
+                                p.text(
+                                    c - Vec2::new(0.0, 22.0),
+                                    egui::Align2::CENTER_CENTER,
+                                    "Nothing is running here",
+                                    FontId::proportional(13.5),
+                                    theme.fg_primary,
                                 );
-                                continue;
-                            };
-                            let Some(sess) = self.manager.get_session(&sid) else {
+                                p.text(
+                                    c - Vec2::new(0.0, 3.0),
+                                    egui::Align2::CENTER_CENTER,
+                                    "The session of this pane is gone.",
+                                    FontId::proportional(11.5),
+                                    theme.fg_muted,
+                                );
+                                if terminal_count > 1 {
+                                    let br = Rect::from_center_size(c + Vec2::new(0.0, 28.0), Vec2::new(96.0, 28.0));
+                                    let b = ui.interact(br, egui::Id::NULL.with(("ams_empty_pane_close", pid)), egui::Sense::click());
+                                    let p = ui.painter();
+                                    p.rect_filled(
+                                        br,
+                                        CornerRadius::same(8),
+                                        if b.hovered() { theme.accent.gamma_multiply(0.88) } else { theme.accent },
+                                    );
+                                    p.text(br.center(), egui::Align2::CENTER_CENTER, "Close pane", FontId::proportional(12.0), theme.on_accent());
+                                    if b.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if b.clicked() {
+                                        actions.push(AppAction::ClosePane(pid));
+                                    }
+                                }
                                 continue;
                             };
                             let view = self.pane_views.entry(sid.clone()).or_default();
@@ -7257,6 +7408,7 @@ impl AmsTermApp {
                                 reconnecting: self.reconnecting.contains(&sid),
                                 auto_reconnect_in_secs,
                                 defer_resize: tiles_animating,
+                                solo: !can_zoom && zoomed.is_none(),
                             };
 
                             let wres = render_terminal_pane(
@@ -7334,6 +7486,37 @@ impl AmsTermApp {
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+
+                // Which tile gets the keys: with two or more terminals / editors on screen,
+                // the others sit under a faint veil (it fades, so moving focus feels soft).
+                {
+                    let is_content = |k: &TileKind| {
+                        matches!(k, TileKind::Terminal(_) | TileKind::Editor | TileKind::EditorSide)
+                    };
+                    let has_focus = |k: &TileKind| match (k, focused_tile) {
+                        (TileKind::Terminal(pid), TileKind::Terminal(_)) => *pid == active_pane_id,
+                        (k, f) => *k == f,
+                    };
+                    let content: Vec<&(TileKind, Rect)> =
+                        tile_leaves.iter().filter(|(k, _)| is_content(k)).collect();
+                    let any_focused = content.iter().any(|(k, _)| has_focus(k));
+                    let veil_on = settings.dim_unfocused && content.len() > 1 && any_focused && dragging_tile.is_none();
+                    let max_a = if theme.is_dark_ui { 64.0 } else { 26.0 };
+                    for (k, r) in content {
+                        let t = ui.ctx().animate_bool_with_time(
+                            egui::Id::NULL.with(("ams_tile_veil", *k)),
+                            veil_on && !has_focus(k),
+                            0.16,
+                        );
+                        if t > 0.01 {
+                            ui.painter().rect_filled(
+                                *r,
+                                CornerRadius::same(16),
+                                Color32::from_black_alpha((max_a * t) as u8),
+                            );
                         }
                     }
                 }
@@ -7560,7 +7743,29 @@ impl AmsTermApp {
                 if let Some((drag_kind, drag_label)) = self.tile_drag.clone() {
                     ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
                     let pointer = ctx.input(|i| i.pointer.hover_pos());
+                    // An editor tab dragged out: over another editor's tab bar or middle it
+                    // joins that editor; over its own editor's middle it goes nowhere; near
+                    // a tile's edges it splits as usual.
+                    let torn_group = self
+                        .torn_doc
+                        .and_then(|id| self.editor.docs.iter().find(|d| d.id == id))
+                        .map(|d| d.group);
                     let resolved = pointer.and_then(|p| {
+                        if let Some(group) = torn_group
+                            && let Some(&(target, r)) = tile_leaves
+                                .iter()
+                                .find(|(k, r)| matches!(k, TileKind::Editor | TileKind::EditorSide) && r.contains(p))
+                        {
+                            let in_header = p.y < r.top() + 44.0;
+                            let in_middle = r.shrink2(r.size() * 0.24).contains(p);
+                            if in_header || in_middle {
+                                let own = (target == TileKind::EditorSide) == (group == 1);
+                                return (!own).then_some((
+                                    DropTarget::OnTile { target, zone: crate::tiling::DropZone::Swap },
+                                    r,
+                                ));
+                            }
+                        }
                         resolve_drop_target(tiles_rect, &tile_leaves, &drag_kind, p)
                     });
 
@@ -7580,9 +7785,19 @@ impl AmsTermApp {
                             DropTarget::OnTile { zone, .. } => (zone, false),
                             DropTarget::WorkspaceEdge(zone) => (zone, true),
                         };
-                        let pill_text = zone.label(is_edge);
+                        let pill_text = if torn_group.is_some() && zone == crate::tiling::DropZone::Swap {
+                            "Move to this editor"
+                        } else {
+                            zone.label(is_edge)
+                        };
+                        let pill_w = ui
+                            .painter()
+                            .layout_no_wrap(pill_text.to_string(), egui::FontId::proportional(11.5), theme.fg_primary)
+                            .size()
+                            .x
+                            + 28.0;
                         let pill_rect =
-                            Rect::from_center_size(preview_rect.center(), Vec2::new(112.0, 26.0));
+                            Rect::from_center_size(preview_rect.center(), Vec2::new(pill_w, 26.0));
                         ui.painter().rect_filled(
                             pill_rect,
                             CornerRadius::same(13),
@@ -7603,35 +7818,34 @@ impl AmsTermApp {
                         );
                     }
 
+                    // A small pill with the name next to the pointer: the drop preview already
+                    // says what will happen, so the ghost stays out of the way.
                     if let Some(p) = pointer {
-                        let gw = 220.0;
                         egui::Area::new(egui::Id::NULL.with("ams_tile_drag_ghost"))
                             .order(egui::Order::Tooltip)
-                            .fixed_pos(Pos2::new(p.x - gw * 0.5, p.y - 18.0))
+                            .fixed_pos(Pos2::new(p.x + 14.0, p.y + 10.0))
                             .interactable(false)
                             .show(&ctx, |ui| {
                                 egui::Frame::new()
                                     .fill(theme.bg_panel)
-                                    .stroke(Stroke::new(1.5, theme.accent))
-                                    .corner_radius(CornerRadius::same(14))
-                                    .inner_margin(egui::Margin::symmetric(14, 10))
+                                    .stroke(Stroke::new(1.0, theme.accent))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(egui::Margin::symmetric(10, 5))
                                     .shadow(egui::Shadow {
-                                        offset: [0, 12],
-                                        blur: 28,
-                                        spread: 2,
-                                        color: Color32::from_black_alpha(140),
+                                        offset: [0, 6],
+                                        blur: 16,
+                                        spread: 0,
+                                        color: Color32::from_black_alpha(120),
                                     })
                                     .show(ui, |ui| {
-                                        ui.set_width(gw - 28.0);
-                                        ui.label(
-                                            egui::RichText::new(drag_label)
-                                                .size(13.5)
-                                                .color(theme.fg_primary),
-                                        );
-                                        ui.label(
-                                            egui::RichText::new("Drop on tile or edge to dock")
-                                                .size(10.5)
-                                                .color(theme.fg_muted),
+                                        ui.set_max_width(240.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(drag_label)
+                                                    .size(12.0)
+                                                    .color(theme.fg_primary),
+                                            )
+                                            .truncate(),
                                         );
                                     });
                             });
@@ -8608,8 +8822,11 @@ fn command_bar_button(
         key_galley,
         theme.fg_muted,
     );
-    let placeholder = "Search or run a command…";
+    // The long hint only where it fits whole; a narrow pill says just "Search…".
     let avail_text = (key_rect.left() - 8.0 - (rect.left() + 34.0)).max(20.0);
+    let long = "Search or run a command…";
+    let long_w = painter.layout_no_wrap(long.to_string(), FontId::proportional(12.5), theme.fg_muted).size().x;
+    let placeholder = if long_w <= avail_text { long } else { "Search…" };
     let mut job = egui::text::LayoutJob::simple_singleline(
         placeholder.to_string(),
         FontId::proportional(12.5),
@@ -8637,62 +8854,15 @@ fn tab_menu_item(
     danger: bool,
     theme: &AppTheme,
 ) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(TAB_MENU_W, 28.0), egui::Sense::click());
-    let hovered = resp.hovered();
-    let painter = ui.painter();
-    if hovered {
-        let fill = if danger {
-            theme.status_err.gamma_multiply(0.14)
-        } else {
-            theme.bg_hover
-        };
-        painter.rect_filled(rect, CornerRadius::same(6), fill);
-    }
-    let fg = if danger {
-        theme.status_err
-    } else {
-        theme.fg_primary
-    };
-    painter.text(
-        Pos2::new(rect.left() + 10.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(12.5),
-        fg,
-    );
-    if let Some(sc) = shortcut {
-        painter.text(
-            Pos2::new(rect.right() - 10.0, rect.center().y),
-            egui::Align2::RIGHT_CENTER,
-            sc,
-            FontId::monospace(10.5),
-            theme.fg_muted,
-        );
-    }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+    crate::menu::row(ui, label, crate::menu::Opts { shortcut, danger, ..Default::default() }, theme).clicked()
 }
 
 fn tab_menu_divider(ui: &mut egui::Ui, theme: &AppTheme) {
-    ui.add_space(3.0);
-    let (r, _) = ui.allocate_exact_size(
-        Vec2::new(TAB_MENU_W, 1.0),
-        egui::Sense::hover(),
-    );
-    ui.painter().rect_filled(
-        Rect::from_min_max(
-            Pos2::new(r.left() + 6.0, r.top()),
-            Pos2::new(r.right() - 6.0, r.bottom()),
-        ),
-        CornerRadius::ZERO,
-        theme.border.gamma_multiply(0.75),
-    );
-    ui.add_space(3.0);
+    crate::menu::divider(ui, theme);
 }
 
 fn menu_section_label(ui: &mut egui::Ui, text: &str, theme: &AppTheme) {
-    ui.add_space(2.0);
-    ui.label(RichText::new(text).size(10.5).color(theme.fg_muted));
-    ui.add_space(1.0);
+    crate::menu::section(ui, text, theme);
 }
 
 fn menu_item(
@@ -8768,55 +8938,13 @@ fn menu_item_ext(
     checked: bool,
     theme: &AppTheme,
 ) -> bool {
-    let width = ui.available_width().max(190.0);
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(width, 30.0), egui::Sense::click());
-    let hovered = response.hovered();
-    let painter = ui.painter();
-    if hovered {
-        painter.rect_filled(rect, CornerRadius::same(7), theme.bg_hover);
-    }
-    let icon_col = if checked || hovered {
-        if checked { theme.accent } else { theme.fg_primary }
-    } else {
-        theme.fg_muted
-    };
-    atlas.paint_colored(
-        painter,
-        icon,
-        Rect::from_min_size(
-            Pos2::new(rect.left() + 9.0, rect.center().y - 7.5),
-            Vec2::splat(15.0),
-        ),
-        icon_col,
-    );
-    painter.text(
-        Pos2::new(rect.left() + 33.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
+    crate::menu::row(
+        ui,
         label,
-        FontId::proportional(12.5),
-        theme.fg_primary,
-    );
-    if let Some(sc) = shortcut {
-        painter.text(
-            Pos2::new(rect.right() - 10.0, rect.center().y),
-            egui::Align2::RIGHT_CENTER,
-            sc,
-            FontId::monospace(10.5),
-            theme.fg_muted,
-        );
-    } else if checked {
-        painter.text(
-            Pos2::new(rect.right() - 10.0, rect.center().y),
-            egui::Align2::RIGHT_CENTER,
-            "✓",
-            FontId::proportional(12.0),
-            theme.accent,
-        );
-    }
-    response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .clicked()
+        crate::menu::Opts { shortcut, checked, icon: Some((atlas, icon)), ..Default::default() },
+        theme,
+    )
+    .clicked()
 }
 
 fn status_separator(ui: &mut egui::Ui, theme: &AppTheme) {
@@ -8850,7 +8978,7 @@ fn status_button(
     } else {
         0.0
     };
-    let gap = if marker_w > 0.0 { 5.0 } else { 0.0 };
+    let gap = if marker_w > 0.0 && !label.is_empty() { 5.0 } else { 0.0 };
     let width = 9.0 + marker_w + gap + galley.size().x + 9.0;
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(width, 24.0), egui::Sense::click());
@@ -8898,35 +9026,6 @@ fn status_button(
         },
     );
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-fn status_mini_button(
-    ui: &mut egui::Ui,
-    glyph: &str,
-    tooltip: &str,
-    theme: &AppTheme,
-) -> egui::Response {
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::splat(22.0), egui::Sense::click());
-    let hovered = response.hovered();
-    let painter = ui.painter();
-    if hovered {
-        painter.rect_filled(rect, CornerRadius::same(6), theme.bg_hover);
-    }
-    painter.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        glyph,
-        FontId::proportional(13.0),
-        if hovered {
-            theme.fg_primary
-        } else {
-            theme.fg_muted
-        },
-    );
-    response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(tooltip)
 }
 
 fn appearance_theme_item(

@@ -98,27 +98,6 @@ pub fn parse_delimited_rows(text: &str, sep: char, max_rows: usize) -> Vec<Vec<S
     rows
 }
 
-/// Paints a soft horizontal fade toward `bg` along the left edge of an overflowing tab strip.
-pub fn paint_left_edge_fade(painter: &egui::Painter, rect: Rect, bg: Color32) {
-    let w = 24.0_f32.min(rect.width() * 0.4);
-    if w <= 1.0 {
-        return;
-    }
-    let fade_rect = Rect::from_min_max(
-        Pos2::new(rect.left(), rect.top()),
-        Pos2::new(rect.left() + w, rect.bottom()),
-    );
-    let clear = Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 0);
-    let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(fade_rect.left_top(), bg);
-    mesh.colored_vertex(fade_rect.right_top(), clear);
-    mesh.colored_vertex(fade_rect.right_bottom(), clear);
-    mesh.colored_vertex(fade_rect.left_bottom(), bg);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
-    painter.add(egui::Shape::mesh(mesh));
-}
-
 /// Paints a soft horizontal fade toward `bg` along the right edge of an overflowing tab strip.
 pub fn paint_right_edge_fade(painter: &egui::Painter, rect: Rect, bg: Color32) {
     let w = 24.0_f32.min(rect.width() * 0.4);
@@ -2158,79 +2137,29 @@ pub fn render_editor(
                 let dots_resp = header_dots_btn(ui, "Editor options", !is_img_doc && is_follow, theme);
                 let mut format_json_now = false;
                 egui::Popup::menu(&dots_resp).show(|ui| {
-                    ui.set_min_width(220.0);
-                    if ed.can_split {
-                        let split_lbl = if ed.split {
-                            "Full width  (F7)"
-                        } else {
-                            "Tile with terminal  (F7)"
-                        };
-                        if ui.button(split_lbl).clicked() {
-                            actions.push(AppAction::EditorToggleSplit);
-                            ui.close();
-                        }
-                    }
-                    {
-                        let d = &ed.docs[ed.active];
-                        let lbl = if d.group == 1 { "Move to main editor  (F9)" } else { "Open to the side  (F9)" };
-                        if (d.group == 1 || ed.docs.len() > 1) && ui.button(lbl).clicked() {
-                            actions.push(AppAction::EditorMoveToOtherGroup(d.id));
-                            ui.close();
-                        }
-                        if d.image.is_none()
-                            && ed.can_split
-                            && ui
-                                .button("Show in both editors")
-                                .on_hover_text("A live read-only view of this file in the other editor, to look at two places at once")
-                                .clicked()
-                        {
-                            actions.push(AppAction::EditorMirrorToOtherGroup(d.id));
-                            ui.close();
-                        }
-                    }
-                    if ed.has_side() {
-                        let lbl = if ed.sync_time { "✓ Sync editors by time" } else { "Sync editors by time" };
-                        if ui
-                            .button(lbl)
-                            .on_hover_text("Moving the caret in one log scrolls the other editor to the same timestamp")
-                            .clicked()
-                        {
-                            actions.push(AppAction::EditorToggleTimeSync);
-                            ui.close();
-                        }
-                    }
+                    use crate::menu;
+                    ui.set_min_width(230.0);
                     let mut toggle_csv_now = false;
                     if !is_img_doc {
                         let d = &ed.docs[ed.active];
-                        if ui
-                            .add_enabled(
-                                d.dirty && !d.saving && !d.read_only,
-                                egui::Button::new("Save  (Ctrl+S)"),
-                            )
-                            .clicked()
-                        {
+                        if menu::item_enabled(ui, d.dirty && !d.saving && !d.read_only, "Save", Some("Ctrl+S"), theme) {
                             actions.push(AppAction::EditorSave(d.id));
                             ui.close();
                         }
-                        if d.tail_of.is_none()
-                            && ui
-                                .add_enabled(!d.dirty, egui::Button::new("Reload"))
-                                .clicked()
-                        {
+                        if d.tail_of.is_none() && menu::item_enabled(ui, !d.dirty, "Reload from disk", None, theme) {
                             actions.push(AppAction::EditorReload(d.id));
                             ui.close();
                         }
                         let can_follow = d.tail_of.map_or(!d.dirty || d.follow, |total| {
                             d.win_start + d.size_bytes as u64 + 1 >= total || d.follow
                         });
-                        let follow_lbl = if d.follow {
-                            "✓ Follow live changes"
-                        } else {
-                            "Follow live changes"
-                        };
-                        if ui
-                            .add_enabled(can_follow, egui::Button::new(follow_lbl))
-                            .clicked()
+                        if menu::row(
+                            ui,
+                            "Follow live changes",
+                            menu::Opts { checked: d.follow, disabled: !can_follow, ..Default::default() },
+                            theme,
+                        )
+                        .clicked()
                         {
                             actions.push(AppAction::EditorToggleFollow(d.id));
                             ui.close();
@@ -2238,72 +2167,67 @@ pub fn render_editor(
                         if is_json_filename(&d.name)
                             && !d.read_only
                             && d.tail_of.is_none()
-                            && ui.button("Format JSON").clicked()
+                            && menu::item(ui, "Format JSON", None, theme)
                         {
                             format_json_now = true;
                             ui.close();
                         }
-                        if delimited_sep(&d.name).is_some() {
-                            let tbl_lbl = if d.csv_table_mode {
-                                "Raw text view"
-                            } else {
-                                "Table view"
-                            };
-                            if ui.button(tbl_lbl).clicked() {
-                                toggle_csv_now = true;
-                                ui.close();
-                            }
+                        if delimited_sep(&d.name).is_some()
+                            && menu::check(ui, "Table view", d.csv_table_mode, theme)
+                        {
+                            toggle_csv_now = true;
+                            ui.close();
                         }
                         if let Some(total) = d.tail_of {
-                            ui.separator();
+                            menu::divider(ui, theme);
                             let at_start = d.win_start == 0;
                             let at_end = d.win_start + d.size_bytes as u64 + 1 >= total;
                             let busy = d.poll_inflight || d.dirty;
-                            if ui
-                                .add_enabled(!at_start && !busy, egui::Button::new("Jump to start"))
-                                .clicked()
-                            {
+                            if menu::item_enabled(ui, !at_start && !busy, "Jump to start of file", None, theme) {
                                 actions.push(AppAction::EditorWindow(d.id, WindowMove::Start));
                                 ui.close();
                             }
-                            if ui
-                                .add_enabled(!at_end && !busy, egui::Button::new("Jump to end"))
-                                .clicked()
-                            {
+                            if menu::item_enabled(ui, !at_end && !busy, "Jump to end of file", None, theme) {
                                 actions.push(AppAction::EditorWindow(d.id, WindowMove::End));
                                 ui.close();
                             }
                         }
+                        menu::divider(ui, theme);
                     }
                     if toggle_csv_now {
                         ed.docs[ed.active].csv_table_mode = !ed.docs[ed.active].csv_table_mode;
                     }
-                    ui.separator();
-                    let cur_id = ed.docs[ed.active].id;
-                    let cur_dirty = ed.docs[ed.active].dirty;
-                    if ui.button("Close tab  (Ctrl+W)").clicked() {
-                        if cur_dirty {
-                            ed.confirm_close = Some(cur_id);
-                        } else {
-                            actions.push(AppAction::EditorClose(cur_id));
+                    if ed.can_split {
+                        let split_lbl = if ed.split { "Full width" } else { "Tile with terminal" };
+                        if menu::item(ui, split_lbl, Some("F7"), theme) {
+                            actions.push(AppAction::EditorToggleSplit);
+                            ui.close();
                         }
-                        ui.close();
                     }
-                    if ed.docs.len() > 1 {
-                        if ui.button("Close other tabs").clicked() {
-                            actions.push(AppAction::EditorCloseOthers {
-                                keep: cur_id,
-                                right_only: false,
-                            });
+                    {
+                        let d = &ed.docs[ed.active];
+                        let lbl = if d.group == 1 { "Move to main editor" } else { "Open to the side" };
+                        if (d.group == 1 || ed.docs.len() > 1) && menu::item(ui, lbl, Some("F9"), theme) {
+                            actions.push(AppAction::EditorMoveToOtherGroup(d.id));
                             ui.close();
                         }
-                        if ui.button("Close tabs to the right").clicked() {
-                            actions.push(AppAction::EditorCloseOthers {
-                                keep: cur_id,
-                                right_only: true,
-                            });
+                        if d.image.is_none()
+                            && ed.can_split
+                            && menu::row(ui, "Show in both editors", menu::Opts::default(), theme)
+                                .on_hover_text("A live read-only view of this file in the other editor, to look at two places at once")
+                                .clicked()
+                        {
+                            actions.push(AppAction::EditorMirrorToOtherGroup(d.id));
                             ui.close();
                         }
+                    }
+                    if ed.has_side()
+                        && menu::row(ui, "Sync editors by time", menu::Opts { checked: ed.sync_time, ..Default::default() }, theme)
+                            .on_hover_text("Moving the caret in one log scrolls the other editor to the same timestamp")
+                            .clicked()
+                    {
+                        actions.push(AppAction::EditorToggleTimeSync);
+                        ui.close();
                     }
                 });
                 if format_json_now {
@@ -2413,23 +2337,19 @@ pub fn render_editor(
                         },
                     );
                     p_resp.clone().on_hover_cursor(CursorIcon::PointingHand).on_hover_text("All open files");
-                    egui::Popup::menu(&p_resp).show(|ui| {
-                        ui.set_min_width(250.0);
-                        for (idx, doc) in ed.docs.iter().enumerate() {
-                            let is_cur = idx == ed.active;
-                            let dot = if doc.dirty { "● " } else { "" };
-                            let mark = if is_cur { "✓ " } else { "   " };
-                            let label = if doc.origin.is_empty() {
-                                format!("{mark}{dot}{}", doc.name)
-                            } else {
-                                format!("{mark}{dot}{}  ·  {}", doc.name, doc.origin)
-                            };
-                            if ui.selectable_label(is_cur, label).clicked() {
-                                picker_switch_to = Some(idx);
-                                ui.close();
-                            }
+                    let mut picker_close: Option<(u64, bool)> = None;
+                    egui::Popup::menu(&p_resp)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui| {
+                            picker_close = open_files_list(ui, ed, atlas, theme, &mut picker_switch_to);
+                        });
+                    if let Some((id, dirty)) = picker_close {
+                        if dirty {
+                            ed.confirm_close = Some(id);
+                        } else {
+                            actions.push(AppAction::EditorClose(id));
                         }
-                    });
+                    }
                 }
             },
         )
@@ -2477,20 +2397,18 @@ pub fn render_editor(
                                 (ed.tab_scroll_x - wheel).clamp(0.0, ed.tab_scroll_max.max(0.0));
                         }
                     }
-                    let show_sb = ed.tab_scroll_max > 1.0 && left_rect.height() >= 36.0;
-                    let strip_bottom = if show_sb {
-                        (left_rect.bottom() - 10.0).max(left_rect.top() + 28.0)
-                    } else {
-                        left_rect.bottom()
-                    };
+                    // The tabs keep the full header height; the scrollbar is a thin overlay at the
+                    // bottom that only shows while the strip is hovered or being dragged.
                     let strip_rect = Rect::from_min_max(
                         Pos2::new(tabs_area.left(), left_rect.top()),
-                        Pos2::new(tabs_area.right(), strip_bottom),
+                        Pos2::new(tabs_area.right(), left_rect.bottom()),
                     );
                     let sb_lane = Rect::from_min_max(
-                        Pos2::new(tabs_area.left(), strip_rect.bottom()),
-                        Pos2::new(tabs_area.right(), (left_rect.bottom() - 1.0).max(strip_rect.bottom())),
+                        Pos2::new(tabs_area.left(), left_rect.bottom() - 7.0),
+                        Pos2::new(tabs_area.right(), left_rect.bottom() - 1.0),
                     );
+                    let view_l = strip_rect.left();
+                    let view_r = strip_rect.left() + tabs_w;
 
                     let mut active_tab_span: Option<(f32, f32)> = None;
                     let tab_scroll = ui
@@ -2530,7 +2448,13 @@ pub fn render_editor(
                                             if resp.drag_stopped() {
                                                 dropped = Some(idx);
                                             }
-                                            let p = ui.painter();
+                                            // Tabs that run past either edge fade out instead of being cut.
+                                            let edge_op = |hidden: f32| (1.0 - hidden / r.width().max(1.0) * 1.6).clamp(0.12, 1.0);
+                                            let op = edge_op((view_l + 14.0 - r.left()).max(0.0))
+                                                .min(edge_op((r.right() - view_r + 14.0).max(0.0)));
+                                            let mut tab_painter = ui.painter().clone();
+                                            tab_painter.multiply_opacity(op);
+                                            let p = &tab_painter;
                                             if is_active {
                                                 p.rect_filled(r, CornerRadius::same(8), alpha(theme.fg_primary, 0.09));
                                             } else if resp.hovered() {
@@ -2591,7 +2515,9 @@ pub fn render_editor(
                                             }
                                             let many = ed.docs.len() > 1;
                                             resp.clone().context_menu(|ui| {
-                                                if ui.button("Close").clicked() {
+                                                use crate::menu;
+                                                ui.set_min_width(220.0);
+                                                if menu::item(ui, "Close", Some("Ctrl+W"), theme) {
                                                     if d.dirty {
                                                         ed.confirm_close = Some(d.id);
                                                     } else {
@@ -2599,30 +2525,32 @@ pub fn render_editor(
                                                     }
                                                     ui.close();
                                                 }
-                                                if many && ui.button("Close others").clicked() {
+                                                if many && menu::item(ui, "Close others", None, theme) {
                                                     actions.push(AppAction::EditorCloseOthers { keep: d.id, right_only: false });
                                                     ui.close();
                                                 }
-                                                if many && ui.button("Close to the right").clicked() {
+                                                if many && menu::item(ui, "Close to the right", None, theme) {
                                                     actions.push(AppAction::EditorCloseOthers { keep: d.id, right_only: true });
                                                     ui.close();
                                                 }
-                                                ui.separator();
-                                                let move_lbl = if d.group == 0 { "Open to the side  (F9)" } else { "Move to main editor  (F9)" };
-                                                if (d.group == 1 || many) && ui.button(move_lbl).clicked() {
+                                                menu::divider(ui, theme);
+                                                let move_lbl = if d.group == 0 { "Open to the side" } else { "Move to main editor" };
+                                                if (d.group == 1 || many) && menu::item(ui, move_lbl, Some("F9"), theme) {
                                                     actions.push(AppAction::EditorMoveToOtherGroup(d.id));
                                                     ui.close();
                                                 }
-                                                if d.image.is_none() && ui.button("Show in the other editor too").clicked() {
+                                                if d.image.is_none() && menu::item(ui, "Show in the other editor too", None, theme) {
                                                     actions.push(AppAction::EditorMirrorToOtherGroup(d.id));
                                                     ui.close();
                                                 }
-                                                ui.separator();
-                                                if !d.path.starts_with("filter://") && ui.button("Copy path").clicked() {
+                                                if !d.path.starts_with("filter://") || !d.session_id.is_empty() {
+                                                    menu::divider(ui, theme);
+                                                }
+                                                if !d.path.starts_with("filter://") && menu::item(ui, "Copy path", None, theme) {
                                                     ui.ctx().copy_text(d.path.clone());
                                                     ui.close();
                                                 }
-                                                if !d.session_id.is_empty() && ui.button("Go to its terminal").clicked() {
+                                                if !d.session_id.is_empty() && menu::item(ui, "Go to its terminal", None, theme) {
                                                     actions.push(AppAction::EditorGotoSession(d.session_id.clone()));
                                                     ui.close();
                                                 }
@@ -2709,24 +2637,15 @@ pub fn render_editor(
                         }
                     }
 
+                    let strip_hot = ui.rect_contains_pointer(left_rect) || ed.tab_sb_drag.is_some();
+                    let sb_op = ui.ctx().animate_bool_with_time(
+                        ui.scope_id().with("ams_editor_tab_sb_vis"),
+                        strip_hot && max_scroll > 1.0,
+                        0.15,
+                    );
                     if max_scroll > 1.0 {
-                        if ed.tab_scroll_x > 1.0 {
-                            paint_left_edge_fade(
-                                ui.painter(),
-                                tab_scroll.inner_rect,
-                                theme.bg_terminal,
-                            );
-                        }
-                        if ed.tab_scroll_x + view_w < content_w - 1.0 {
-                            paint_right_edge_fade(
-                                ui.painter(),
-                                tab_scroll.inner_rect,
-                                theme.bg_terminal,
-                            );
-                        }
-
-                        // Always-visible slim draggable horizontal tab scrollbar.
-                        if sb_lane.height() >= 5.0 {
+                        // Slim draggable scrollbar, shown only while the strip is hovered.
+                        if sb_op > 0.01 {
                             let track_rect = Rect::from_min_max(
                                 Pos2::new(strip_rect.left() + 2.0, sb_lane.top() + 1.0),
                                 Pos2::new(strip_rect.right() - 2.0, sb_lane.bottom() - 1.0),
@@ -2776,11 +2695,13 @@ pub fn render_editor(
                             let cur_frac = (ed.tab_scroll_x / max_scroll).clamp(0.0, 1.0);
                             let cur_thumb_x = track_rect.left() + cur_frac * travel;
                             let bar_h = if ed.tab_sb_drag.is_some() || sb_resp.hovered() {
-                                5.0
-                            } else {
                                 4.0
+                            } else {
+                                3.0
                             };
-                            let p = ui.painter();
+                            let mut sb_painter = ui.painter().clone();
+                            sb_painter.multiply_opacity(sb_op);
+                            let p = &sb_painter;
                             p.rect_filled(
                                 Rect::from_center_size(track_rect.center(), Vec2::new(track_w, bar_h)),
                                 CornerRadius::same(2),
@@ -2890,7 +2811,8 @@ pub fn render_editor(
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut ed.find.query)
                             .hint_text("Find")
-                            .desired_width(220.0)
+                            // The chips after it (count, Aa, ↑ ↓, Filter, Replace) need ~270 px.
+                            .desired_width((ui.available_width() - 270.0).clamp(80.0, 220.0))
                             .font(FontId::monospace(12.5)),
                     );
                     if ed.find.focus {
@@ -2935,47 +2857,54 @@ pub fn render_editor(
                     if chip(ui, "↓", theme).clicked() {
                         next = true;
                     }
-                    for word in ["ERROR", "WARN"] {
-                        if chip(ui, word, theme)
-                            .on_hover_text(format!("Jump to the next {word} (searches the whole file)"))
-                            .clicked()
-                        {
-                            ed.find.query = word.to_string();
-                            ed.find.case_sensitive = true;
-                            next = true;
-                        }
-                    }
-                    if chip(ui, "Filter", theme)
-                        .on_hover_text("Open a new tab with only the lines that contain this text (the whole file).\nSeparate alternatives with \" | \", e.g. ERROR | WARN")
-                        .clicked()
-                        && !ed.find.query.is_empty()
-                    {
-                        actions.push(AppAction::EditorFilterFile {
-                            doc_id: ed.docs[ed.active].id,
-                            query: ed.find.query.clone(),
-                            case_sensitive: ed.find.case_sensitive,
-                        });
-                    }
-                    let levels = chip(ui, "Levels ▾", theme)
-                        .on_hover_text("Keep only the lines of some log levels, in a new tab");
-                    egui::Popup::menu(&levels).show(|ui| {
-                        ui.set_min_width(170.0);
-                        for (lbl, q) in [
-                            ("Errors only", "ERROR"),
-                            ("Errors + warnings", "ERROR | WARN"),
-                            ("Errors, warnings, info", "ERROR | WARN | INFO"),
-                            ("Debug only", "DEBUG"),
-                        ] {
-                            if ui.button(lbl).clicked() {
+                    // Everything that filters or jumps by log level lives in one menu.
+                    let filter = chip(ui, "Filter ▾", theme)
+                        .on_hover_text("Keep only some lines in a new tab, or jump to the next error");
+                    egui::Popup::menu(&filter)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui| {
+                            use crate::menu;
+                            ui.set_min_width(220.0);
+                            let has_q = !ed.find.query.trim().is_empty();
+                            let lbl = if has_q {
+                                format!("Lines with \u{201c}{}\u{201d}", elide_end(ui, ed.find.query.trim(), FontId::proportional(12.5), 150.0))
+                            } else {
+                                "Lines with the search text".to_string()
+                            };
+                            if menu::item_enabled(ui, has_q, &lbl, None, theme) {
                                 actions.push(AppAction::EditorFilterFile {
                                     doc_id: ed.docs[ed.active].id,
-                                    query: q.to_string(),
-                                    case_sensitive: true,
+                                    query: ed.find.query.clone(),
+                                    case_sensitive: ed.find.case_sensitive,
                                 });
                                 ui.close();
                             }
-                        }
-                    });
+                            menu::section(ui, "Log levels", theme);
+                            for (lbl, q) in [
+                                ("Errors only", "ERROR"),
+                                ("Errors and warnings", "ERROR | WARN"),
+                                ("Errors, warnings and info", "ERROR | WARN | INFO"),
+                                ("Debug only", "DEBUG"),
+                            ] {
+                                if menu::item(ui, lbl, None, theme) {
+                                    actions.push(AppAction::EditorFilterFile {
+                                        doc_id: ed.docs[ed.active].id,
+                                        query: q.to_string(),
+                                        case_sensitive: true,
+                                    });
+                                    ui.close();
+                                }
+                            }
+                            menu::section(ui, "Jump", theme);
+                            for (lbl, word) in [("Next error", "ERROR"), ("Next warning", "WARN")] {
+                                if menu::item(ui, lbl, None, theme) {
+                                    ed.find.query = word.to_string();
+                                    ed.find.case_sensitive = true;
+                                    next = true;
+                                    ui.close();
+                                }
+                            }
+                        });
                     if chip(ui, if ed.find.replace_open { "Replace ▾" } else { "Replace ▸" }, theme).clicked() {
                         ed.find.replace_open = !ed.find.replace_open;
                     }
@@ -3340,11 +3269,21 @@ pub fn render_editor(
                     for &(y, ln) in &visible_lines {
                         let abs = ln + line_off;
                         if doc.bookmarks.contains(&abs) {
-                            let mark = Rect::from_min_size(
-                                Pos2::new(origin.x + 3.0, y + 4.0),
-                                Vec2::new(3.0, (row_h - 8.0).max(6.0)),
+                            // A small diamond (same shape as the status chip) and a faint band
+                            // over the line number, in a colour that reads in every theme.
+                            let col = bookmark_color(theme);
+                            let c = Pos2::new(origin.x + 8.0, y + row_h * 0.5);
+                            gp.rect_filled(
+                                Rect::from_min_max(Pos2::new(origin.x + 1.0, y + 1.0), Pos2::new(origin.x + gutter_w - 2.0, y + row_h - 1.0)),
+                                CornerRadius::same(3),
+                                alpha(col, 0.10),
                             );
-                            gp.rect_filled(mark, CornerRadius::same(2), theme.accent);
+                            let r = 3.6;
+                            gp.add(egui::Shape::convex_polygon(
+                                vec![c + Vec2::new(0.0, -r), c + Vec2::new(r, 0.0), c + Vec2::new(0.0, r), c + Vec2::new(-r, 0.0)],
+                                col,
+                                Stroke::NONE,
+                            ));
                         }
                         if settings.editor_line_numbers {
                             gp.text(
@@ -3579,77 +3518,80 @@ pub fn render_editor(
                     fmt_size(d.size_bytes.max(d.content.len())),
                     if d.crlf { "CRLF" } else { "LF" }
                 );
-                if status_inner.width() >= 600.0 {
+                // As the editor narrows, the least useful items go first: size and encoding,
+                // then line endings, then the indent and wrap chips (they move into the
+                // language menu, so nothing becomes unreachable).
+                let w = status_inner.width();
+                let (show_size, show_eol, show_indent, show_wrap) = (w >= 640.0, w >= 540.0, w >= 460.0, w >= 380.0);
+                if show_size {
                     ui.label(RichText::new(&size_eol).size(11.0).color(theme.fg_muted));
                     ui.label(RichText::new("UTF-8").size(11.0).color(theme.fg_muted));
-                } else {
+                } else if show_eol {
                     ui.label(RichText::new(if d.crlf { "CRLF" } else { "LF" }).size(11.0).color(theme.fg_muted))
                         .on_hover_text(format!("{size_eol}  ·  UTF-8"));
                 }
 
-                let lang_resp = chip(ui, lang.name, theme);
+                let lang_resp = chip(ui, lang.name, theme).on_hover_text(if show_eol {
+                    String::new()
+                } else {
+                    format!("{size_eol}  ·  UTF-8")
+                });
                 egui::Popup::menu(&lang_resp).show(|ui| {
                     ui.set_min_width(190.0);
-                    ui.label(RichText::new(format!("Syntax for .{key} files")).size(11.0).color(theme.fg_muted));
-                    if ui.selectable_label(rule.syntax == "auto", "Auto-detect").clicked() {
+                    if !show_wrap && crate::menu::check(ui, "Word wrap", rule.word_wrap, theme) {
+                        let mut r = base.clone();
+                        r.word_wrap = !r.word_wrap;
+                        new_rule = Some(r);
+                        ui.close();
+                    }
+                    if !show_indent {
+                        crate::menu::submenu(ui, "Indentation", theme, |ui| {
+                            if let Some(r) = indent_menu(ui, &rule, &base, &key, theme) {
+                                new_rule = Some(r);
+                            }
+                        });
+                        crate::menu::divider(ui, theme);
+                    }
+                    crate::menu::section(ui, &format!("Syntax for .{key} files"), theme);
+                    if crate::menu::check(ui, "Auto-detect", rule.syntax == "auto", theme) {
                         let mut r = base.clone();
                         r.syntax = "auto".into();
                         new_rule = Some(r);
                         ui.close();
                     }
-                    for l in LANGS.iter() {
-                        if ui.selectable_label(rule.syntax == l.id, l.name).clicked() {
-                            let mut r = base.clone();
-                            r.syntax = l.id.to_string();
-                            new_rule = Some(r);
-                            ui.close();
+                    crate::menu::divider(ui, theme);
+                    egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+                        for l in LANGS.iter() {
+                            if crate::menu::check(ui, l.name, rule.syntax == l.id, theme) {
+                                let mut r = base.clone();
+                                r.syntax = l.id.to_string();
+                                new_rule = Some(r);
+                                ui.close();
+                            }
                         }
-                    }
+                    });
                 });
 
-                let wrap_resp = chip(ui, if rule.word_wrap { "Wrap: on" } else { "Wrap: off" }, theme)
-                    .on_hover_text(format!("Applies to all .{key} files"));
-                if wrap_resp.clicked() {
-                    let mut r = base.clone();
-                    r.word_wrap = !r.word_wrap;
-                    new_rule = Some(r);
+                if show_wrap {
+                    let wrap_resp = chip(ui, if rule.word_wrap { "Wrap: on" } else { "Wrap: off" }, theme)
+                        .on_hover_text(format!("Applies to all .{key} files"));
+                    if wrap_resp.clicked() {
+                        let mut r = base.clone();
+                        r.word_wrap = !r.word_wrap;
+                        new_rule = Some(r);
+                    }
                 }
 
-                let ind = if rule.use_spaces { format!("Spaces: {}", rule.tab_width) } else { format!("Tabs: {}", rule.tab_width) };
-                let ind_resp = chip(ui, &ind, theme);
-                egui::Popup::menu(&ind_resp).show(|ui| {
-                    ui.set_min_width(170.0);
-                    ui.label(RichText::new(format!("Indentation for .{key} files")).size(11.0).color(theme.fg_muted));
-                    for (spaces, w) in [(true, 2u8), (true, 4), (true, 8), (false, 4), (false, 8)] {
-                        let label = if spaces { format!("Spaces: {w}") } else { format!("Tabs (width {w})") };
-                        if ui.selectable_label(rule.use_spaces == spaces && rule.tab_width == w, label).clicked() {
-                            let mut r = base.clone();
-                            r.use_spaces = spaces;
-                            r.tab_width = w;
+                if show_indent {
+                    let ind = if rule.use_spaces { format!("Spaces: {}", rule.tab_width) } else { format!("Tabs: {}", rule.tab_width) };
+                    let ind_resp = chip(ui, &ind, theme);
+                    egui::Popup::menu(&ind_resp).show(|ui| {
+                        ui.set_min_width(170.0);
+                        if let Some(r) = indent_menu(ui, &rule, &base, &key, theme) {
                             new_rule = Some(r);
-                            ui.close();
                         }
-                    }
-                    ui.separator();
-                    let mut trim = rule.trim_trailing_ws;
-                    if ui.checkbox(&mut trim, "Trim trailing whitespace on save").changed() {
-                        let mut r = base.clone();
-                        r.trim_trailing_ws = trim;
-                        new_rule = Some(r);
-                    }
-                    let mut nl = rule.final_newline;
-                    if ui.checkbox(&mut nl, "Ensure final newline on save").changed() {
-                        let mut r = base.clone();
-                        r.final_newline = nl;
-                        new_rule = Some(r);
-                    }
-                    let mut ai = rule.auto_indent;
-                    if ui.checkbox(&mut ai, "Auto-indent").changed() {
-                        let mut r = base.clone();
-                        r.auto_indent = ai;
-                        new_rule = Some(r);
-                    }
-                });
+                    });
+                }
                 if let Some(r) = new_rule {
                     actions.push(AppAction::EditorSetRule(r));
                 }
@@ -3684,13 +3626,16 @@ pub fn render_editor(
             if let Some(total) = d.tail_of {
                 let mb = |b: u64| b as f64 / 1048576.0;
                 let (win_start, win_len) = (d.win_start, d.size_bytes as u64);
-                ui.label(
-                    RichText::new(" BIG FILE ")
-                        .size(10.0)
-                        .strong()
-                        .color(theme.status_warn)
-                        .background_color(alpha(theme.status_warn, 0.16)),
-                );
+                // Narrow: the range alone says it is a part of a big file.
+                if left_rect.width() >= 300.0 {
+                    ui.label(
+                        RichText::new(" BIG FILE ")
+                            .size(10.0)
+                            .strong()
+                            .color(theme.status_warn)
+                            .background_color(alpha(theme.status_warn, 0.16)),
+                    );
+                }
                 ui.label(
                     RichText::new(format!(
                         "{:.1}–{:.1} of {:.1} MB",
@@ -3729,8 +3674,8 @@ pub fn render_editor(
                         egui::Label::new(
                             RichText::new(format!(" ◆ {n} "))
                                 .size(10.5)
-                                .color(theme.accent)
-                                .background_color(alpha(theme.accent, 0.10)),
+                                .color(bookmark_color(theme))
+                                .background_color(alpha(bookmark_color(theme), 0.12)),
                         )
                         .sense(Sense::click()),
                     )
@@ -4789,4 +4734,169 @@ mod tests {
         frame_with(&mut ed, 720.0, None);
         assert!(ed.tab_scroll_max > 0.0, "many tabs must overflow and enable horizontal scrollbar");
     }
+}
+
+/// The open-files list behind the `n ⌄` button: two lines per file (name, then
+/// where it lives), the current one marked, and a close button on every row.
+/// Returns a file to close: (doc id, has unsaved changes).
+fn open_files_list(
+    ui: &mut Ui,
+    ed: &EditorState,
+    atlas: &PixelIconAtlas,
+    theme: &AppTheme,
+    switch_to: &mut Option<usize>,
+) -> Option<(u64, bool)> {
+    let mut close = None;
+    let width = ed
+        .docs
+        .iter()
+        .map(|d| {
+            let a = ui.painter().layout_no_wrap(d.name.clone(), FontId::proportional(12.5), theme.fg_primary).size().x;
+            let b = ui.painter().layout_no_wrap(d.origin.clone(), FontId::proportional(10.5), theme.fg_muted).size().x;
+            a.max(b)
+        })
+        .fold(0.0f32, f32::max)
+        .clamp(220.0, 460.0)
+        + 80.0;
+    ui.spacing_mut().item_spacing.y = 1.0;
+    ui.label(
+        RichText::new(format!("{} open files", ed.docs.len()))
+            .size(10.5)
+            .color(theme.fg_muted),
+    );
+    ui.add_space(2.0);
+    egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+        for (idx, doc) in ed.docs.iter().enumerate() {
+            let is_cur = idx == ed.active;
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 31.0), Sense::click());
+            let close_rect = Rect::from_center_size(Pos2::new(rect.right() - 16.0, rect.center().y), Vec2::splat(20.0));
+            let over_close = ui.rect_contains_pointer(close_rect);
+            let p = ui.painter();
+            if is_cur || resp.hovered() {
+                p.rect_filled(
+                    rect,
+                    CornerRadius::same(7),
+                    alpha(theme.fg_primary, if resp.hovered() { 0.08 } else { 0.05 }),
+                );
+            }
+            if is_cur {
+                p.rect_filled(
+                    Rect::from_min_size(Pos2::new(rect.left() + 2.0, rect.top() + 7.0), Vec2::new(3.0, 17.0)),
+                    CornerRadius::same(2),
+                    theme.accent,
+                );
+            }
+            let icon = PixelIconAtlas::file_icon_for_name(&doc.name, false);
+            atlas.paint(p, icon, Rect::from_min_size(Pos2::new(rect.left() + 12.0, rect.center().y - 7.0), Vec2::splat(14.0)), Color32::WHITE);
+            let text_x = rect.left() + 32.0;
+            let text_w = (close_rect.left() - 8.0 - text_x).max(20.0);
+            let name_col = if is_cur { theme.fg_primary } else { alpha(theme.fg_primary, 0.86) };
+            let name = elide_end(ui, &doc.name, FontId::proportional(12.0), text_w);
+            p.text(Pos2::new(text_x, rect.top() + 3.0), egui::Align2::LEFT_TOP, name, FontId::proportional(12.0), name_col);
+            let place = if doc.path.starts_with("filter://") {
+                "Filtered view".to_string()
+            } else if doc.origin.is_empty() {
+                doc.path.clone()
+            } else {
+                doc.origin.clone()
+            };
+            let place = elide_end(ui, &place, FontId::proportional(10.0), text_w);
+            p.text(
+                Pos2::new(text_x, rect.top() + 17.5),
+                egui::Align2::LEFT_TOP,
+                place,
+                FontId::proportional(10.0),
+                if doc.session_id.is_empty() { theme.fg_muted } else { alpha(origin_color(theme, doc), 0.85) },
+            );
+            // Unsaved: a dot that turns into the close button on hover.
+            if doc.dirty && !over_close {
+                p.circle_filled(close_rect.center(), 4.0, theme.status_warn);
+            } else {
+                if over_close {
+                    p.rect_filled(close_rect, CornerRadius::same(6), alpha(theme.fg_primary, 0.12));
+                }
+                atlas.paint_colored(
+                    p,
+                    PixelIcon::Close,
+                    close_rect.shrink(5.0),
+                    if over_close { theme.fg_primary } else { alpha(theme.fg_muted, 0.8) },
+                );
+            }
+            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+            if resp.clicked() {
+                if over_close {
+                    close = Some((doc.id, doc.dirty));
+                } else {
+                    *switch_to = Some(idx);
+                    ui.close();
+                }
+            } else if resp.middle_clicked() {
+                close = Some((doc.id, doc.dirty));
+            }
+            if over_close {
+                resp.on_hover_text(if doc.dirty { "Close (asks to save first)" } else { "Close" });
+            } else if !doc.path.starts_with("filter://") {
+                resp.on_hover_text(&doc.path);
+            }
+        }
+    });
+    close
+}
+
+/// Cuts `text` with an ellipsis so it fits `max_w`.
+/// Bookmark colour: the theme accent, unless it is too grey to stand out (monochrome
+/// themes), then the warning amber.
+fn bookmark_color(theme: &AppTheme) -> Color32 {
+    let a = theme.accent;
+    let (hi, lo) = (a.r().max(a.g()).max(a.b()), a.r().min(a.g()).min(a.b()));
+    if hi.saturating_sub(lo) < 48 { theme.status_warn } else { a }
+}
+
+/// The indentation menu of the status bar (also offered inside the language menu when the
+/// editor is too narrow for its own chip).
+fn indent_menu(ui: &mut Ui, rule: &EditorRule, base: &EditorRule, key: &str, theme: &AppTheme) -> Option<EditorRule> {
+    let mut out = None;
+    crate::menu::section(ui, &format!("Indentation for .{key} files"), theme);
+    for (spaces, w) in [(true, 2u8), (true, 4), (true, 8), (false, 4), (false, 8)] {
+        let label = if spaces { format!("Spaces: {w}") } else { format!("Tabs (width {w})") };
+        if crate::menu::check(ui, &label, rule.use_spaces == spaces && rule.tab_width == w, theme) {
+            let mut r = base.clone();
+            r.use_spaces = spaces;
+            r.tab_width = w;
+            out = Some(r);
+            ui.close();
+        }
+    }
+    crate::menu::divider(ui, theme);
+    if crate::menu::check(ui, "Trim trailing whitespace on save", rule.trim_trailing_ws, theme) {
+        let mut r = base.clone();
+        r.trim_trailing_ws = !rule.trim_trailing_ws;
+        out = Some(r);
+    }
+    if crate::menu::check(ui, "Ensure final newline on save", rule.final_newline, theme) {
+        let mut r = base.clone();
+        r.final_newline = !rule.final_newline;
+        out = Some(r);
+    }
+    if crate::menu::check(ui, "Auto-indent", rule.auto_indent, theme) {
+        let mut r = base.clone();
+        r.auto_indent = !rule.auto_indent;
+        out = Some(r);
+    }
+    out
+}
+
+fn elide_end(ui: &Ui, text: &str, font: FontId, max_w: f32) -> String {
+    let fits = |t: &str| ui.painter().layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE).size().x <= max_w;
+    if fits(text) {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let (mut lo, mut hi) = (0usize, chars.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let t: String = chars[..mid].iter().collect::<String>() + "…";
+        if fits(&t) { lo = mid } else { hi = mid - 1 }
+    }
+    chars[..lo].iter().collect::<String>() + "…"
 }
