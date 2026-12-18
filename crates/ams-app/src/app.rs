@@ -4383,6 +4383,12 @@ impl AmsTermApp {
                         }
                     }
                 }
+                AppAction::PaneToNewTab(pid) => {
+                    if !self.tabs.is_empty() {
+                        let tab_idx = self.active_tab_idx.min(self.tabs.len() - 1);
+                        self.pane_to_new_tab(tab_idx, pid);
+                    }
+                }
                 AppAction::ClosePane(pid) => {
                     if !self.tabs.is_empty() {
                         let tab_idx = self.active_tab_idx.min(self.tabs.len() - 1);
@@ -5354,6 +5360,60 @@ impl AmsTermApp {
         ));
     }
 
+    /// Takes terminal `pid` out of tab `tab_idx` into a new tab right after it
+    /// (its session keeps running). The opposite of joining tabs.
+    fn pane_to_new_tab(&mut self, tab_idx: usize, pid: PaneId) {
+        if tab_idx >= self.tabs.len() || self.tabs[tab_idx].leaf_count() <= 1 {
+            return;
+        }
+        let sid = self.tabs[tab_idx].find_session(pid);
+        if !self.tabs[tab_idx].close_pane(pid) {
+            return;
+        }
+        let id = self.alloc_tab_id();
+        let mut tab = TabWorkspace::new(id, pid, sid.clone());
+        // The new tab opens with just its terminal; panels can be shown there later.
+        tab.panels = Some(TabPanels { sessions: self.sidebar_visible, files: false, editor: false });
+        self.tabs.insert(tab_idx + 1, tab);
+        self.active_tab_idx = tab_idx + 1;
+        self.show_home = false;
+        self.editor_focus = false;
+        self.manager.set_active_session_id(sid);
+        self.set_toast("Moved to a new tab — drop its tab on another to join them again");
+    }
+
+    /// Panes whose session no longer exists (closed from the sidebar, by an agent, …)
+    /// leave the layout instead of staying as empty islands; a tab left without
+    /// terminals closes. Panes still waiting for a session (`None`) are kept.
+    fn prune_gone_panes(&mut self) {
+        let mut i = 0;
+        while i < self.tabs.len() {
+            let mut leaves = Vec::new();
+            self.tabs[i].collect_leaves(&mut leaves);
+            let gone: Vec<PaneId> = leaves
+                .iter()
+                .filter(|(_, s)| {
+                    s.as_ref().is_some_and(|sid| {
+                        self.manager.get_session(sid).is_none() && !self.reconnecting.contains(sid)
+                    })
+                })
+                .map(|(p, _)| *p)
+                .collect();
+            if gone.is_empty() {
+                i += 1;
+                continue;
+            }
+            if gone.len() >= leaves.len() {
+                self.close_tab(i);
+                continue;
+            }
+            for pid in gone {
+                self.tabs[i].close_pane(pid);
+            }
+            i += 1;
+        }
+    }
+
     /// A tab dragged out of an editor and dropped on the workspace: onto an
     /// editor's centre it joins that editor; anywhere else it becomes the side
     /// editor docked there (or, if it's the main editor's only tab, the main
@@ -5456,6 +5516,7 @@ impl AmsTermApp {
         }
         self.drain_background();
         self.sync_external_sessions();
+        self.prune_gone_panes();
 
         for tab in &self.tabs {
             let mut sids = Vec::new();
@@ -5668,7 +5729,27 @@ impl AmsTermApp {
                 } else {
                     0.0
                 };
-                let right_w = dock_slot_w + 34.0 + 8.0 + cmd_w;
+                // Without the bottom bar (dock in the tab bar or on the rail), the live
+                // server telemetry moves up here, next to the layout button.
+                let tele = (!matches!(dock_mode, ams_core::DockMode::Floating | ams_core::DockMode::Hidden)
+                    && settings.ssh_telemetry
+                    && !self.show_home
+                    && wide)
+                    .then(|| self.active_session_id())
+                    .flatten()
+                    .and_then(|sid| self.telemetry.samples.get(&sid).cloned());
+                let tele_text = tele.as_ref().map(|t| {
+                    format!("load {:.2} · RAM {}% · / {}%", t.load_1m, t.mem_pct, t.disk_pct)
+                });
+                let tele_w = tele_text.as_ref().map_or(0.0, |t| {
+                    ui.painter()
+                        .layout_no_wrap(t.clone(), FontId::proportional(11.0), theme.fg_muted)
+                        .size()
+                        .x
+                        + 22.0
+                        + 8.0
+                });
+                let right_w = tele_w + dock_slot_w + 34.0 + 8.0 + cmd_w;
                 let right_rect = Rect::from_min_max(
                     Pos2::new(bar_rect.right() - right_w, bar_rect.top()),
                     bar_rect.right_bottom(),
@@ -5679,6 +5760,35 @@ impl AmsTermApp {
                             .max_rect(right_rect)
                             .layout(egui::Layout::left_to_right(egui::Align::Center)),
                     );
+                    if let (Some(t), Some(text)) = (&tele, &tele_text) {
+                        let warn = t.mem_pct >= 85 || t.disk_pct >= 90;
+                        let col = if warn { theme.status_warn } else { theme.fg_muted };
+                        let (r, resp) = rui.allocate_exact_size(Vec2::new(tele_w - 8.0, 24.0), egui::Sense::hover());
+                        rui.painter().rect_filled(r, CornerRadius::same(7), with_alpha(theme.fg_primary, 0.05));
+                        rui.painter().circle_filled(
+                            Pos2::new(r.left() + 10.0, r.center().y),
+                            2.5,
+                            if warn { theme.status_warn } else { theme.status_ok },
+                        );
+                        rui.painter().text(
+                            Pos2::new(r.left() + 18.0, r.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            text,
+                            FontId::proportional(11.0),
+                            col,
+                        );
+                        resp.on_hover_text(format!(
+                            "Server: CPU 1m load {:.2}\nMemory: {} / {} MB ({}%)\nRoot /: {}% used\nUptime: {}\nUpdated {}s ago",
+                            t.load_1m,
+                            t.mem_used_mb,
+                            t.mem_total_mb,
+                            t.mem_pct,
+                            t.disk_pct,
+                            format_uptime(t.uptime_secs),
+                            t.updated.elapsed().as_secs()
+                        ));
+                        rui.add_space(8.0);
+                    }
                     if dock_slot_w > 0.0 {
                         rui.spacing_mut().item_spacing.x = 2.0;
                         dock_items(
@@ -7504,7 +7614,9 @@ impl AmsTermApp {
                         tile_leaves.iter().filter(|(k, _)| is_content(k)).collect();
                     let any_focused = content.iter().any(|(k, _)| has_focus(k));
                     let veil_on = settings.dim_unfocused && content.len() > 1 && any_focused && dragging_tile.is_none();
-                    let max_a = if theme.is_dark_ui { 64.0 } else { 26.0 };
+                    // Terminals are near-black, so dark themes need a bit more to show.
+                    let strength = settings.dim_strength.clamp(0.05, 0.6);
+                    let max_a = 255.0 * if theme.is_dark_ui { strength } else { strength * 0.45 };
                     for (k, r) in content {
                         let t = ui.ctx().animate_bool_with_time(
                             egui::Id::NULL.with(("ams_tile_veil", *k)),
@@ -7851,9 +7963,40 @@ impl AmsTermApp {
                             });
                     }
 
+                    // A terminal pulled up onto the tab bar becomes a tab of its own.
+                    let to_new_tab = match drag_kind {
+                        TileKind::Terminal(pid) if pid != PaneId::MAX && self.torn_doc.is_none() => {
+                            self.tabs[tab_idx].leaf_count() > 1
+                                && pointer.is_some_and(|p| p.y < tiles_rect.top() - 6.0)
+                        }
+                        _ => false,
+                    };
+                    if to_new_tab && let Some(p) = pointer {
+                        let lp = ctx.layer_painter(egui::LayerId::new(
+                            egui::Order::Tooltip,
+                            egui::Id::NULL.with("ams_new_tab_hint"),
+                        ));
+                        let g = lp.layout_no_wrap(
+                            "Release to open in a new tab".to_string(),
+                            egui::FontId::proportional(11.5),
+                            theme.fg_primary,
+                        );
+                        let hint = Rect::from_min_size(Pos2::new(p.x + 14.0, p.y + 38.0), g.size() + Vec2::new(20.0, 10.0));
+                        lp.rect_filled(hint, CornerRadius::same(9), theme.bg_surface);
+                        lp.rect_stroke(hint, CornerRadius::same(9), Stroke::new(1.0, theme.accent), egui::StrokeKind::Inside);
+                        lp.galley(hint.center() - g.size() * 0.5, g, theme.fg_primary);
+                    }
+
                     let cancelled = ctx.input(|i| i.key_pressed(egui::Key::Escape));
                     let released = ctx.input(|i| !i.pointer.any_down());
-                    if cancelled || released {
+                    if (cancelled || released)
+                        && to_new_tab
+                        && !cancelled
+                        && let TileKind::Terminal(pid) = drag_kind
+                    {
+                        self.tile_drag = None;
+                        self.pane_to_new_tab(tab_idx, pid);
+                    } else if cancelled || released {
                         self.tile_drag = None;
                         let torn = self.torn_doc.take();
                         if let Some(doc_id) = torn

@@ -648,6 +648,8 @@ pub struct AppSettings {
     pub island_gap: f32,
     /// Dim the terminals / editors that do not have the keyboard focus.
     pub dim_unfocused: bool,
+    /// How dark the unfocused panels get (0.05–0.6 of black over them).
+    pub dim_strength: f32,
     pub workspace_tab_active: usize,
     /// Keyboard shortcut overrides: command id → `Ctrl+Shift+X` (empty = unassigned).
     #[serde(default)]
@@ -799,6 +801,7 @@ impl Default for AppSettings {
             workspace_tabs: Vec::new(),
             island_gap: 12.0,
             dim_unfocused: true,
+            dim_strength: 0.25,
             workspace_tab_active: 0,
             keybindings: Default::default(),
             sftp_bookmarks: Default::default(),

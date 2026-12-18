@@ -503,6 +503,8 @@ pub enum AppAction {
     ApplyLayoutPreset(LayoutPreset),
     SplitActivePane(SplitDir),
     ClosePane(PaneId),
+    /// Take a pane out of its tab into a tab of its own.
+    PaneToNewTab(PaneId),
     EqualizeTiles,
     ResetTilingLayout,
     ToggleMultiExec,

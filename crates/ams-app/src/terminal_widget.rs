@@ -550,7 +550,9 @@ pub fn render_terminal_pane(
 
     if show_context_menu {
         response.context_menu(|ui| {
-            if ui.button("Copy Selection").clicked() {
+            use crate::menu;
+            ui.set_min_width(230.0);
+            if menu::item(ui, "Copy", None, theme) {
                 let term = session.terminal.term.lock();
                 if let Some(txt) = term.selection_to_string()
                     && !txt.is_empty()
@@ -559,42 +561,43 @@ pub fn render_terminal_pane(
                 }
                 ui.close();
             }
-            if ui.button("Paste").clicked() {
+            if menu::item(ui, "Paste", None, theme) {
                 result.paste_requested = true;
                 ui.close();
             }
-            ui.separator();
-            if ui.button("Clear Screen").clicked() {
-                actions.push(AppAction::ClearTerminal(session.id.clone()));
-                ui.close();
-            }
-            if ui.button("Search Scrollback (Ctrl+F)").clicked() {
+            menu::divider(ui, theme);
+            if menu::item(ui, "Find in terminal", Some("Ctrl+F"), theme) {
                 actions.push(AppAction::OpenSearchOverlay);
                 ui.close();
             }
-            if ui.button("Export Terminal Log...").clicked() {
-                actions.push(AppAction::ExportTerminalLog(session.id.clone()));
+            if menu::item(ui, "Clear screen", None, theme) {
+                actions.push(AppAction::ClearTerminal(session.id.clone()));
                 ui.close();
             }
-            if ui
-                .button(if opts.recording { "■ Stop recording to file" } else { "● Record session to file…" })
-                .on_hover_text("Write everything this terminal prints to a log file, as it happens")
-                .clicked()
-            {
-                actions.push(AppAction::ToggleSessionLog(session.id.clone()));
-                ui.close();
-            }
-            ui.separator();
-            if ui.button("Split Horizontal").clicked() {
+            menu::divider(ui, theme);
+            if menu::item(ui, "Split right", Some("Ctrl+Shift+D"), theme) {
                 actions.push(AppAction::SplitActivePane(SplitDir::Horizontal));
                 ui.close();
             }
-            if ui.button("Split Vertical").clicked() {
+            if menu::item(ui, "Split down", Some("Ctrl+Shift+E"), theme) {
                 actions.push(AppAction::SplitActivePane(SplitDir::Vertical));
                 ui.close();
             }
-            if ui.button("Toggle MultiExec").clicked() {
+            if opts.is_split && menu::item(ui, "Move to a new tab", None, theme) {
+                actions.push(AppAction::PaneToNewTab(opts.pane_id));
+                ui.close();
+            }
+            if opts.is_split && menu::check(ui, "Broadcast typing to all panes", opts.multi_exec_active, theme) {
                 actions.push(AppAction::ToggleMultiExec);
+                ui.close();
+            }
+            menu::divider(ui, theme);
+            if menu::item(ui, "Save output to a file…", None, theme) {
+                actions.push(AppAction::ExportTerminalLog(session.id.clone()));
+                ui.close();
+            }
+            if menu::check(ui, "Record to a file as it runs", opts.recording, theme) {
+                actions.push(AppAction::ToggleSessionLog(session.id.clone()));
                 ui.close();
             }
         });

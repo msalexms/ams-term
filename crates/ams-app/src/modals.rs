@@ -2520,6 +2520,18 @@ fn settings_section_body(
                 ) {
                     manager.update_settings(|s| s.dim_unfocused = v);
                 }
+                if settings.dim_unfocused
+                    && let Some(v) = settings_slider_row(
+                        ui,
+                        "Dimming strength",
+                        Some("How much darker the panels without focus get."),
+                        settings.dim_strength,
+                        0.05..=0.6,
+                        theme,
+                    )
+                {
+                    manager.update_settings(|s| s.dim_strength = v.clamp(0.05, 0.6));
+                }
                 card_divider(ui, theme);
                 use ams_core::DockMode;
                 const MODES: [DockMode; 4] =
