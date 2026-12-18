@@ -13,6 +13,8 @@ use crate::split_pane::{LayoutPreset, PaneId, SplitDir};
 pub enum TileKind {
     Terminal(PaneId),
     Editor,
+    /// Second editor group, opened to the side of the main one.
+    EditorSide,
     Sessions,
     Files,
 }
@@ -22,6 +24,7 @@ impl TileKind {
         match self {
             Self::Terminal(_) => "Terminal",
             Self::Editor => "Editor",
+            Self::EditorSide => "Editor (side)",
             Self::Sessions => "Sessions",
             Self::Files => "Files",
         }
@@ -513,8 +516,8 @@ impl TileKind {
         match (self, dir) {
             (Self::Terminal(_), SplitDir::Horizontal) => 200.0,
             (Self::Terminal(_), SplitDir::Vertical) => 96.0,
-            (Self::Editor, SplitDir::Horizontal) => 320.0,
-            (Self::Editor, SplitDir::Vertical) => 140.0,
+            (Self::Editor | Self::EditorSide, SplitDir::Horizontal) => 320.0,
+            (Self::Editor | Self::EditorSide, SplitDir::Vertical) => 140.0,
             (Self::Sessions, SplitDir::Horizontal) => 200.0,
             (Self::Sessions, SplitDir::Vertical) => 140.0,
             (Self::Files, SplitDir::Horizontal) => 300.0,

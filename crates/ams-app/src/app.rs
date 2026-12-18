@@ -17,7 +17,7 @@ use crate::actions::{
 };
 use crate::editor::{
     EditorState, MAX_EDIT_BYTES, MAX_IMAGE_BYTES, is_image_filename, paint_right_edge_fade,
-    prepare_save, render_editor,
+    prepare_save, render_editor_group,
 };
 use crate::fonts::install_fonts;
 use crate::home::{icon_for_shell_type, render_home_dashboard};
@@ -402,6 +402,16 @@ struct TabWorkspace {
     focused_tile: TileKind,
     /// Workspace rect of the last layout, to keep list tiles' pixel size on resize.
     tiles_rect: Option<Rect>,
+    /// Which panels (Sessions, Files, editor) this tab had open, restored when
+    /// switching back to it so closing one in another tab doesn't affect this one.
+    panels: Option<TabPanels>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TabPanels {
+    sessions: bool,
+    files: bool,
+    editor: bool,
 }
 
 impl TabWorkspace {
@@ -415,6 +425,7 @@ impl TabWorkspace {
             active_pane: pane_id,
             focused_tile: TileKind::Terminal(pane_id),
             tiles_rect: None,
+            panels: None,
         }
     }
 
@@ -670,6 +681,7 @@ impl TabWorkspace {
         let _ = self.tiles.remove_tile(&TileKind::Sessions);
         let _ = self.tiles.remove_tile(&TileKind::Files);
         let _ = self.tiles.remove_tile(&TileKind::Editor);
+        let _ = self.tiles.remove_tile(&TileKind::EditorSide);
         self.sync_panels(
             show_sessions,
             show_files,
@@ -703,6 +715,8 @@ pub struct AmsTermApp {
     tab_custom_titles: HashMap<u64, String>,
     renaming_tab: Option<(u64, String)>,
     show_home: bool,
+    /// Tab whose panel state the global visibility flags currently reflect.
+    panels_tab_id: Option<u64>,
     next_tab_id: u64,
     next_pane_id: u64,
     pane_views: HashMap<SessionId, TerminalViewState>,
@@ -832,6 +846,7 @@ impl AmsTermApp {
             tab_custom_titles: HashMap::new(),
             renaming_tab: None,
             show_home: false,
+            panels_tab_id: None,
             next_tab_id: 1,
             next_pane_id: 1,
             pane_views: HashMap::new(),
@@ -4593,6 +4608,22 @@ impl AmsTermApp {
                         None => self.set_error_toast("That session is no longer open"),
                     }
                 }
+                AppAction::EditorMoveToOtherGroup(id) => {
+                    self.editor.move_to_other_group(id);
+                    self.editor.visible = true;
+                    self.show_home = false;
+                    self.editor_focus = true;
+                    if !self.tabs.is_empty() {
+                        let idx = self.active_tab_idx.min(self.tabs.len() - 1);
+                        if self.editor_split {
+                            self.tabs[idx].focused_tile = if self.editor.focus_group == 1 {
+                                TileKind::EditorSide
+                            } else {
+                                TileKind::Editor
+                            };
+                        }
+                    }
+                }
                 AppAction::EditorToggleSplit => {
                     self.editor_split = !self.editor_split;
                     if !self.editor.docs.is_empty() {
@@ -4927,6 +4958,13 @@ impl AmsTermApp {
                     });
                 }
             }
+            "editor.side" => {
+                if let Some(d) = self.editor.docs.get(self.editor.active) {
+                    actions.push(AppAction::EditorMoveToOtherGroup(d.id));
+                } else {
+                    self.set_toast("No files open in the editor");
+                }
+            }
             "editor.split" => {
                 if self.editor.docs.is_empty() {
                     self.set_toast("No files open in the editor");
@@ -4953,9 +4991,10 @@ impl AmsTermApp {
                                 self.sidebar.sftp.has_focus = false;
                                 return true;
                             }
-                            TileKind::Editor => {
+                            TileKind::Editor | TileKind::EditorSide => {
                                 self.editor_focus = true;
                                 self.sidebar.sftp.has_focus = false;
+                                self.editor.focus_group_tab(u8::from(next == TileKind::EditorSide));
                                 if let Some(d) = self.editor.docs.get_mut(self.editor.active) {
                                     d.want_focus = true;
                                 }
@@ -4994,9 +5033,63 @@ impl AmsTermApp {
 }
 
 impl AmsTermApp {
+    /// Per-tab panels: the visibility flags are global for the rest of the
+    /// code, so record them into the active tab every frame and swap them in
+    /// from the tab's record when the active tab changes. A brand-new tab
+    /// inherits whatever is open at the moment.
+    fn sync_tab_panels(&mut self) {
+        if self.tabs.is_empty() {
+            self.panels_tab_id = None;
+            return;
+        }
+        let idx = self.active_tab_idx.min(self.tabs.len() - 1);
+        let id = self.tabs[idx].id;
+        if self.panels_tab_id != Some(id) {
+            if let Some(p) = self.tabs[idx].panels {
+                self.sidebar_visible = p.sessions;
+                self.sftp_visible = p.files;
+                self.editor.visible = p.editor;
+            }
+            self.panels_tab_id = Some(id);
+        }
+        self.tabs[idx].panels = Some(TabPanels {
+            sessions: self.sidebar_visible,
+            files: self.sftp_visible,
+            editor: self.editor.visible,
+        });
+    }
+
+    fn dock_state(&self, settings: &ams_core::AppSettings, place: bool) -> DockState {
+        DockState {
+            sidebar_visible: self.sidebar_visible,
+            sidebar_tab: self.sidebar.active_tab,
+            sftp_visible: self.sftp_visible,
+            editor_docs: self.editor.docs.len(),
+            editor_visible: self.editor.is_active(),
+            multi_exec: self.multi_exec,
+            has_ssh: !self.show_home
+                && self
+                    .active_session_id()
+                    .and_then(|sid| self.manager.get_session(&sid))
+                    .is_some_and(|s| matches!(s.kind, ams_core::SessionKind::Ssh { .. })),
+            pane_count: if self.show_home {
+                0
+            } else {
+                self.tabs
+                    .get(self.active_tab_idx)
+                    .map(|t| t.leaf_count())
+                    .unwrap_or(0)
+            },
+            opacity: 1.0,
+            saved_pos: settings.dock_pos,
+            place,
+        }
+    }
+
     fn render_ui(&mut self, ui: &mut egui::Ui) {
         let _cpu = CpuTimer(Instant::now());
         let ctx = ui.ctx().clone();
+        self.sync_tab_panels();
         if let Some((target, last, dts)) = &mut self.bench {
             dts.push(last.elapsed().as_secs_f32() * 1000.0);
             *last = Instant::now();
@@ -5063,7 +5156,7 @@ impl AmsTermApp {
             }
         }
         let backdrop_alpha = if glass {
-            settings.backdrop_opacity.clamp(0.18, 0.92)
+            settings.backdrop_opacity.clamp(0.18, 1.0)
         } else {
             settings.backdrop_opacity.clamp(0.20, 1.0)
         };
@@ -5164,7 +5257,10 @@ impl AmsTermApp {
         // ====================================================================
         // 1. Top bar: brand · tabs · layout · command
         // ====================================================================
-        const TAB_STRIP_H: f32 = 46.0;
+        let dock_mode = settings.dock_mode;
+        let compact_chrome = dock_mode != ams_core::DockMode::Floating;
+        let tab_strip_h: f32 = if compact_chrome { 36.0 } else { 46.0 };
+        let dock_st = self.dock_state(&settings, false);
         let cur_preset = if !self.tabs.is_empty() && !self.show_home {
             let idx = self.active_tab_idx.min(self.tabs.len() - 1);
             Some(self.tabs[idx].current_preset())
@@ -5174,7 +5270,7 @@ impl AmsTermApp {
 
         egui::Panel::top("ams_top_ribbon")
             .show_separator_line(false)
-            .exact_size(TAB_STRIP_H)
+            .exact_size(tab_strip_h)
             .frame(
                 egui::Frame::new()
                     .fill(rail_fill)
@@ -5196,7 +5292,12 @@ impl AmsTermApp {
                 // Right cluster: layout menu + command trigger.
                 let wide = bar_rect.width() > 760.0;
                 let cmd_w = if wide { 232.0 } else { 36.0 };
-                let right_w = 34.0 + 8.0 + cmd_w;
+                let dock_slot_w = if dock_mode == ams_core::DockMode::Top {
+                    dock_item_count(&dock_st) as f32 * 30.0 + 22.0
+                } else {
+                    0.0
+                };
+                let right_w = dock_slot_w + 34.0 + 8.0 + cmd_w;
                 let right_rect = Rect::from_min_max(
                     Pos2::new(bar_rect.right() - right_w, bar_rect.top()),
                     bar_rect.right_bottom(),
@@ -5207,6 +5308,19 @@ impl AmsTermApp {
                             .max_rect(right_rect)
                             .layout(egui::Layout::left_to_right(egui::Align::Center)),
                     );
+                    if dock_slot_w > 0.0 {
+                        rui.spacing_mut().item_spacing.x = 2.0;
+                        dock_items(
+                            &mut rui,
+                            &self.atlas,
+                            &dock_st,
+                            &settings.keybindings,
+                            &theme,
+                            &mut actions,
+                            DockStyle::Bar,
+                        );
+                        rui.add_space(6.0);
+                    }
                     rui.spacing_mut().item_spacing.x = 8.0;
                     let layout_active = self.multi_exec
                         || cur_preset.is_some_and(|p| p != LayoutPreset::Single);
@@ -5326,7 +5440,7 @@ impl AmsTermApp {
                     let mut strip_ui = ui
                         .new_child(egui::UiBuilder::new().max_rect(tab_strip_rect));
                     let strip_painter = strip_ui.painter().with_clip_rect(tab_strip_rect);
-                    let pill_h = 30.0;
+                    let pill_h = if compact_chrome { 26.0 } else { 30.0 };
                     let pill_radius = CornerRadius::same(9);
 
                     // ---- Home pill ----
@@ -5500,7 +5614,7 @@ impl AmsTermApp {
                                         }
 
                                         let (alloc_rect, _) = ui.allocate_exact_size(
-                                            Vec2::new(tab_w, TAB_STRIP_H),
+                                            Vec2::new(tab_w, tab_strip_h),
                                             egui::Sense::hover(),
                                         );
                                         let tab_rect = Rect::from_min_size(
@@ -6018,9 +6132,36 @@ impl AmsTermApp {
         // ====================================================================
         // 2. Bottom bar: readouts (left/right) + floating dock (centre)
         // ====================================================================
+        if dock_mode == ams_core::DockMode::Rail {
+            egui::Panel::left("ams_dock_rail")
+                .show_separator_line(false)
+                .resizable(false)
+                .exact_size(46.0)
+                .frame(egui::Frame::new().fill(rail_fill))
+                .show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(8.0);
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        dock_items(
+                            ui,
+                            &self.atlas,
+                            &dock_st,
+                            &settings.keybindings,
+                            &theme,
+                            &mut actions,
+                            DockStyle::Rail,
+                        );
+                    });
+                });
+        }
+
+        // Rail / tab-bar docks free the bottom edge entirely; hidden keeps a thin readout strip.
+        let show_status_bar = matches!(dock_mode, ams_core::DockMode::Floating | ams_core::DockMode::Hidden);
+        let status_h = if dock_mode == ams_core::DockMode::Floating { 58.0 } else { 30.0 };
+        if show_status_bar {
         egui::Panel::bottom("ams_status_bar")
             .show_separator_line(false)
-            .exact_size(58.0)
+            .exact_size(status_h)
             .frame(
                 egui::Frame::new()
                     .fill(rail_fill)
@@ -6306,6 +6447,7 @@ impl AmsTermApp {
                     });
                 });
             });
+        }
 
         // ====================================================================
         // 3. Workspace: sessions, terminal, editor and files in any order
@@ -6412,17 +6554,37 @@ impl AmsTermApp {
                         self.editor_focus = true;
                     }
                     let settings_snapshot = self.manager.settings();
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(tiles_rect), |ui| {
-                        render_editor(
-                            ui,
-                            &mut self.editor,
-                            &theme,
-                            &settings_snapshot,
-                            &self.atlas,
-                            !modal_open && !self.command_palette.open,
-                            &mut actions,
-                        );
-                    });
+                    let keys = !modal_open && !self.command_palette.open;
+                    // Full width: with a side editor open, both groups share the width.
+                    let mut groups = vec![(0u8, tiles_rect)];
+                    if self.editor.has_side() {
+                        let half = (tiles_rect.width() - crate::columns::GAP) * 0.5;
+                        groups = vec![
+                            (0, Rect::from_min_size(tiles_rect.min, Vec2::new(half, tiles_rect.height()))),
+                            (1, Rect::from_min_max(Pos2::new(tiles_rect.left() + half + crate::columns::GAP, tiles_rect.top()), tiles_rect.max)),
+                        ];
+                    }
+                    for (g, r) in groups {
+                        if ui.input(|i| {
+                            i.pointer.primary_pressed()
+                                && i.pointer.interact_pos().is_some_and(|p| r.contains(p))
+                        }) {
+                            self.editor.focus_group_tab(g);
+                        }
+                        let focused = self.editor.focus_group == g;
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
+                            render_editor_group(
+                                ui,
+                                &mut self.editor,
+                                g,
+                                &theme,
+                                &settings_snapshot,
+                                &self.atlas,
+                                keys && focused,
+                                &mut actions,
+                            );
+                        });
+                    }
                     return;
                 }
 
@@ -6436,6 +6598,22 @@ impl AmsTermApp {
                     &self.island_w,
                     default_r,
                 );
+                {
+                    // Second editor group: a tile right of the main editor while it has tabs.
+                    let want_side = split_mode && self.editor.has_side();
+                    let tiles = &mut self.tabs[tab_idx].tiles;
+                    let has = tiles.contains(&TileKind::EditorSide);
+                    if want_side && !has {
+                        if !tiles.split_tile(&TileKind::Editor, SplitDir::Horizontal, TileKind::EditorSide, false, 0.5) {
+                            tiles.dock_at_root(SplitDir::Horizontal, TileKind::EditorSide, false, 0.5);
+                        }
+                    } else if !want_side && has {
+                        let _ = tiles.remove_tile(&TileKind::EditorSide);
+                        if self.tabs[tab_idx].focused_tile == TileKind::EditorSide {
+                            self.tabs[tab_idx].focused_tile = TileKind::Editor;
+                        }
+                    }
+                }
 
                 {
                     let tab = &mut self.tabs[tab_idx];
@@ -6474,9 +6652,10 @@ impl AmsTermApp {
                 {
                     self.tabs[tab_idx].focused_tile = clicked_tile;
                     match clicked_tile {
-                        TileKind::Editor => {
+                        TileKind::Editor | TileKind::EditorSide => {
                             self.editor_focus = true;
                             self.sidebar.sftp.has_focus = false;
+                            self.editor.focus_group_tab(u8::from(clicked_tile == TileKind::EditorSide));
                         }
                         TileKind::Files => {
                             self.editor_focus = false;
@@ -6586,22 +6765,27 @@ impl AmsTermApp {
                                 );
                             });
                         }
-                        TileKind::Editor => {
-                            new_editor_w = Some(rect.width());
+                        TileKind::Editor | TileKind::EditorSide => {
+                            let group = u8::from(*kind == TileKind::EditorSide);
+                            if group == 0 {
+                                new_editor_w = Some(rect.width());
+                            }
                             let settings_snapshot = self.manager.settings();
+                            let focused = self.editor.focus_group == group;
                             ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                                render_editor(
+                                render_editor_group(
                                     ui,
                                     &mut self.editor,
+                                    group,
                                     &theme,
                                     &settings_snapshot,
                                     &self.atlas,
-                                    editor_keys,
+                                    editor_keys && focused,
                                     &mut actions,
                                 );
                             });
                             if std::mem::take(&mut self.editor.grab) {
-                                drag_begin = Some(TileKind::Editor);
+                                drag_begin = Some(*kind);
                             }
                         }
                         TileKind::Terminal(pid) => {
@@ -6934,37 +7118,17 @@ impl AmsTermApp {
         let screen_size = ctx.content_rect().size();
         let dock_resized = (screen_size - self.dock_last_screen).abs().max_elem() > 0.5;
         self.dock_last_screen = screen_size;
-        render_dock(
-            &ctx,
-            &self.atlas,
-            DockState {
-                sidebar_visible: self.sidebar_visible,
-                sidebar_tab: self.sidebar.active_tab,
-                sftp_visible: self.sftp_visible,
-                editor_docs: self.editor.docs.len(),
-                editor_visible: self.editor.is_active(),
-                multi_exec: self.multi_exec,
-                has_ssh: !self.show_home
-                    && self
-                        .active_session_id()
-                        .and_then(|sid| self.manager.get_session(&sid))
-                        .is_some_and(|s| matches!(s.kind, ams_core::SessionKind::Ssh { .. })),
-                pane_count: if self.show_home {
-                    0
-                } else {
-                    self.tabs
-                        .get(self.active_tab_idx)
-                        .map(|t| t.leaf_count())
-                        .unwrap_or(0)
-                },
-                opacity: 1.0,
-                saved_pos: settings.dock_pos,
-                place: self.dock_place || dock_resized || settings.dock_pos.is_none(),
-            },
-            &settings.keybindings,
-            &solid_theme,
-            &mut actions,
-        );
+        if dock_mode == ams_core::DockMode::Floating {
+            let place = self.dock_place || dock_resized || settings.dock_pos.is_none();
+            render_dock(
+                &ctx,
+                &self.atlas,
+                self.dock_state(&settings, place),
+                &settings.keybindings,
+                &solid_theme,
+                &mut actions,
+            );
+        }
 
         self.dock_place = false;
 
@@ -7516,6 +7680,173 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()), l(a.a(), b.a()))
 }
 
+/// How the dock's buttons are drawn: the magnifying floating pill, compact
+/// toggles in the tab bar, or a vertical rail on the left edge.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DockStyle {
+    Floating,
+    Bar,
+    Rail,
+}
+
+/// Number of buttons `dock_items` will draw (for sizing the tab-bar slot).
+fn dock_item_count(st: &DockState) -> usize {
+    1 + usize::from(st.has_ssh || st.sftp_visible)
+        + usize::from(st.editor_docs > 0)
+        + 3
+        + usize::from(st.pane_count > 1 || st.multi_exec)
+        + 1
+}
+
+/// Compact dock toggle for the tab bar / left rail: no magnification, plain tooltip.
+fn compact_dock_button(
+    ui: &mut egui::Ui,
+    atlas: &PixelIconAtlas,
+    icon: PixelIcon,
+    tooltip: &str,
+    active: bool,
+    theme: &AppTheme,
+    rail: bool,
+) -> egui::Response {
+    let size = if rail { Vec2::splat(32.0) } else { Vec2::new(28.0, 26.0) };
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let hovered = response.hovered();
+    let painter = ui.painter();
+    if active {
+        painter.rect_filled(rect, CornerRadius::same(8), with_alpha(theme.fg_primary, 0.11));
+    } else if hovered {
+        painter.rect_filled(rect, CornerRadius::same(8), with_alpha(theme.fg_primary, 0.06));
+    }
+    let col = if active || hovered { theme.fg_primary } else { theme.fg_muted };
+    atlas.paint_colored(
+        painter,
+        icon,
+        Rect::from_center_size(rect.center(), Vec2::splat(if rail { 17.0 } else { 15.0 })),
+        col,
+    );
+    if active {
+        let dot = if rail {
+            Pos2::new(rect.left() + 2.0, rect.center().y)
+        } else {
+            Pos2::new(rect.center().x, rect.bottom() - 2.0)
+        };
+        painter.circle_filled(dot, 1.8, theme.accent);
+    }
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
+}
+
+/// The dock's buttons, laid out by the caller's `ui` (horizontal or vertical).
+fn dock_items(
+    ui: &mut egui::Ui,
+    atlas: &PixelIconAtlas,
+    st: &DockState,
+    keys: &std::collections::BTreeMap<String, String>,
+    theme: &AppTheme,
+    actions: &mut Vec<AppAction>,
+    style: DockStyle,
+) {
+    let tip = |label: &str, id: &str| {
+        let k = crate::keymap::shortcut_text(keys, id);
+        if k.is_empty() { label.to_string() } else { format!("{label} · {k}") }
+    };
+    let button = |ui: &mut egui::Ui, icon: PixelIcon, label: &str, active: bool| match style {
+        DockStyle::Floating => dock_button(ui, atlas, icon, label, active, theme),
+        DockStyle::Bar => compact_dock_button(ui, atlas, icon, label, active, theme, false),
+        DockStyle::Rail => compact_dock_button(ui, atlas, icon, label, active, theme, true),
+    };
+    let panel = |ui: &mut egui::Ui,
+                 actions: &mut Vec<AppAction>,
+                 tab: SidebarTab,
+                 icon: PixelIcon,
+                 label: String| {
+        let active = st.sidebar_visible && st.sidebar_tab == tab;
+        if button(ui, icon, &label, active).clicked() {
+            actions.push(if active {
+                AppAction::ToggleSidebar
+            } else {
+                AppAction::SelectSidebarTab(tab)
+            });
+        }
+    };
+    panel(
+        ui,
+        actions,
+        SidebarTab::Sessions,
+        PixelIcon::SshServer,
+        format!(
+            "Sessions & hosts · {} / {}",
+            crate::keymap::shortcut_text(keys, "sidebar.toggle"),
+            crate::keymap::shortcut_text(keys, "panel.sessions"),
+        ),
+    );
+    if (st.has_ssh || st.sftp_visible)
+        && button(
+            ui,
+            PixelIcon::Sftp,
+            &tip("Remote files (SFTP) next to the terminal", "sftp.toggle"),
+            st.sftp_visible,
+        )
+        .clicked()
+    {
+        actions.push(AppAction::ToggleSftpPanel);
+    }
+    if st.editor_docs > 0 {
+        let n = st.editor_docs;
+        let label = format!(
+            "Editor ↔ Terminal · {n} open file{}",
+            if n == 1 { "" } else { "s" }
+        );
+        if button(ui, PixelIcon::FileCode, &tip(&label, "editor.toggle"), st.editor_visible).clicked() {
+            actions.push(if st.editor_visible {
+                AppAction::EditorHide
+            } else {
+                AppAction::EditorShow
+            });
+        }
+    }
+    panel(ui, actions, SidebarTab::Snippets, PixelIcon::Snippets, tip("Snippets & macros", "panel.snippets"));
+    panel(ui, actions, SidebarTab::Tunnels, PixelIcon::Tunnel, tip("SSH tunnels", "panel.tunnels"));
+    panel(ui, actions, SidebarTab::AiHub, PixelIcon::AiRobot, tip("AI Hub & MCP", "panel.ai"));
+    let div_col = theme.fg_muted.gamma_multiply(0.5);
+    match style {
+        DockStyle::Rail => {
+            ui.add_space(2.0);
+            let (r, _) = ui.allocate_exact_size(Vec2::new(18.0, 1.0), egui::Sense::hover());
+            ui.painter().rect_filled(r, 0.0, div_col.gamma_multiply(0.75));
+            ui.add_space(2.0);
+        }
+        DockStyle::Bar => v_divider(ui, 16.0, div_col),
+        DockStyle::Floating => {
+            ui.add_space(2.0);
+            v_divider(ui, 22.0, div_col);
+            ui.add_space(2.0);
+        }
+    }
+    if (st.pane_count > 1 || st.multi_exec)
+        && button(
+            ui,
+            PixelIcon::MultiExec,
+            &tip(
+                if st.multi_exec {
+                    "Broadcast typing: ON — typing goes to every pane"
+                } else {
+                    "Broadcast typing to all panes"
+                },
+                "broadcast",
+            ),
+            st.multi_exec,
+        )
+        .clicked()
+    {
+        actions.push(AppAction::ToggleMultiExec);
+    }
+    if button(ui, PixelIcon::Settings, &tip("Settings", "settings"), false).clicked() {
+        actions.push(AppAction::OpenSettingsModal);
+    }
+}
+
 fn render_dock(
     ctx: &egui::Context,
     atlas: &PixelIconAtlas,
@@ -7524,11 +7855,6 @@ fn render_dock(
     theme: &AppTheme,
     actions: &mut Vec<AppAction>,
 ) {
-    // "Label · Shortcut", reading the user's current binding.
-    let tip = |label: &str, id: &str| {
-        let k = crate::keymap::shortcut_text(keys, id);
-        if k.is_empty() { label.to_string() } else { format!("{label} · {k}") }
-    };
     // Draggable anywhere; double-click the dock's background to bring it back.
     let screen = ctx.content_rect();
     let mut area = egui::Area::new(egui::Id::NULL.with("ams_dock"))
@@ -7570,123 +7896,7 @@ fn render_dock(
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        let panel = |ui: &mut egui::Ui,
-                                     actions: &mut Vec<AppAction>,
-                                     tab: SidebarTab,
-                                     icon: PixelIcon,
-                                     label: String| {
-                            let active = st.sidebar_visible && st.sidebar_tab == tab;
-                            if dock_button(ui, atlas, icon, &label, active, theme).clicked() {
-                                actions.push(if active {
-                                    AppAction::ToggleSidebar
-                                } else {
-                                    AppAction::SelectSidebarTab(tab)
-                                });
-                            }
-                        };
-                        panel(
-                            ui,
-                            actions,
-                            SidebarTab::Sessions,
-                            PixelIcon::SshServer,
-                            format!(
-                                "Sessions & hosts · {} / {}",
-                                crate::keymap::shortcut_text(keys, "sidebar.toggle"),
-                                crate::keymap::shortcut_text(keys, "panel.sessions"),
-                            ),
-                        );
-                        if (st.has_ssh || st.sftp_visible)
-                            && dock_button(
-                                ui,
-                                atlas,
-                                PixelIcon::Sftp,
-                                &tip("Remote files (SFTP) next to the terminal", "sftp.toggle"),
-                                st.sftp_visible,
-                                theme,
-                            )
-                            .clicked()
-                        {
-                            actions.push(AppAction::ToggleSftpPanel);
-                        }
-                        if st.editor_docs > 0 {
-                            let n = st.editor_docs;
-                            let label = format!(
-                                "Editor ↔ Terminal · {n} open file{}",
-                                if n == 1 { "" } else { "s" }
-                            );
-                            if dock_button(
-                                ui,
-                                atlas,
-                                PixelIcon::FileCode,
-                                &tip(&label, "editor.toggle"),
-                                st.editor_visible,
-                                theme,
-                            )
-                            .clicked()
-                            {
-                                actions.push(if st.editor_visible {
-                                    AppAction::EditorHide
-                                } else {
-                                    AppAction::EditorShow
-                                });
-                            }
-                        }
-                        panel(
-                            ui,
-                            actions,
-                            SidebarTab::Snippets,
-                            PixelIcon::Snippets,
-                            tip("Snippets & macros", "panel.snippets"),
-                        );
-                        panel(
-                            ui,
-                            actions,
-                            SidebarTab::Tunnels,
-                            PixelIcon::Tunnel,
-                            tip("SSH tunnels", "panel.tunnels"),
-                        );
-                        panel(
-                            ui,
-                            actions,
-                            SidebarTab::AiHub,
-                            PixelIcon::AiRobot,
-                            tip("AI Hub & MCP", "panel.ai"),
-                        );
-                        ui.add_space(2.0);
-                        v_divider(ui, 22.0, theme.fg_muted.gamma_multiply(0.5));
-                        ui.add_space(2.0);
-                        if (st.pane_count > 1 || st.multi_exec)
-                            && dock_button(
-                                ui,
-                                atlas,
-                                PixelIcon::MultiExec,
-                                &tip(
-                                    if st.multi_exec {
-                                        "Broadcast typing: ON — typing goes to every pane"
-                                    } else {
-                                        "Broadcast typing to all panes"
-                                    },
-                                    "broadcast",
-                                ),
-                                st.multi_exec,
-                                theme,
-                            )
-                            .clicked()
-                        {
-                            actions.push(AppAction::ToggleMultiExec);
-                        }
-                        if dock_button(
-                            ui,
-                            atlas,
-                            PixelIcon::Settings,
-                            &tip("Settings", "settings"),
-                            false,
-                            theme,
-                        )
-                        .clicked()
-                        {
-                            actions.push(AppAction::OpenSettingsModal);
-                        }
+                        dock_items(ui, atlas, &st, keys, theme, actions, DockStyle::Floating);
                     });
                 });
         });

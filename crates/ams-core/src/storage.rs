@@ -497,6 +497,21 @@ pub enum BackdropStyle {
     Solid,
 }
 
+/// Where the dock (panel toggles: Sessions, Files, Editor, Snippets…) lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DockMode {
+    /// Floating pill above a bottom status bar (the classic look).
+    #[default]
+    Floating,
+    /// Compact toggles inside the tab bar; no bottom bar.
+    Top,
+    /// Vertical rail on the left edge; no bottom bar.
+    Rail,
+    /// No dock; panels via shortcuts and the command palette.
+    Hidden,
+}
+
 /// Which side of the workspace a dockable island (sessions panel, files browser) sits on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -594,6 +609,8 @@ pub struct AppSettings {
     pub dock_opacity: f32,
     /// Where the user dragged the dock: bottom-centre as a fraction of the window. `None` = default.
     pub dock_pos: Option<[f32; 2]>,
+    /// Dock placement: floating, in the tab bar, a left rail or hidden.
+    pub dock_mode: DockMode,
     pub sftp_side: IslandSide,
     /// When both islands share a side, the files browser sits on the outer edge.
     pub files_outer: bool,
@@ -743,6 +760,7 @@ impl Default for AppSettings {
             frosted_glass: true,
             dock_opacity: 1.0,
             dock_pos: None,
+            dock_mode: DockMode::Floating,
             sftp_side: IslandSide::Right,
             files_outer: false,
             layout: Vec::new(),

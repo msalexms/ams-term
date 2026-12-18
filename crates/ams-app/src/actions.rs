@@ -413,6 +413,8 @@ pub enum AppAction {
     EditorOpenLocal(String),
     EditorSetRule(ams_core::EditorRule),
     EditorToggleSplit,
+    /// Move a tab between the main editor and the one opened to the side.
+    EditorMoveToOtherGroup(u64),
     /// Jump from an editor file to the terminal of the session it came from.
     EditorGotoSession(String),
     AdjustEditorFontSize(f32),

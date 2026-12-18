@@ -224,6 +224,8 @@ pub struct EditorDoc {
     csv_cache: Option<(u64, Vec<Vec<String>>)>,
     /// Optional transient notice shown in the status bar (`(msg, is_error)`).
     pub status_note: Option<(String, bool)>,
+    /// Editor group the tab lives in: 0 = main editor, 1 = the editor opened to the side.
+    pub group: u8,
 }
 
 impl EditorDoc {
@@ -505,6 +507,22 @@ pub struct EditorState {
     last_active_tab_id: u64,
     tab_sb_drag: Option<f32>,
     next_id: u64,
+    /// Group (0 main, 1 side) that receives newly opened files and the keyboard.
+    pub focus_group: u8,
+    /// Active document id of each group.
+    group_active: [u64; 2],
+    /// Tab-strip / find state of the group not currently being drawn.
+    side_ui: GroupUi,
+}
+
+/// Per-group UI state swapped in while that group is drawn.
+#[derive(Default)]
+struct GroupUi {
+    find: FindState,
+    tab_scroll_x: f32,
+    tab_scroll_max: f32,
+    last_active_tab_id: u64,
+    tab_sb_drag: Option<f32>,
 }
 
 /// Fast non-cryptographic hash (8 bytes per step) — about 10× quicker than SipHash on big text,
@@ -541,6 +559,76 @@ fn line_col(content: &str, char_idx: usize) -> (usize, usize) {
 impl EditorState {
     pub fn is_active(&self) -> bool {
         self.visible && !self.docs.is_empty()
+    }
+
+    /// The side editor exists while at least one tab lives in it.
+    pub fn has_side(&self) -> bool {
+        self.docs.iter().any(|d| d.group == 1)
+    }
+
+    /// Keeps groups coherent: the main group is never empty while the side one
+    /// has tabs (they fold back), and `active` names the focused group's tab.
+    pub fn normalize_groups(&mut self) {
+        if self.docs.is_empty() {
+            self.focus_group = 0;
+            return;
+        }
+        if !self.docs.iter().any(|d| d.group == 0) {
+            for d in &mut self.docs {
+                d.group = 0;
+            }
+        }
+        if !self.has_side() {
+            self.focus_group = 0;
+        }
+        self.active = self.active.min(self.docs.len() - 1);
+        // `active` is the authority for its own group (opening / focusing a file sets it).
+        let d = &self.docs[self.active];
+        self.group_active[d.group as usize] = d.id;
+        self.focus_group = d.group;
+    }
+
+    /// Makes `group` the focused editor (clicked into, or reached by keyboard).
+    pub fn focus_group_tab(&mut self, group: u8) {
+        if group == 1 && !self.has_side() {
+            return;
+        }
+        let id = self.group_active[group as usize];
+        let idx = self
+            .docs
+            .iter()
+            .position(|d| d.id == id)
+            .or_else(|| self.docs.iter().rposition(|d| d.group == group));
+        if let Some(i) = idx {
+            self.active = i;
+            self.focus_group = group;
+        }
+    }
+
+    /// Moves a tab to the other editor group and focuses it there.
+    pub fn move_to_other_group(&mut self, id: u64) {
+        let Some(i) = self.docs.iter().position(|d| d.id == id) else {
+            return;
+        };
+        let from = self.docs[i].group;
+        let to = 1 - from;
+        // Moving the only tab of the main editor would just swap sides: no-op.
+        if from == 0 && !self.docs.iter().any(|d| d.group == 0 && d.id != id) && !self.has_side() {
+            return;
+        }
+        self.docs[i].group = to;
+        self.docs[i].want_focus = true;
+        // The group it left shows its next tab.
+        if self.group_active[from as usize] == id
+            && let Some(j) = self.docs.iter().rposition(|d| d.group == from)
+        {
+            self.group_active[from as usize] = self.docs[j].id;
+        }
+        self.group_active[to as usize] = id;
+        self.active = i;
+        self.focus_group = to;
+        self.visible = true;
+        self.normalize_groups();
     }
 
     pub fn doc_mut(&mut self, id: u64) -> Option<&mut EditorDoc> {
@@ -637,6 +725,7 @@ impl EditorState {
             csv_table_mode: false,
             csv_cache: None,
             status_note: None,
+            group: self.focus_group,
         };
         doc.last_committed = Some(doc.content.clone());
         self.docs.push(doc);
@@ -721,6 +810,7 @@ impl EditorState {
             csv_table_mode: false,
             csv_cache: None,
             status_note: None,
+            group: self.focus_group,
         };
         self.docs.push(doc);
         self.active = self.docs.len() - 1;
@@ -1567,6 +1657,80 @@ fn key_id(doc_id: u64) -> Id {
 }
 
 /// Renders the editor card filling `ui`'s available rect.
+/// Draws one editor group: only its tabs are visible to `render_editor`, and
+/// its own tab strip / find state is swapped in for the duration.
+#[allow(clippy::too_many_arguments)]
+pub fn render_editor_group(
+    ui: &mut Ui,
+    ed: &mut EditorState,
+    group: u8,
+    theme: &AppTheme,
+    settings: &AppSettings,
+    atlas: &PixelIconAtlas,
+    allow_keys: bool,
+    actions: &mut Vec<AppAction>,
+) {
+    ed.normalize_groups();
+    if !ed.docs.iter().any(|d| d.group == group) {
+        return;
+    }
+    let focus_id = ed.docs.get(ed.active).map(|d| d.id);
+    let all = std::mem::take(&mut ed.docs);
+    let (mine, others): (Vec<_>, Vec<_>) = all.into_iter().partition(|d| d.group == group);
+    ed.docs = mine;
+    let want = ed.group_active[group as usize];
+    ed.active = ed.docs.iter().position(|d| d.id == want).unwrap_or(ed.docs.len() - 1);
+    if group == 1 {
+        swap_group_ui(ed);
+    }
+    let frame_rect = ui.max_rect();
+    let show_focus = ed.has_side() && ed.focus_group == group;
+    // A "save changes?" prompt belongs to the group holding that tab.
+    let parked = ed.confirm_close.filter(|id| !ed.docs.iter().any(|d| d.id == *id));
+    if parked.is_some() {
+        ed.confirm_close = None;
+    }
+    ui.push_id(("ams_editor_group", group), |ui| {
+        render_editor(ui, ed, theme, settings, atlas, allow_keys, actions);
+    });
+    if parked.is_some() && ed.confirm_close.is_none() {
+        ed.confirm_close = parked;
+    }
+    if show_focus {
+        // Same faint focus cue as split terminals: which editor gets typing / new files.
+        ui.painter().rect_stroke(
+            frame_rect.shrink(0.5),
+            CornerRadius::same(16),
+            Stroke::new(1.0, theme.accent.gamma_multiply(0.30)),
+            StrokeKind::Inside,
+        );
+    }
+    if group == 1 {
+        swap_group_ui(ed);
+    }
+    let now_active = ed.docs.get(ed.active).map(|d| d.id);
+    let mine = std::mem::take(&mut ed.docs);
+    ed.docs = if group == 0 { mine.into_iter().chain(others).collect() } else { others.into_iter().chain(mine).collect() };
+    if let Some(id) = now_active {
+        ed.group_active[group as usize] = id;
+    }
+    // Keep `active` on the focused group's tab (it may have changed if this group is focused).
+    let keep = if ed.focus_group == group { now_active } else { focus_id };
+    ed.active = keep
+        .and_then(|id| ed.docs.iter().position(|d| d.id == id))
+        .unwrap_or(0)
+        .min(ed.docs.len().saturating_sub(1));
+}
+
+fn swap_group_ui(ed: &mut EditorState) {
+    let g = &mut ed.side_ui;
+    std::mem::swap(&mut ed.find, &mut g.find);
+    std::mem::swap(&mut ed.tab_scroll_x, &mut g.tab_scroll_x);
+    std::mem::swap(&mut ed.tab_scroll_max, &mut g.tab_scroll_max);
+    std::mem::swap(&mut ed.last_active_tab_id, &mut g.last_active_tab_id);
+    std::mem::swap(&mut ed.tab_sb_drag, &mut g.tab_sb_drag);
+}
+
 pub fn render_editor(
     ui: &mut Ui,
     ed: &mut EditorState,
@@ -1758,6 +1922,30 @@ pub fn render_editor(
                     actions.push(AppAction::EditorHide);
                 }
 
+                // Second editor: send this tab to the side (or back to the main editor).
+                {
+                    let d = &ed.docs[ed.active];
+                    let side = d.group == 1;
+                    if (side || ed.docs.len() > 1)
+                        && header_icon_btn(
+                            ui,
+                            atlas,
+                            PixelIcon::SplitH,
+                            if side {
+                                "Move this file back to the main editor · F9"
+                            } else {
+                                "Open this file in a second editor to the side · F9"
+                            },
+                            side,
+                            true,
+                            theme,
+                        )
+                        .clicked()
+                    {
+                        actions.push(AppAction::EditorMoveToOtherGroup(d.id));
+                    }
+                }
+
                 // Overflow `···` menu holds secondary actions (Split, Reload, Follow, Format, Table, Close).
                 let is_img_doc = ed.docs[ed.active].image.is_some();
                 let is_follow = ed.docs[ed.active].follow;
@@ -1773,6 +1961,14 @@ pub fn render_editor(
                         };
                         if ui.button(split_lbl).clicked() {
                             actions.push(AppAction::EditorToggleSplit);
+                            ui.close();
+                        }
+                    }
+                    {
+                        let d = &ed.docs[ed.active];
+                        let lbl = if d.group == 1 { "Move to main editor  (F9)" } else { "Open to the side  (F9)" };
+                        if (d.group == 1 || ed.docs.len() > 1) && ui.button(lbl).clicked() {
+                            actions.push(AppAction::EditorMoveToOtherGroup(d.id));
                             ui.close();
                         }
                     }
@@ -2185,6 +2381,12 @@ pub fn render_editor(
                                                     ui.close();
                                                 }
                                                 ui.separator();
+                                                let move_lbl = if d.group == 0 { "Open to the side  (F9)" } else { "Move to main editor  (F9)" };
+                                                if (d.group == 1 || many) && ui.button(move_lbl).clicked() {
+                                                    actions.push(AppAction::EditorMoveToOtherGroup(d.id));
+                                                    ui.close();
+                                                }
+                                                ui.separator();
                                                 if !d.path.starts_with("filter://") && ui.button("Copy path").clicked() {
                                                     ui.ctx().copy_text(d.path.clone());
                                                     ui.close();
@@ -2299,7 +2501,7 @@ pub fn render_editor(
                             );
                             let sb_resp = ui.interact(
                                 sb_lane,
-                                egui::Id::NULL.with("ams_editor_tab_sb"),
+                                ui.scope_id().with("ams_editor_tab_sb"),
                                 Sense::click_and_drag(),
                             );
                             if sb_resp.drag_started() {
@@ -3689,6 +3891,50 @@ mod origin_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn side_editor_groups_move_fold_back_and_keep_focus() {
+        let mut ed = EditorState::default();
+        for n in ["a.log", "b.conf", "c.txt"] {
+            ed.open_remote(String::new(), ("PC".into(), String::new()), format!("/{n}"), n.into(), b"x".to_vec(), None);
+        }
+        let id = |ed: &EditorState, n: &str| ed.docs.iter().find(|d| d.name == n).unwrap().id;
+        assert!(!ed.has_side());
+
+        // Send b.conf to the side: it becomes the focused group's active tab.
+        let b = id(&ed, "b.conf");
+        ed.move_to_other_group(b);
+        assert!(ed.has_side());
+        assert_eq!(ed.focus_group, 1);
+        assert_eq!(ed.docs[ed.active].id, b);
+
+        // New files open where the focus is.
+        ed.open_remote(String::new(), ("PC".into(), String::new()), "/d.md".into(), "d.md".into(), b"x".to_vec(), None);
+        assert_eq!(ed.docs.iter().find(|d| d.name == "d.md").unwrap().group, 1);
+
+        // Focusing the main editor brings back its own active tab.
+        ed.focus_group_tab(0);
+        assert_eq!(ed.focus_group, 0);
+        assert_eq!(ed.docs[ed.active].group, 0);
+
+        // Closing every side tab removes the side editor.
+        for n in ["b.conf", "d.md"] {
+            let i = id(&ed, n);
+            ed.close_doc(i);
+        }
+        ed.normalize_groups();
+        assert!(!ed.has_side());
+        assert_eq!(ed.focus_group, 0);
+
+        // Main editor never stays empty while the side one has tabs: they fold back.
+        let a = id(&ed, "a.log");
+        ed.move_to_other_group(a);
+        for i in ed.docs.iter().filter(|d| d.group == 0).map(|d| d.id).collect::<Vec<_>>() {
+            ed.close_doc(i);
+        }
+        ed.normalize_groups();
+        assert!(ed.docs.iter().all(|d| d.group == 0));
+    }
+
     use super::*;
 
     fn rule() -> EditorRule {

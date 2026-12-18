@@ -2505,6 +2505,24 @@ fn settings_section_body(
                     });
             });
 
+            settings_card(ui, Some("Dock & tab bar"), theme, |ui| {
+                use ams_core::DockMode;
+                const MODES: [DockMode; 4] =
+                    [DockMode::Floating, DockMode::Top, DockMode::Rail, DockMode::Hidden];
+                let cur = MODES.iter().position(|m| *m == settings.dock_mode).unwrap_or(0);
+                if let Some(i) = settings_choice_row(
+                    ui,
+                    "Dock position",
+                    Some("Floating above the status bar, compact in the tab bar, a rail on the left edge, or hidden (use shortcuts / Ctrl+K). Tab bar and rail modes also slim down the tabs and drop the bottom bar."),
+                    &["Floating", "Tab bar", "Left rail", "Hidden"],
+                    cur,
+                    theme,
+                ) {
+                    let m = MODES[i];
+                    manager.update_settings(|s| s.dock_mode = m);
+                }
+            });
+
             settings_card(ui, Some("Files explorer"), theme, |ui| {
                 let cur_density = match settings.explorer_density {
                     ExplorerDensity::Compact => 0,
@@ -2587,9 +2605,9 @@ fn settings_section_body(
                     if let Some(v) = settings_slider_row(
                         ui,
                         "Frost tint",
-                        Some("How strongly the ambient backdrop tints over the frosted blur (lower = clearer glass, higher = deeper smoke)."),
+                        Some("How strongly the ambient backdrop tints over the frosted blur (lower = clearer glass, higher = deeper smoke; 100% = solid)."),
                         settings.backdrop_opacity,
-                        0.20..=0.92,
+                        0.20..=1.0,
                         theme,
                     ) {
                         manager.update_settings(|s| s.backdrop_opacity = v);

@@ -64,6 +64,7 @@ pub const COMMANDS: &[CommandDef] = &[
     cmd("file.open", "Open a local file in the editor", "Editor", "Ctrl+O"),
     cmd("editor.toggle", "Switch editor ↔ terminal", "Editor", "F6"),
     cmd("editor.split", "Terminal and editor side by side", "Editor", "F7"),
+    cmd("editor.side", "Open file to the side / back to the main editor", "Editor", "F9"),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

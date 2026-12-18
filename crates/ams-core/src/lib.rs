@@ -23,7 +23,7 @@ pub use sftp::{CANCELLED_MSG, CancelFlag, Progress, SftpClient, SftpEntry, is_ca
 pub use snippets::{SavedSnippet, SnippetParam, SnippetStore, extract_snippet_params, render_snippet_template};
 pub use storage::{
     AppSettings, AuthMethod, BackdropStyle, CredentialVault, EditorRule, ExplorerDensity, IconPack,
-    SavedProtocol, SavedSession, SessionStore, CursorStyle, IslandSide, LayoutPane, ThemeName,
+    SavedProtocol, SavedSession, SessionStore, CursorStyle, DockMode, IslandSide, LayoutPane, ThemeName,
     WorkspaceEntry, default_editor_rules, export_sessions_json, import_sessions_json,
     import_ssh_config,
 };
