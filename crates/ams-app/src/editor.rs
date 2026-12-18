@@ -1242,10 +1242,30 @@ pub fn render_editor(
     let rect = ui.available_rect_before_wrap();
     ui.allocate_rect(rect, Sense::hover());
     let painter = ui.painter().clone();
-    painter.rect_filled(rect, CornerRadius::same(14), theme.bg_terminal);
+    let radius = CornerRadius::same(16);
+    painter.add(
+        egui::Shadow {
+            offset: [0, 10],
+            blur: 28,
+            spread: 0,
+            color: Color32::from_black_alpha(if theme.is_dark_ui { 165 } else { 52 }),
+        }
+        .as_shape(rect, radius),
+    );
+    painter.rect_filled(rect, radius, theme.bg_terminal);
+    painter.line_segment(
+        [
+            Pos2::new(rect.left() + 18.0, rect.top() + 0.5),
+            Pos2::new(rect.right() - 18.0, rect.top() + 0.5),
+        ],
+        Stroke::new(
+            1.0,
+            Color32::from_white_alpha(if theme.is_dark_ui { 24 } else { 150 }),
+        ),
+    );
     painter.rect_stroke(
         rect,
-        CornerRadius::same(14),
+        radius,
         Stroke::new(1.0, theme.border),
         StrokeKind::Inside,
     );
@@ -2047,11 +2067,18 @@ pub fn render_editor(
         let wrap = rule.word_wrap && doc.content.len() < HIGHLIGHT_LIMIT;
         let big = doc.content.len() > HIGHLIGHT_LIMIT;
         let read_only = doc.read_only;
+        let show_minimap = settings.editor_show_minimap;
         // Huge files get a slim "file map" down the right edge (see below).
-        let map_big = ed.map_big;
-        let map_w = if map_big { BIG_MAP_W.min(body.width() * 0.4) } else { 14.0 };
+        let map_big = show_minimap && ed.map_big;
+        let map_w = if !show_minimap {
+            0.0
+        } else if map_big {
+            BIG_MAP_W.min(body.width() * 0.4)
+        } else {
+            14.0
+        };
         let map_rect = Rect::from_min_max(Pos2::new(body.right() - map_w, body.top()), body.max);
-        let body_ui_rect = if doc.tail_of.is_some() {
+        let body_ui_rect = if doc.tail_of.is_some() && show_minimap {
             Rect::from_min_max(body.min, Pos2::new(body.right() - map_w, body.bottom()))
         } else {
             body
@@ -2156,13 +2183,15 @@ pub fn render_editor(
                     // Current line highlight + status numbers.
                     if let Some(range) = out.cursor_range {
                         let prim = range.primary;
-                        let r = galley.pos_from_cursor(prim).translate(galley_pos.to_vec2());
-                        let clip = ui.clip_rect();
-                        let line_rect = Rect::from_min_max(
-                            Pos2::new(clip.left().max(origin.x + gutter_w), r.top()),
-                            Pos2::new(clip.right(), r.bottom()),
-                        );
-                        ui.painter().rect_filled(line_rect, CornerRadius::ZERO, alpha(theme.fg_primary, 0.035));
+                        if settings.editor_highlight_current_line {
+                            let r = galley.pos_from_cursor(prim).translate(galley_pos.to_vec2());
+                            let clip = ui.clip_rect();
+                            let line_rect = Rect::from_min_max(
+                                Pos2::new(clip.left().max(origin.x + gutter_w), r.top()),
+                                Pos2::new(clip.right(), r.bottom()),
+                            );
+                            ui.painter().rect_filled(line_rect, CornerRadius::ZERO, alpha(theme.fg_primary, 0.035));
+                        }
                         let (ln, col) = match doc.cur_cache {
                             Some((k, i, lc)) if k == content_key && i == prim.index.0 => lc,
                             _ => {
@@ -2270,7 +2299,9 @@ pub fn render_editor(
                 // File map: the whole file as a slim track down the right edge. The lit segment is
                 // the part loaded now, the notch inside it is where you're reading; arrows show
                 // that more lies above/below. Click or drag to jump anywhere.
-                if map_big {
+                if !show_minimap {
+                    // User hid the big-file minimap in Editor settings.
+                } else if map_big {
                     big_map(ui, theme, doc, content_key, map_rect, off, scroll_out.inner_rect.height(), scroll_out.content_size.y, total, actions);
                 } else {
                 let mb = |b: u64| b as f64 / 1048576.0;
@@ -2535,20 +2566,22 @@ pub fn render_editor(
                     .color(theme.fg_primary),
                 )
                 .on_hover_text("This file is too big to open whole, so you see one part of it at a time. You can edit that part and save: only it is rewritten. Scroll past the top/bottom, use the map on the right edge, or Start / Earlier / Later / End to move (save first). Find searches the whole file. Follow at the end to watch it grow.");
-                let chip = ui
-                    .add(
-                        egui::Label::new(
-                            RichText::new(if ed.map_big { " ▥ Map ▸ " } else { " ▥ Map " })
-                                .size(10.5)
-                                .color(if ed.map_big { theme.accent } else { theme.fg_muted })
-                                .background_color(alpha(theme.accent, if ed.map_big { 0.16 } else { 0.07 })),
+                if settings.editor_show_minimap {
+                    let chip = ui
+                        .add(
+                            egui::Label::new(
+                                RichText::new(if ed.map_big { " ▥ Map ▸ " } else { " ▥ Map " })
+                                    .size(10.5)
+                                    .color(if ed.map_big { theme.accent } else { theme.fg_muted })
+                                    .background_color(alpha(theme.accent, if ed.map_big { 0.16 } else { 0.07 })),
+                            )
+                            .sense(Sense::click()),
                         )
-                        .sense(Sense::click()),
-                    )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text("Show a large map of the file: a miniature of the part that is loaded, and black where the rest of the file is. Click or drag it to move around fast.");
-                if chip.clicked() {
-                    map_toggle = true;
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Show a large map of the file: a miniature of the part that is loaded, and black where the rest of the file is. Click or drag it to move around fast.");
+                    if chip.clicked() {
+                        map_toggle = true;
+                    }
                 }
             } else if d.read_only && d.image.is_none() {
                 ui.label(RichText::new("READ-ONLY").size(10.5).color(theme.status_warn));

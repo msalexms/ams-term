@@ -7,9 +7,9 @@
 use egui::{Pos2, Rect, Vec2};
 
 /// Space between columns (and the grab area of the divider that sits in it).
-pub const GAP: f32 = 10.0;
+pub const GAP: f32 = 12.0;
 /// Space between the outermost columns and the window edge.
-pub const EDGE: f32 = 10.0;
+pub const EDGE: f32 = 12.0;
 
 /// One thing in the row: a pane, a collapsing placeholder or a drop slot.
 #[derive(Debug, Clone, Copy)]

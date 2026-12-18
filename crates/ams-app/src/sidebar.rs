@@ -1497,20 +1497,22 @@ fn dialog_shell(
         .fixed_size(Vec2::new(width, 0.0))
         .frame(
             egui::Frame::new()
-                .fill(theme.bg_panel)
+                .fill(theme.bg_surface)
                 .stroke(Stroke::new(1.0, theme.border))
                 .corner_radius(CornerRadius::same(16))
-                .shadow(egui::Shadow { offset: [0, 12], blur: 40, spread: 0, color: Color32::from_black_alpha(150) }),
+                .shadow(egui::Shadow { offset: [0, 16], blur: 42, spread: 0, color: Color32::from_black_alpha(if theme.is_dark_ui { 160 } else { 54 }) }),
         )
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
+            let content_w = (width - 34.0).max(80.0);
             egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
-                ui.set_width(width - 32.0);
+                ui.set_width(content_w);
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
+                        ui.set_max_width((content_w - 32.0).max(80.0));
                         ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.label(RichText::new(title).size(14.0).strong().color(theme.fg_primary));
-                        ui.add(egui::Label::new(RichText::new(subtitle).monospace().size(10.5).color(theme.fg_muted)).truncate());
+                        ui.label(RichText::new(title).size(14.5).strong().color(theme.fg_primary));
+                        ui.add(egui::Label::new(RichText::new(subtitle).monospace().size(11.0).color(theme.fg_muted)).truncate());
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let (r, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
@@ -1525,10 +1527,10 @@ fn dialog_shell(
                     });
                 });
             });
-            let (line, _) = ui.allocate_exact_size(Vec2::new(width, 1.0), Sense::hover());
+            let (line, _) = ui.allocate_exact_size(Vec2::new((width - 2.0).max(40.0), 1.0), Sense::hover());
             ui.painter().rect_filled(line, CornerRadius::ZERO, theme.border);
             egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 14)).show(ui, |ui| {
-                ui.set_width(width - 32.0);
+                ui.set_width(content_w);
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
                 content(ui, Part::Body);
             });
@@ -1538,7 +1540,7 @@ fn dialog_shell(
                 .corner_radius(CornerRadius { nw: 0, ne: 0, sw: 15, se: 15 })
                 .inner_margin(egui::Margin::symmetric(16, 10))
                 .show(ui, |ui| {
-                    ui.set_width(width - 32.0);
+                    ui.set_width(content_w);
                     ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         content(ui, Part::Footer);
@@ -2776,7 +2778,7 @@ fn render_sftp_tab(
                                     // Right-click opens the context menu directly without mutating selection.
                                     if !is_parent {
                                         response.context_menu(|ui| {
-                                            sftp_context_menu(ui, state, entry, &entries, sid, &host_key, &cur_dir, actions);
+                                            sftp_context_menu(ui, state, entry, &entries, sid, &host_key, &cur_dir, theme, actions);
                                         });
                                     }
                                 }
@@ -2824,7 +2826,7 @@ fn render_sftp_tab(
                                     state.sftp.select_mode = false;
                                 }
                                 rest.1.context_menu(|ui| {
-                                    sftp_background_menu(ui, state, &entries, sid, &cur_dir, actions);
+                                    sftp_background_menu(ui, state, &entries, sid, &cur_dir, theme, actions);
                                 });
                             });
                     },
@@ -2955,27 +2957,103 @@ fn format_entry_footer(e: &ams_core::SftpEntry) -> String {
     parts.join("  ·  ")
 }
 
-/// `label | value` rows, each with its own divider and the whole table inside a border.
-fn facts_table(ui: &mut Ui, facts: &[(&'static str, String)], row_h: f32, theme: &AppTheme) {
+/// `label | value` rows inside a rounded table; long values wrap cleanly inside their column.
+fn facts_table(ui: &mut Ui, facts: &[(&'static str, String)], _row_h: f32, theme: &AppTheme) {
+    let table_w = (ui.available_width() - 2.0).max(160.0);
+    let pad_x = 12.0;
+    let label_w = 88.0;
+    let gap = 10.0;
+    let row_inner_w = (table_w - pad_x * 2.0).max(80.0);
+    let val_w = (row_inner_w - label_w - gap).max(80.0);
     egui::Frame::NONE
+        .fill(alpha_c(theme.fg_primary, 6))
         .stroke(Stroke::new(1.0, theme.border))
-        .corner_radius(CornerRadius::same(6))
+        .corner_radius(CornerRadius::same(10))
         .show(ui, |ui| {
+            ui.set_width(table_w);
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             for (i, (k, v)) in facts.iter().enumerate() {
                 if i > 0 {
-                    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-                    ui.painter().rect_filled(r, CornerRadius::ZERO, theme.border);
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(table_w, 1.0), Sense::hover());
+                    ui.painter().rect_filled(r, CornerRadius::ZERO, theme.border.gamma_multiply(0.75));
                 }
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
-                    ui.add_space(8.0);
-                    let (kr, _) = ui.allocate_exact_size(Vec2::new(82.0, row_h), Sense::hover());
-                    ui.painter().text(kr.left_center(), Align2::LEFT_CENTER, *k, FontId::proportional(11.0), theme.fg_muted);
-                    ui.add(egui::Label::new(RichText::new(v).size(11.5).color(theme.fg_primary)).truncate());
-                });
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(pad_x as i8, 7))
+                    .show(ui, |ui| {
+                        ui.set_width(row_inner_w);
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(gap, 0.0);
+                            let (kr, _) = ui.allocate_exact_size(Vec2::new(label_w, 18.0), Sense::hover());
+                            ui.painter().text(
+                                kr.left_center(),
+                                Align2::LEFT_CENTER,
+                                *k,
+                                FontId::proportional(11.5),
+                                theme.fg_muted,
+                            );
+                            ui.vertical(|ui| {
+                                ui.set_width(val_w);
+                                let mut text = RichText::new(v).size(12.0).color(theme.fg_primary);
+                                if matches!(*k, "Path" | "Permissions") {
+                                    text = text.monospace();
+                                }
+                                ui.add(egui::Label::new(text).wrap_mode(egui::TextWrapMode::Wrap));
+                            });
+                        });
+                    });
             }
         });
+}
+
+const SFTP_MENU_W: f32 = 228.0;
+
+fn sftp_menu_item(
+    ui: &mut Ui,
+    label: &str,
+    shortcut: Option<&str>,
+    danger: bool,
+    theme: &AppTheme,
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(SFTP_MENU_W, 28.0), Sense::click());
+    let hovered = resp.hovered();
+    let painter = ui.painter();
+    if hovered {
+        let fill = if danger {
+            theme.status_err.gamma_multiply(0.14)
+        } else {
+            theme.bg_hover
+        };
+        painter.rect_filled(rect, CornerRadius::same(6), fill);
+    }
+    let fg = if danger { theme.status_err } else { theme.fg_primary };
+    painter.text(
+        Pos2::new(rect.left() + 10.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.5),
+        fg,
+    );
+    if let Some(sc) = shortcut {
+        painter.text(
+            Pos2::new(rect.right() - 10.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            sc,
+            FontId::monospace(10.5),
+            theme.fg_muted,
+        );
+    }
+    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
+fn sftp_menu_divider(ui: &mut Ui, theme: &AppTheme) {
+    ui.add_space(3.0);
+    let (r, _) = ui.allocate_exact_size(Vec2::new(SFTP_MENU_W, 1.0), Sense::hover());
+    ui.painter().rect_filled(
+        Rect::from_min_max(Pos2::new(r.left() + 6.0, r.top()), Pos2::new(r.right() - 6.0, r.bottom())),
+        CornerRadius::ZERO,
+        theme.border.gamma_multiply(0.75),
+    );
+    ui.add_space(3.0);
 }
 
 /// `rwxr-xr-x` style permissions with a leading type letter.
@@ -3003,8 +3081,11 @@ fn sftp_context_menu(
     sid: &str,
     host_key: &str,
     cur_dir: &str,
+    theme: &AppTheme,
     actions: &mut Vec<AppAction>,
 ) {
+    ui.set_width(SFTP_MENU_W);
+    ui.set_max_width(SFTP_MENU_W);
     let multi = state.sftp.selected.len() > 1 && state.sftp.selected.contains(&entry.path);
     let picked: Vec<&ams_core::SftpEntry> = if multi {
         entries.iter().filter(|e| state.sftp.selected.contains(&e.path)).collect()
@@ -3014,10 +3095,22 @@ fn sftp_context_menu(
     let op = |op: SftpOp| AppAction::SftpOp { session_id: sid.to_string(), op };
     let pairs = || picked.iter().map(|e| (e.path.clone(), e.is_dir)).collect::<Vec<_>>();
     if multi {
-        ui.label(RichText::new(format!("{} selected", picked.len())).size(11.0).weak());
-        ui.separator();
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(format!("{} items selected", picked.len()))
+                .size(11.0)
+                .strong()
+                .color(theme.fg_muted),
+        );
+        sftp_menu_divider(ui, theme);
     } else {
-        if ui.button(if entry.is_dir { "Open folder" } else { "Open in editor" }).clicked() {
+        if sftp_menu_item(
+            ui,
+            if entry.is_dir { "Open folder" } else { "Open in editor" },
+            Some("Enter"),
+            false,
+            theme,
+        ) {
             actions.push(if entry.is_dir {
                 AppAction::SftpNavigate { session_id: sid.to_string(), path: entry.path.clone() }
             } else {
@@ -3029,37 +3122,40 @@ fn sftp_context_menu(
             });
             ui.close();
         }
-        if !entry.is_dir
-            && ui
-                .button("Open with default app")
-                .on_hover_text("Downloads it, opens it, and uploads it again when you save")
-                .clicked()
-        {
+        if !entry.is_dir && sftp_menu_item(ui, "Open with default app", None, false, theme) {
             actions.push(op(SftpOp::OpenLocal { path: entry.path.clone(), name: entry.name.clone() }));
             ui.close();
         }
-        if entry.is_dir && ui.button("Bookmark this folder").clicked() {
+        if entry.is_dir && sftp_menu_item(ui, "Bookmark folder", None, false, theme) {
             actions.push(AppAction::SftpToggleBookmark { host: host_key.to_string(), path: entry.path.clone() });
             ui.close();
         }
-        ui.separator();
+        sftp_menu_divider(ui, theme);
     }
-    if ui.button(if entry.is_dir && !multi { "Download folder…" } else { "Download…" }).clicked() {
+    if sftp_menu_item(
+        ui,
+        if entry.is_dir && !multi { "Download folder…" } else { "Download…" },
+        None,
+        false,
+        theme,
+    ) {
         actions.push(op(SftpOp::Download {
             items: picked.iter().map(|e| (e.path.clone(), e.name.clone(), e.is_dir)).collect(),
         }));
         ui.close();
     }
-    ui.separator();
-    if ui.button("Cut").clicked() {
+    sftp_menu_divider(ui, theme);
+    if sftp_menu_item(ui, "Cut", Some("Ctrl+X"), false, theme) {
         state.sftp.clipboard = Some((pairs(), true));
         ui.close();
     }
-    if ui.button("Copy").clicked() {
+    if sftp_menu_item(ui, "Copy", Some("Ctrl+C"), false, theme) {
         state.sftp.clipboard = Some((pairs(), false));
         ui.close();
     }
-    if entry.is_dir && !multi && state.sftp.clipboard.is_some() && ui.button("Paste into this folder").clicked() {
+    if entry.is_dir && !multi && state.sftp.clipboard.is_some()
+        && sftp_menu_item(ui, "Paste into folder", Some("Ctrl+V"), false, theme)
+    {
         if let Some((items, cut)) = state.sftp.clipboard.take() {
             let to_dir = entry.path.clone();
             actions.push(op(if cut {
@@ -3070,33 +3166,33 @@ fn sftp_context_menu(
         }
         ui.close();
     }
-    if ui.button("Duplicate").on_hover_text("Make a copy next to it").clicked() {
+    if sftp_menu_item(ui, "Duplicate", None, false, theme) {
         actions.push(op(SftpOp::Copy { items: pairs(), to_dir: cur_dir.to_string() }));
         ui.close();
     }
-    if ui.button(if multi { "Copy paths" } else { "Copy path" }).clicked() {
+    if sftp_menu_item(ui, if multi { "Copy paths" } else { "Copy path" }, None, false, theme) {
         let text = picked.iter().map(|e| e.path.as_str()).collect::<Vec<_>>().join("\n");
         ui.ctx().copy_text(text);
         ui.close();
     }
     if !multi {
-        if ui.button("Rename…").clicked() {
+        if sftp_menu_item(ui, "Rename…", Some("F2"), false, theme) {
             state.sftp.renaming = Some((entry.path.clone(), entry.name.clone()));
             ui.close();
         }
-        if ui.button("Permissions…").clicked() {
+        if sftp_menu_item(ui, "Permissions…", None, false, theme) {
             state.sftp.chmod = Some((entry.clone(), entry.permissions.unwrap_or(0o644) & 0o777, false));
             ui.close();
         }
-        if ui.button("Properties").clicked() {
+        if sftp_menu_item(ui, "Properties", None, false, theme) {
             state.sftp.props = Some(entry.clone());
             ui.close();
         }
     }
-    ui.separator();
+    sftp_menu_divider(ui, theme);
     if !multi {
         let is_sel = state.sftp.selected.contains(&entry.path);
-        if ui.button(if is_sel { "Deselect" } else { "Select" }).clicked() {
+        if sftp_menu_item(ui, if is_sel { "Deselect" } else { "Select" }, None, false, theme) {
             if is_sel {
                 state.sftp.selected.remove(&entry.path);
             } else {
@@ -3106,12 +3202,10 @@ fn sftp_context_menu(
             }
             ui.close();
         }
-        ui.separator();
+        sftp_menu_divider(ui, theme);
     }
-    if ui
-        .button(if multi { format!("Delete {} items…", picked.len()) } else { "Delete".to_string() })
-        .clicked()
-    {
+    let del_label = if multi { format!("Delete {} items…", picked.len()) } else { "Delete".to_string() };
+    if sftp_menu_item(ui, &del_label, Some("Del"), true, theme) {
         if multi {
             state.sftp.pending_delete_many = Some(pairs());
         } else {
@@ -3119,7 +3213,7 @@ fn sftp_context_menu(
         }
         ui.close();
     }
-    if multi && ui.button("Clear selection").clicked() {
+    if multi && sftp_menu_item(ui, "Clear selection", Some("Esc"), false, theme) {
         state.sftp.selected.clear();
         state.sftp.sel_anchor = None;
         state.sftp.select_mode = false;
@@ -3134,19 +3228,22 @@ fn sftp_background_menu(
     entries: &[ams_core::SftpEntry],
     sid: &str,
     cur_dir: &str,
+    theme: &AppTheme,
     actions: &mut Vec<AppAction>,
 ) {
+    ui.set_width(SFTP_MENU_W);
+    ui.set_max_width(SFTP_MENU_W);
     let op = |op: SftpOp| AppAction::SftpOp { session_id: sid.to_string(), op };
-    if ui.button("New folder…").clicked() {
+    if sftp_menu_item(ui, "New folder…", None, false, theme) {
         state.sftp.new_entry = Some((true, String::new()));
         ui.close();
     }
-    if ui.button("New empty file…").clicked() {
+    if sftp_menu_item(ui, "New empty file…", None, false, theme) {
         state.sftp.new_entry = Some((false, String::new()));
         ui.close();
     }
     if let Some((items, cut)) = state.sftp.clipboard.clone()
-        && ui.button(format!("Paste {} item(s) here", items.len())).clicked()
+        && sftp_menu_item(ui, &format!("Paste {} item(s) here", items.len()), Some("Ctrl+V"), false, theme)
     {
         let to_dir = cur_dir.to_string();
         actions.push(op(if cut {
@@ -3157,26 +3254,26 @@ fn sftp_background_menu(
         state.sftp.clipboard = None;
         ui.close();
     }
-    ui.separator();
-    if ui.button("Upload files…").clicked() {
+    sftp_menu_divider(ui, theme);
+    if sftp_menu_item(ui, "Upload files…", None, false, theme) {
         actions.push(op(SftpOp::Upload { remote_dir: cur_dir.to_string(), folder: false }));
         ui.close();
     }
-    if ui.button("Upload folder…").clicked() {
+    if sftp_menu_item(ui, "Upload folder…", None, false, theme) {
         actions.push(op(SftpOp::Upload { remote_dir: cur_dir.to_string(), folder: true }));
         ui.close();
     }
-    ui.separator();
-    if ui.button("Select files").clicked() {
+    sftp_menu_divider(ui, theme);
+    if sftp_menu_item(ui, "Select files", None, false, theme) {
         state.sftp.select_mode = true;
         ui.close();
     }
-    if ui.button("Select all").clicked() {
+    if sftp_menu_item(ui, "Select all", None, false, theme) {
         state.sftp.select_mode = true;
         state.sftp.selected = entries.iter().filter(|e| e.name != "..").map(|e| e.path.clone()).collect();
         ui.close();
     }
-    if ui.button("Refresh").clicked() {
+    if sftp_menu_item(ui, "Refresh", None, false, theme) {
         actions.push(AppAction::SftpRefresh(sid.to_string()));
         ui.close();
     }
@@ -3264,14 +3361,20 @@ fn sftp_dialogs(ctx: &egui::Context, state: &mut SidebarState, sid: &str, theme:
         let mut facts = vec![("Path", entry.path.clone())];
         facts.extend(entry_facts(entry));
         let mut done = false;
-        let dismissed = dialog_shell(ctx, "sftp_props", "Properties", &entry.name, 330.0, theme, |ui, part| match part {
+        let copy_id = egui::Id::NULL.with("sftp_props_copied");
+        let copied_recently = ctx
+            .data(|d| d.get_temp::<f64>(copy_id))
+            .is_some_and(|t| ctx.input(|i| i.time) - t < 1.5);
+        let dismissed = dialog_shell(ctx, "sftp_props", "Properties", &entry.name, 430.0, theme, |ui, part| match part {
             Part::Body => facts_table(ui, &facts, 20.0, theme),
             Part::Footer => {
                 if dlg_button(ui, "Close", true, theme).clicked() {
                     done = true;
                 }
-                if dlg_button(ui, "Copy path", false, theme).clicked() {
+                if dlg_button(ui, if copied_recently { "Copied!" } else { "Copy path" }, false, theme).clicked() {
                     ui.ctx().copy_text(entry.path.clone());
+                    let now = ui.input(|i| i.time);
+                    ui.ctx().data_mut(|d| d.insert_temp(copy_id, now));
                 }
             }
         });
@@ -4112,5 +4215,23 @@ mod dialog_tests {
         let r = ctx.memory(|m| m.area_rect(egui::Id::NULL.with(("sftp_props", "win"))));
         let r = r.unwrap_or_else(|| panic!("no dialog area; layers: {:?}", ctx.memory(|m| m.layer_ids().collect::<Vec<_>>())));
         assert!((r.center().x - 500.0).abs() < 4.0 && (r.center().y - 350.0).abs() < 4.0, "centre was {:?}", r.center());
+    }
+
+    #[test]
+    fn properties_dialog_wraps_long_path_inside_card() {
+        let theme = AppTheme::from_name(ams_core::ThemeName::MonoIce);
+        let ctx = egui::Context::default();
+        let mut st = SidebarState::default();
+        let mut e = entry(false);
+        e.path = "/home/amstech/very-deep/directory/structure/with/long_segments/post_q35-08b-mix4p-eval-run-2026-12-17.log".into();
+        st.sftp.props = Some(e);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1000.0, 700.0));
+        let input = || egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        frame(&ctx, &mut st, &theme, input());
+        frame(&ctx, &mut st, &theme, input());
+        let r = ctx
+            .memory(|m| m.area_rect(egui::Id::NULL.with(("sftp_props", "win"))))
+            .expect("properties dialog rect");
+        assert!(r.width() <= 432.0, "dialog must stay bounded (got width {})", r.width());
     }
 }

@@ -550,6 +550,10 @@ pub struct AppSettings {
     pub editor_font_size: f32,
     #[serde(default = "default_true")]
     pub editor_line_numbers: bool,
+    #[serde(default = "default_true")]
+    pub editor_highlight_current_line: bool,
+    #[serde(default = "default_true")]
+    pub editor_show_minimap: bool,
     #[serde(default = "default_editor_rules")]
     pub editor_rules: Vec<EditorRule>,
     /// Reopen the tabs and local files from the last session at startup.
@@ -558,8 +562,17 @@ pub struct AppSettings {
     /// Gliding cursor with a smooth blink (VS Code style).
     pub cursor_smooth: bool,
     pub sidebar_side: IslandSide,
-    /// Opacity of the big background surfaces (window, islands, terminal); 1.0 = solid.
+    /// Legacy uniform opacity (kept for backward compatibility with older configs).
     pub ui_opacity: f32,
+    /// Opacity of the outer window backdrop, top/bottom rails and gutters between islands (0.2–1.0).
+    #[serde(default = "default_backdrop_opacity")]
+    pub backdrop_opacity: f32,
+    /// Opacity of floating side islands (`Sessions`, `Files`; 0.35–1.0).
+    #[serde(default = "default_panel_opacity")]
+    pub panel_opacity: f32,
+    /// Opacity of terminal and editor cards (0.35–1.0).
+    #[serde(default = "default_terminal_opacity")]
+    pub terminal_opacity: f32,
     /// Blur what's behind the window when the surfaces are see-through (Windows 11).
     pub frosted_glass: bool,
     /// Opacity of the floating dock's background, 0.3–1.0.
@@ -619,6 +632,18 @@ fn default_editor_font_size() -> f32 {
 
 fn default_explorer_font_size() -> f32 {
     12.5
+}
+
+fn default_backdrop_opacity() -> f32 {
+    0.80
+}
+
+fn default_panel_opacity() -> f32 {
+    0.96
+}
+
+fn default_terminal_opacity() -> f32 {
+    1.0
 }
 
 impl AppSettings {
@@ -688,12 +713,17 @@ impl Default for AppSettings {
             appearance_version: 4,
             editor_font_size: default_editor_font_size(),
             editor_line_numbers: true,
+            editor_highlight_current_line: true,
+            editor_show_minimap: true,
             editor_rules: default_editor_rules(),
             restore_tabs: true,
             cursor_style: CursorStyle::Bar,
             cursor_smooth: true,
             sidebar_side: IslandSide::Left,
             ui_opacity: 1.0,
+            backdrop_opacity: default_backdrop_opacity(),
+            panel_opacity: default_panel_opacity(),
+            terminal_opacity: default_terminal_opacity(),
             frosted_glass: true,
             dock_opacity: 0.94,
             dock_pos: None,
@@ -1266,6 +1296,31 @@ host = "10.0.0.1"
         let saved: SavedSession = toml::from_str(saved_toml).unwrap();
         assert!(saved.jump_host.is_none());
         assert!(!saved.agent_forwarding);
+    }
+
+    #[test]
+    fn layered_opacity_and_editor_defaults_survive_legacy_toml() {
+        let legacy = "font_size = 13.0\n";
+        let parsed: AppSettings = toml::from_str(legacy).unwrap();
+        assert!((parsed.backdrop_opacity - 0.80).abs() < f32::EPSILON);
+        assert!((parsed.panel_opacity - 0.96).abs() < f32::EPSILON);
+        assert!((parsed.terminal_opacity - 1.0).abs() < f32::EPSILON);
+        assert!(parsed.editor_highlight_current_line);
+        assert!(parsed.editor_show_minimap);
+
+        let mut custom = AppSettings::default();
+        custom.backdrop_opacity = 0.65;
+        custom.panel_opacity = 0.88;
+        custom.terminal_opacity = 0.95;
+        custom.editor_highlight_current_line = false;
+        custom.editor_show_minimap = false;
+        let encoded = toml::to_string_pretty(&custom).unwrap();
+        let decoded: AppSettings = toml::from_str(&encoded).unwrap();
+        assert!((decoded.backdrop_opacity - 0.65).abs() < f32::EPSILON);
+        assert!((decoded.panel_opacity - 0.88).abs() < f32::EPSILON);
+        assert!((decoded.terminal_opacity - 0.95).abs() < f32::EPSILON);
+        assert!(!decoded.editor_highlight_current_line);
+        assert!(!decoded.editor_show_minimap);
     }
 }
 

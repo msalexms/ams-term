@@ -34,20 +34,34 @@ pub struct AppTheme {
 }
 
 impl AppTheme {
-    /// Makes the big background surfaces (window, islands, terminal) see-through by `opacity`
-    /// (1.0 = solid). Text, borders, modals and the dock are untouched, so only the "glass" fades.
-    pub fn with_surface_opacity(mut self, opacity: f32) -> Self {
-        let a = opacity.clamp(0.2, 1.0);
-        if a < 0.999 {
-            let f = |c: Color32| {
-                Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (c.a() as f32 * a).round() as u8)
-            };
-            self.bg_ribbon = f(self.bg_ribbon);
-            self.bg_rail = f(self.bg_rail);
-            self.bg_panel = f(self.bg_panel);
-            self.bg_terminal = f(self.bg_terminal);
-        }
+    /// Makes the background layers see-through independently (`backdrop` for the window
+    /// rail/gutters, `panel` for floating side islands, `terminal` for terminal & editor cards).
+    /// Text, borders, menus, modals and the dock stay 100% opaque so chrome remains crisp.
+    pub fn with_layered_opacity(mut self, backdrop: f32, panel: f32, terminal: f32) -> Self {
+        let scale = |c: Color32, op: f32| {
+            if op < 0.999 {
+                Color32::from_rgba_unmultiplied(
+                    c.r(),
+                    c.g(),
+                    c.b(),
+                    (c.a() as f32 * op).round() as u8,
+                )
+            } else {
+                c
+            }
+        };
+        self.bg_rail = scale(self.bg_rail, backdrop.clamp(0.20, 1.0));
+        self.bg_panel = scale(self.bg_panel, panel.clamp(0.35, 1.0));
+        self.bg_ribbon = scale(self.bg_ribbon, panel.clamp(0.35, 1.0));
+        self.bg_terminal = scale(self.bg_terminal, terminal.clamp(0.35, 1.0));
         self
+    }
+
+    /// Makes the big background surfaces (window, islands, terminal) see-through uniformly
+    /// (1.0 = solid). Text, borders, modals and the dock are untouched, so only the "glass" fades.
+    #[allow(dead_code)]
+    pub fn with_surface_opacity(self, opacity: f32) -> Self {
+        self.with_layered_opacity(opacity, opacity, opacity)
     }
 
     pub fn from_name(name: ThemeName) -> Self {
@@ -492,10 +506,10 @@ impl AppTheme {
             color: Color32::from_black_alpha(shadow_alpha),
         };
         visuals.popup_shadow = egui::Shadow {
-            offset: [0, 8],
-            blur: 24,
+            offset: [0, 10],
+            blur: 28,
             spread: 0,
-            color: Color32::from_black_alpha(shadow_alpha.saturating_sub(24)),
+            color: Color32::from_black_alpha(shadow_alpha),
         };
 
         visuals.widgets.noninteractive.bg_fill = self.bg_panel;
@@ -531,10 +545,10 @@ impl AppTheme {
         ctx.set_visuals(visuals);
         ctx.all_styles_mut(|style| {
             style.spacing.item_spacing = egui::Vec2::new(8.0, 6.0);
-            style.spacing.button_padding = egui::Vec2::new(10.0, 5.0);
+            style.spacing.button_padding = egui::Vec2::new(10.0, 5.5);
             style.spacing.interact_size.y = 26.0;
             style.spacing.window_margin = egui::Margin::same(16);
-            style.spacing.menu_margin = egui::Margin::same(8);
+            style.spacing.menu_margin = egui::Margin::same(6);
             style.spacing.scroll = egui::style::ScrollStyle::floating();
             style.spacing.scroll.bar_width = 8.0;
             style.text_styles.insert(
@@ -1151,6 +1165,21 @@ mod tests {
             cur = cur.next();
         }
         assert_eq!(cur, ThemeName::MonoIce);
+    }
+
+    #[test]
+    fn layered_opacity_scales_only_intended_layers() {
+        let base = AppTheme::mono_ice();
+        let layered = base.clone().with_layered_opacity(0.75, 0.90, 1.0);
+        assert_eq!(layered.bg_rail.a(), (255.0_f32 * 0.75).round() as u8);
+        assert_eq!(layered.bg_panel.a(), (255.0_f32 * 0.90).round() as u8);
+        assert_eq!(layered.bg_ribbon.a(), (255.0_f32 * 0.90).round() as u8);
+        assert_eq!(layered.bg_terminal.a(), 255);
+        // Modals, hover backgrounds, borders and typography must stay 100% opaque.
+        assert_eq!(layered.bg_surface.a(), 255);
+        assert_eq!(layered.bg_hover.a(), 255);
+        assert_eq!(layered.fg_primary.a(), 255);
+        assert_eq!(layered.border.a(), 255);
     }
 }
 

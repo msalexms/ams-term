@@ -120,18 +120,27 @@ pub fn render_terminal_pane(
         open_url: None,
     };
 
-    // ---- "Screen" island: rounded recessed card -------------------------
+    // ---- "Screen" island: elevated floating card -------------------------
+    let radius = CornerRadius::same(16);
+    ui.painter().add(
+        egui::Shadow {
+            offset: [0, 10],
+            blur: 28,
+            spread: 0,
+            color: Color32::from_black_alpha(if theme.is_dark_ui { 165 } else { 52 }),
+        }
+        .as_shape(rect, radius),
+    );
     let painter = ui.painter_at(rect);
-    let radius = CornerRadius::same(14);
     painter.rect_filled(rect, radius, theme.bg_terminal);
     painter.line_segment(
         [
-            Pos2::new(rect.left() + 14.0, rect.top() + 0.5),
-            Pos2::new(rect.right() - 14.0, rect.top() + 0.5),
+            Pos2::new(rect.left() + 18.0, rect.top() + 0.5),
+            Pos2::new(rect.right() - 18.0, rect.top() + 0.5),
         ],
         Stroke::new(
             1.0,
-            Color32::from_white_alpha(if theme.is_dark_ui { 12 } else { 8 }),
+            Color32::from_white_alpha(if theme.is_dark_ui { 24 } else { 150 }),
         ),
     );
     let border_color = if opts.multi_exec_active {

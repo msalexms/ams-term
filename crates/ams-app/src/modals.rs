@@ -41,6 +41,7 @@ pub struct SettingsModalState {
     /// Command id waiting for its new shortcut to be pressed.
     pub capturing: Option<String>,
     pub shortcut_msg: Option<String>,
+    pub shortcut_filter: String,
     /// Trusted servers shown in the Sessions tab, loaded when it is opened or changed.
     pub known_hosts: Option<Vec<(String, String, String)>>,
     pub update: UpdateUi,
@@ -2142,7 +2143,7 @@ fn filter_palette_items(items: &[PaletteItem], query: &str) -> Vec<PaletteItem> 
     scored.into_iter().map(|(item, _)| item.clone()).collect()
 }
 
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     #[default]
     Appearance,
@@ -2248,6 +2249,7 @@ pub fn render_settings_modal(
     } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         modal.open = false;
         modal.port_buf.clear();
+        modal.shortcut_filter.clear();
         return;
     }
 
@@ -2268,20 +2270,23 @@ pub fn render_settings_modal(
         })
         .inner_margin(egui::Margin::ZERO);
 
-    const WIN_W: f32 = 780.0;
-    const NAV_W: f32 = 196.0;
-    const BODY_H: f32 = 430.0;
+    let avail = ctx.content_rect().size();
+    let win_w = 840.0_f32.min((avail.x - 32.0).max(560.0));
+    let body_h = 500.0_f32.min((avail.y - 160.0).max(320.0));
+    const NAV_W: f32 = 204.0;
 
     egui::Window::new("Settings")
+        .id(egui::Id::NULL.with("ams_settings_win"))
         .title_bar(false)
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-        .fixed_size(Vec2::new(WIN_W, 0.0))
+        .fixed_size(Vec2::new(win_w, 0.0))
         .frame(frame)
         .show(ctx, |ui| {
             let mut close_now = false;
-            ui.set_width(WIN_W);
+            ui.set_width(win_w);
+            ui.set_max_width(win_w);
 
             // Header
             egui::Frame::new()
@@ -2303,10 +2308,11 @@ pub fn render_settings_modal(
                             ui.label(
                                 RichText::new("Settings")
                                     .size(17.0)
+                                    .strong()
                                     .color(current_theme.fg_primary),
                             );
                             ui.label(
-                                RichText::new("Make ams-term yours")
+                                RichText::new("Appearance, behaviour, editor and shortcuts")
                                     .size(11.0)
                                     .color(current_theme.fg_muted),
                             );
@@ -2327,7 +2333,7 @@ pub fn render_settings_modal(
 
                 // ── Section navigation ──
                 let (nav_rect, _) =
-                    ui.allocate_exact_size(Vec2::new(NAV_W, BODY_H), Sense::hover());
+                    ui.allocate_exact_size(Vec2::new(NAV_W, body_h), Sense::hover());
                 ui.painter().rect_filled(
                     nav_rect,
                     CornerRadius::ZERO,
@@ -2353,24 +2359,25 @@ pub fn render_settings_modal(
                         modal.tab = tab;
                     }
                 }
-                let (sep, _) = ui.allocate_exact_size(Vec2::new(1.0, BODY_H), Sense::hover());
+                let (sep, _) = ui.allocate_exact_size(Vec2::new(1.0, body_h), Sense::hover());
                 ui.painter()
                     .rect_filled(sep, 0.0, current_theme.border.gamma_multiply(0.8));
 
                 // ── Section content ──
-                let content_w = WIN_W - NAV_W - 1.0;
+                let content_w = win_w - NAV_W - 1.0;
                 ui.allocate_ui_with_layout(
-                    Vec2::new(content_w, BODY_H),
+                    Vec2::new(content_w, body_h),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         egui::Frame::new()
                             .inner_margin(egui::Margin::symmetric(24, 16))
                             .show(ui, |ui| {
-                                ui.set_width(content_w - 48.0);
+                                ui.set_width((content_w - 48.0).max(200.0));
                                 style_modal_scrollbars(ui, &current_theme);
                                 ui.label(
                                     RichText::new(modal.tab.label())
                                         .size(16.0)
+                                        .strong()
                                         .color(current_theme.fg_primary),
                                 );
                                 ui.label(
@@ -2381,10 +2388,12 @@ pub fn render_settings_modal(
                                 ui.add_space(10.0);
                                 egui::ScrollArea::vertical()
                                     .id_salt(("ams_settings_content", modal.tab as u8))
-                                    .max_height(BODY_H - 32.0 - 48.0)
+                                    .max_width((content_w - 48.0).max(200.0))
+                                    .max_height((body_h - 32.0 - 48.0).max(120.0))
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
-                                        ui.spacing_mut().item_spacing.y = 6.0;
+                                        ui.spacing_mut().item_spacing.y = 4.0;
+                                        ui.set_width((content_w - 64.0).max(180.0));
                                         settings_section_body(
                                             ui,
                                             modal,
@@ -2430,6 +2439,7 @@ pub fn render_settings_modal(
             if close_now {
                 modal.open = false;
                 modal.port_buf.clear();
+                modal.shortcut_filter.clear();
             }
         });
 }
@@ -2445,506 +2455,797 @@ fn settings_section_body(
 ) {
     match modal.tab {
         SettingsTab::Appearance => {
-            let card_w = ((ui.available_width() - 18.0) * 0.5).floor();
-            section_heading(ui, "Theme", theme);
-            let (dark, light) = crate::theme::themes_by_brightness();
-            for (title, group, salt) in [("Dark", dark, "dark"), ("Light", light, "light")] {
-                if group.is_empty() {
-                    continue;
+            settings_card(ui, Some("Theme"), theme, |ui| {
+                let card_w = ((ui.available_width() - 10.0) * 0.5).floor();
+                let (dark, light) = crate::theme::themes_by_brightness();
+                for (title, group, salt) in [("Dark", dark, "dark"), ("Light", light, "light")] {
+                    if group.is_empty() {
+                        continue;
+                    }
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(format!("{title} · {}", group.len()))
+                            .size(10.5)
+                            .color(theme.fg_muted),
+                    );
+                    ui.add_space(4.0);
+                    egui::Grid::new(("ams_settings_theme_grid", salt))
+                        .num_columns(2)
+                        .spacing([10.0, 8.0])
+                        .show(ui, |ui| {
+                            for (i, th) in group.into_iter().enumerate() {
+                                if theme_swatch_card(ui, th, settings.theme == th, card_w, theme).clicked() {
+                                    actions.push(AppAction::SwitchTheme(th));
+                                }
+                                if i % 2 == 1 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                    ui.add_space(6.0);
                 }
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(format!("{title} · {}", group.len()))
-                        .size(10.5)
-                        .color(theme.fg_muted),
-                );
-                ui.add_space(2.0);
-                egui::Grid::new(("ams_settings_theme_grid", salt))
+            });
+
+            settings_card(ui, Some("Icon style"), theme, |ui| {
+                let card_w = ((ui.available_width() - 10.0) * 0.5).floor();
+                egui::Grid::new("ams_settings_icon_pack_grid")
                     .num_columns(2)
                     .spacing([10.0, 8.0])
                     .show(ui, |ui| {
-                        for (i, th) in group.into_iter().enumerate() {
-                            if theme_swatch_card(ui, th, settings.theme == th, card_w, theme).clicked() {
-                                actions.push(AppAction::SwitchTheme(th));
+                        for (i, pack) in IconPack::ALL.into_iter().enumerate() {
+                            if icon_pack_card(ui, pack, settings.icon_pack == pack, card_w, theme, atlas)
+                                .clicked()
+                            {
+                                actions.push(AppAction::SwitchIconPack(pack));
                             }
                             if i % 2 == 1 {
                                 ui.end_row();
                             }
                         }
                     });
-            }
-            ui.add_space(14.0);
-            section_heading(ui, "Icon style", theme);
-            egui::Grid::new("ams_settings_icon_pack_grid")
-                .num_columns(2)
-                .spacing([10.0, 6.0])
-                .show(ui, |ui| {
-                    for (i, pack) in IconPack::ALL.into_iter().enumerate() {
-                        if icon_pack_card(ui, pack, settings.icon_pack == pack, card_w, theme, atlas)
-                            .clicked()
-                        {
-                            actions.push(AppAction::SwitchIconPack(pack));
-                        }
-                        if i % 2 == 1 {
-                            ui.end_row();
-                        }
-                    }
-                });
-            ui.add_space(14.0);
-            section_heading(ui, "Files explorer", theme);
-            let cur_density = match settings.explorer_density {
-                ExplorerDensity::Compact => 0,
-                ExplorerDensity::Comfortable => 1,
-            };
-            if let Some(i) = settings_choice_row(
-                ui,
-                "Row density",
-                Some("Compact (26 px) shows more entries; Comfortable (31 px) adds breathing room."),
-                &["Compact", "Comfortable"],
-                cur_density,
-                theme,
-            ) {
-                let d = if i == 1 {
-                    ExplorerDensity::Comfortable
-                } else {
-                    ExplorerDensity::Compact
+            });
+
+            settings_card(ui, Some("Files explorer"), theme, |ui| {
+                let cur_density = match settings.explorer_density {
+                    ExplorerDensity::Compact => 0,
+                    ExplorerDensity::Comfortable => 1,
                 };
-                actions.push(AppAction::SetExplorerDensity(d));
-            }
-            let d = settings_stepper_row(
-                ui,
-                "Explorer font size",
-                Some("Applies to file & folder names in the Files panel (10.5–16 px)."),
-                &format!("{:.1} px", settings.explorer_font_size),
-                theme,
-            );
-            if d != 0 {
-                actions.push(AppAction::AdjustExplorerFontSize(d as f32 * 0.5));
-            }
-            if let Some(v) = settings_toggle_row(
-                ui,
-                "Monospace filenames",
-                Some("Render file & folder names in the terminal monospace font."),
-                settings.explorer_mono_names,
-                theme,
-            ) {
-                actions.push(AppAction::SetExplorerMonoNames(v));
-            }
-            ui.add_space(14.0);
-            section_heading(ui, "Transparency", theme);
-            if let Some(v) = settings_slider_row(
-                ui,
-                "Interface opacity",
-                Some("Window, panels and terminal background fade; text stays crisp."),
-                settings.ui_opacity,
-                0.3..=1.0,
-                theme,
-            ) {
-                manager.update_settings(|s| s.ui_opacity = v);
-            }
-            if let Some(v) = settings_toggle_row(
-                ui,
-                "Frosted glass",
-                Some("Blur whatever is behind the window (Windows 11)."),
-                settings.frosted_glass,
-                theme,
-            ) {
-                manager.update_settings(|s| s.frosted_glass = v);
-            }
-            if let Some(v) = settings_slider_row(
-                ui,
-                "Dock opacity",
-                Some("Background of the floating dock. Drag it anywhere; double-click it to reset."),
-                settings.dock_opacity,
-                0.3..=1.0,
-                theme,
-            ) {
-                manager.update_settings(|s| s.dock_opacity = v);
-            }
-            ui.add_space(6.0);
+                if let Some(i) = settings_choice_row(
+                    ui,
+                    "Row density",
+                    Some("Compact (26 px) fits more items; Comfortable (31 px) adds breathing room."),
+                    &["Compact", "Comfortable"],
+                    cur_density,
+                    theme,
+                ) {
+                    let d = if i == 1 {
+                        ExplorerDensity::Comfortable
+                    } else {
+                        ExplorerDensity::Compact
+                    };
+                    actions.push(AppAction::SetExplorerDensity(d));
+                }
+                card_divider(ui, theme);
+                let d = settings_stepper_row(
+                    ui,
+                    "Explorer font size",
+                    Some("Applies to file & folder names in the Files panel (10.5–16 px)."),
+                    &format!("{:.1} px", settings.explorer_font_size),
+                    theme,
+                );
+                if d != 0 {
+                    actions.push(AppAction::AdjustExplorerFontSize(d as f32 * 0.5));
+                }
+                card_divider(ui, theme);
+                if let Some(v) = settings_toggle_row(
+                    ui,
+                    "Monospace filenames",
+                    Some("Render file & folder names using the terminal monospace font."),
+                    settings.explorer_mono_names,
+                    theme,
+                ) {
+                    actions.push(AppAction::SetExplorerMonoNames(v));
+                }
+            });
+
+            settings_card(ui, Some("Transparency & floating glass"), theme, |ui| {
+                const PRESETS: [(f32, f32, f32); 4] = [
+                    (1.00, 1.00, 1.00),
+                    (0.80, 0.96, 1.00),
+                    (0.70, 0.88, 1.00),
+                    (0.65, 0.82, 0.88),
+                ];
+                let approx = |a: f32, b: f32| (a - b).abs() < 0.025;
+                let cur_preset = PRESETS
+                    .iter()
+                    .position(|&(b, p, t)| {
+                        approx(settings.backdrop_opacity, b)
+                            && approx(settings.panel_opacity, p)
+                            && approx(settings.terminal_opacity, t)
+                    })
+                    .unwrap_or(usize::MAX);
+                if let Some(i) = settings_choice_row(
+                    ui,
+                    "Glass preset",
+                    Some("Keep text, menus and modals 100% solid while only window layers turn translucent."),
+                    &["Solid", "Floating", "Frosted", "Glass"],
+                    cur_preset,
+                    theme,
+                ) {
+                    let (b, p, t) = PRESETS[i];
+                    manager.update_settings(|s| {
+                        s.backdrop_opacity = b;
+                        s.panel_opacity = p;
+                        s.terminal_opacity = t;
+                    });
+                }
+                card_divider(ui, theme);
+                if let Some(v) = settings_slider_row(
+                    ui,
+                    "Window & gutters",
+                    Some("Outer frame, top/bottom rails and gaps behind the floating islands."),
+                    settings.backdrop_opacity,
+                    0.20..=1.0,
+                    theme,
+                ) {
+                    manager.update_settings(|s| s.backdrop_opacity = v);
+                }
+                card_divider(ui, theme);
+                if let Some(v) = settings_slider_row(
+                    ui,
+                    "Floating islands",
+                    Some("Sessions & Files side island surfaces."),
+                    settings.panel_opacity,
+                    0.35..=1.0,
+                    theme,
+                ) {
+                    manager.update_settings(|s| s.panel_opacity = v);
+                }
+                card_divider(ui, theme);
+                if let Some(v) = settings_slider_row(
+                    ui,
+                    "Terminal & editor",
+                    Some("Background opacity of terminal panes and editor cards."),
+                    settings.terminal_opacity,
+                    0.35..=1.0,
+                    theme,
+                ) {
+                    manager.update_settings(|s| s.terminal_opacity = v);
+                }
+                card_divider(ui, theme);
+                if let Some(v) = settings_slider_row(
+                    ui,
+                    "Dock opacity",
+                    Some("Floating dock background. Drag anywhere; double-click to reset position."),
+                    settings.dock_opacity,
+                    0.30..=1.0,
+                    theme,
+                ) {
+                    manager.update_settings(|s| s.dock_opacity = v);
+                }
+                card_divider(ui, theme);
+                if let Some(v) = settings_toggle_row(
+                    ui,
+                    "Frosted glass blur",
+                    Some("Blur whatever sits behind translucent window areas (Windows 11)."),
+                    settings.frosted_glass,
+                    theme,
+                ) {
+                    manager.update_settings(|s| s.frosted_glass = v);
+                }
+            });
         }
         SettingsTab::Terminal => {
-            section_heading(ui, "Cursor", theme);
-            cursor_preview(ui, settings.cursor_style, settings.cursor_smooth, theme);
-            ui.add_space(6.0);
-            let cur = match settings.cursor_style {
-                ams_core::CursorStyle::Bar => 0,
-                ams_core::CursorStyle::Block => 1,
-                ams_core::CursorStyle::Underline => 2,
-            };
-            if let Some(i) = settings_choice_row(
-                ui,
-                "Cursor shape",
-                Some("Programs like vim can still switch it while they run."),
-                &["Bar", "Block", "Underline"],
-                cur,
-                theme,
-            ) {
-                manager.update_settings(|s| {
-                    s.cursor_style = [
-                        ams_core::CursorStyle::Bar,
-                        ams_core::CursorStyle::Block,
-                        ams_core::CursorStyle::Underline,
-                    ][i]
-                });
-            }
-            if let Some(v) = settings_toggle_row(
-                ui,
-                "Smooth cursor",
-                Some("Glides as you type and blinks by shrinking in from its ends."),
-                settings.cursor_smooth,
-                theme,
-            ) {
-                manager.update_settings(|s| s.cursor_smooth = v);
-            }
-            ui.add_space(10.0);
-            section_heading(ui, "Text", theme);
-            let d = settings_stepper_row(
-                ui,
-                "Font size",
-                Some("Also: Ctrl + mouse wheel, or Ctrl + / Ctrl −. Ctrl 0 resets."),
-                &format!("{:.0} pt", settings.font_size),
-                theme,
-            );
-            if d != 0 {
-                actions.push(AppAction::AdjustFontSize(d as f32));
-            }
-            let idx = SCROLLBACK_STEPS
-                .iter()
-                .position(|v| *v >= settings.scrollback_lines)
-                .unwrap_or(SCROLLBACK_STEPS.len() - 1);
-            let d = settings_stepper_row(
-                ui,
-                "Scrollback",
-                Some("Lines kept per terminal. Applies to new sessions."),
-                &format!("{} lines", group_thousands(settings.scrollback_lines)),
-                theme,
-            );
-            if d != 0 {
-                let next = (idx as i32 + d).clamp(0, SCROLLBACK_STEPS.len() as i32 - 1) as usize;
-                let v = SCROLLBACK_STEPS[next];
-                manager.update_settings(|s| s.scrollback_lines = v);
-            }
+            settings_card(ui, Some("Cursor"), theme, |ui| {
+                cursor_preview(ui, settings.cursor_style, settings.cursor_smooth, theme);
+                ui.add_space(6.0);
+                let cur = match settings.cursor_style {
+                    ams_core::CursorStyle::Bar => 0,
+                    ams_core::CursorStyle::Block => 1,
+                    ams_core::CursorStyle::Underline => 2,
+                };
+                if let Some(i) = settings_choice_row(
+                    ui,
+                    "Cursor shape",
+                    Some("Programs like vim can still override it while running."),
+                    &["Bar", "Block", "Underline"],
+                    cur,
+                    theme,
+                ) {
+                    manager.update_settings(|s| {
+                        s.cursor_style = [
+                            ams_core::CursorStyle::Bar,
+                            ams_core::CursorStyle::Block,
+                            ams_core::CursorStyle::Underline,
+                        ][i]
+                    });
+                }
+                card_divider(ui, theme);
+                if let Some(v) = settings_toggle_row(
+                    ui,
+                    "Smooth cursor",
+                    Some("Glides as you type and blinks smoothly."),
+                    settings.cursor_smooth,
+                    theme,
+                ) {
+                    manager.update_settings(|s| s.cursor_smooth = v);
+                }
+            });
 
-            ui.add_space(10.0);
-            section_heading(ui, "Mouse & clipboard", theme);
-            if let Some(v) = settings_toggle_row(
-                ui,
-                "Right-click pastes clipboard",
-                Some("Hold Shift while right-clicking for the context menu."),
-                settings.right_click_paste,
-                theme,
-            ) {
-                manager.update_settings(|s| s.right_click_paste = v);
-            }
-            if let Some(v) = settings_toggle_row(
-                ui,
-                "Copy on selection",
-                Some("Automatically copy highlighted terminal text."),
-                settings.copy_on_select,
-                theme,
-            ) {
-                manager.update_settings(|s| s.copy_on_select = v);
-            }
+            settings_card(ui, Some("Text & scrollback"), theme, |ui| {
+                let d = settings_stepper_row(
+                    ui,
+                    "Font size",
+                    Some("Also: Ctrl + mouse wheel, or Ctrl + / Ctrl −. Ctrl 0 resets."),
+                    &format!("{:.0} pt", settings.font_size),
+                    theme,
+                );
+                if d != 0 {
+                    actions.push(AppAction::AdjustFontSize(d as f32));
+                }
+                card_divider(ui, theme);
+                let idx = SCROLLBACK_STEPS
+                    .iter()
+                    .position(|v| *v >= settings.scrollback_lines)
+                    .unwrap_or(SCROLLBACK_STEPS.len() - 1);
+                let d = settings_stepper_row(
+                    ui,
+                    "Scrollback",
+                    Some("Lines retained per terminal. Applies to new sessions."),
+                    &format!("{} lines", group_thousands(settings.scrollback_lines)),
+                    theme,
+                );
+                if d != 0 {
+                    let next = (idx as i32 + d).clamp(0, SCROLLBACK_STEPS.len() as i32 - 1) as usize;
+                    let v = SCROLLBACK_STEPS[next];
+                    manager.update_settings(|s| s.scrollback_lines = v);
+                }
+            });
 
-            ui.add_space(10.0);
-            section_heading(ui, "Startup", theme);
-            if let Some(v) = settings_toggle_row(
-                ui,
-                "Restore tabs on startup",
-                Some("Reopen the terminals, saved SSH sessions and local files from last time."),
-                settings.restore_tabs,
-                theme,
-            ) {
-                manager.update_settings(|s| s.restore_tabs = v);
-            }
+            settings_card(ui, Some("Mouse & clipboard"), theme, |ui| {
+                if let Some(v) = settings_toggle_row(
+                    ui,
+                    "Right-click pastes clipboard",
+                    Some("Hold Shift while right-clicking for the context menu."),
+                    settings.right_click_paste,
+                    theme,
+                ) {
+                    manager.update_settings(|s| s.right_click_paste = v);
+                }
+                card_divider(ui, theme);
+                if let Some(v) = settings_toggle_row(
+                    ui,
+                    "Copy on selection",
+                    Some("Automatically copy highlighted terminal text."),
+                    settings.copy_on_select,
+                    theme,
+                ) {
+                    manager.update_settings(|s| s.copy_on_select = v);
+                }
+            });
 
-            ui.add_space(10.0);
-            section_heading(ui, "Background", theme);
-            if let Some(v) = settings_toggle_row(
-                ui,
-                "Tell me when a long command finishes",
-                Some("If a command that ran 10 seconds or more ends while you are in another tab or window, the taskbar flashes and a note appears."),
-                settings.notify_long_commands,
-                theme,
-            ) {
-                manager.update_settings(|s| s.notify_long_commands = v);
-            }
-            if let Some(v) = settings_toggle_row(
-                ui,
-                "Reconnect dropped SSH sessions",
-                Some("If the connection is lost, try again a few times on its own. Typing exit never reconnects."),
-                settings.auto_reconnect,
-                theme,
-            ) {
-                manager.update_settings(|s| s.auto_reconnect = v);
-            }
+            settings_card(ui, Some("Startup & background"), theme, |ui| {
+                if let Some(v) = settings_toggle_row(
+                    ui,
+                    "Restore tabs on startup",
+                    Some("Reopen terminals, saved SSH sessions and local files from last time."),
+                    settings.restore_tabs,
+                    theme,
+                ) {
+                    manager.update_settings(|s| s.restore_tabs = v);
+                }
+                card_divider(ui, theme);
+                if let Some(v) = settings_toggle_row(
+                    ui,
+                    "Tell me when a long command finishes",
+                    Some("If a command running 10s+ ends while you are elsewhere, the taskbar flashes and a notice appears."),
+                    settings.notify_long_commands,
+                    theme,
+                ) {
+                    manager.update_settings(|s| s.notify_long_commands = v);
+                }
+                card_divider(ui, theme);
+                if let Some(v) = settings_toggle_row(
+                    ui,
+                    "Reconnect dropped SSH sessions",
+                    Some("Retry automatically if connection drops. Typing exit never reconnects."),
+                    settings.auto_reconnect,
+                    theme,
+                ) {
+                    manager.update_settings(|s| s.auto_reconnect = v);
+                }
+            });
 
-            ui.add_space(10.0);
-            section_heading(ui, "SSH files & telemetry", theme);
-            if let Some(v) = settings_toggle_row(
-                ui,
-                "SFTP follows terminal folder",
-                Some("Keep the remote file browser in sync with the shell's directory."),
-                settings.sftp_follow_terminal,
-                theme,
-            ) {
-                actions.push(AppAction::SetSftpFollowTerminal(v));
-            }
-            if let Some(v) = settings_toggle_row(
-                ui,
-                "Live SSH server telemetry",
-                Some("Poll CPU, RAM, Disk and Uptime in the status bar every 5 s (Linux hosts)."),
-                settings.ssh_telemetry,
-                theme,
-            ) {
-                actions.push(AppAction::SetSshTelemetry(v));
-            }
+            settings_card(ui, Some("SSH files & telemetry"), theme, |ui| {
+                if let Some(v) = settings_toggle_row(
+                    ui,
+                    "SFTP follows terminal folder",
+                    Some("Keep the remote file browser synced with the active shell directory."),
+                    settings.sftp_follow_terminal,
+                    theme,
+                ) {
+                    actions.push(AppAction::SetSftpFollowTerminal(v));
+                }
+                card_divider(ui, theme);
+                if let Some(v) = settings_toggle_row(
+                    ui,
+                    "Live SSH server telemetry",
+                    Some("Poll CPU, RAM, Disk and Uptime in the status bar every 5 s (Linux hosts)."),
+                    settings.ssh_telemetry,
+                    theme,
+                ) {
+                    actions.push(AppAction::SetSshTelemetry(v));
+                }
+            });
         }
         SettingsTab::Editor => {
-            section_heading(ui, "Display", theme);
-            let d = settings_stepper_row(
-                ui,
-                "Font size",
-                Some("Also: Ctrl + mouse wheel while the editor is focused."),
-                &format!("{:.0} pt", settings.editor_font_size),
-                theme,
-            );
-            if d != 0 {
-                actions.push(AppAction::AdjustEditorFontSize(d as f32));
-            }
-            if let Some(v) = settings_toggle_row(
-                ui,
-                "Line numbers",
-                Some("Show the line number gutter."),
-                settings.editor_line_numbers,
-                theme,
-            ) {
-                manager.update_settings(|s| s.editor_line_numbers = v);
-            }
-            ui.add_space(10.0);
-            section_heading(ui, "Per-file rules", theme);
-            ui.label(
-                RichText::new(
-                    "Indentation, syntax and save behaviour are remembered per file type. \
-                     Change them from the status bar at the bottom of the editor.",
-                )
-                .size(11.5)
-                .color(theme.fg_muted),
-            );
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(
-                    "Unrecognised files are coloured by their content (or a generic \
-                     highlighter), so nothing is left plain by accident.",
-                )
-                .size(11.5)
-                .color(theme.fg_muted),
-            );
+            let base_rule = settings.editor_rule_for("");
+            let update_default_rule = |mut f: Box<dyn FnMut(&mut ams_core::EditorRule)>| {
+                manager.update_settings(|s| {
+                    if let Some(pos) = s.editor_rules.iter().position(|r| r.ext == "*") {
+                        f(&mut s.editor_rules[pos]);
+                    } else {
+                        let mut r = ams_core::EditorRule::default();
+                        f(&mut r);
+                        s.editor_rules.push(r);
+                    }
+                });
+            };
+
+            settings_card(ui, Some("Display"), theme, |ui| {
+                let d = settings_stepper_row(
+                    ui,
+                    "Font size",
+                    Some("Also: Ctrl + mouse wheel or Ctrl + / − while the editor is focused."),
+                    &format!("{:.0} pt", settings.editor_font_size),
+                    theme,
+                );
+                if d != 0 {
+                    actions.push(AppAction::AdjustEditorFontSize(d as f32));
+                }
+                card_divider(ui, theme);
+                if let Some(v) = settings_toggle_row(
+                    ui,
+                    "Line numbers",
+                    Some("Show the line number gutter along the left edge."),
+                    settings.editor_line_numbers,
+                    theme,
+                ) {
+                    manager.update_settings(|s| s.editor_line_numbers = v);
+                }
+                card_divider(ui, theme);
+                if let Some(v) = settings_toggle_row(
+                    ui,
+                    "Highlight current line",
+                    Some("Subtly tint the active line where the cursor sits."),
+                    settings.editor_highlight_current_line,
+                    theme,
+                ) {
+                    manager.update_settings(|s| s.editor_highlight_current_line = v);
+                }
+                card_divider(ui, theme);
+                if let Some(v) = settings_toggle_row(
+                    ui,
+                    "Big-file minimap",
+                    Some("Show the quick-jump file overview strip on large windowed files."),
+                    settings.editor_show_minimap,
+                    theme,
+                ) {
+                    manager.update_settings(|s| s.editor_show_minimap = v);
+                }
+                card_divider(ui, theme);
+                if let Some(v) = settings_toggle_row(
+                    ui,
+                    "Word wrap by default",
+                    Some("Wrap long lines for generic files (overridable per extension in the status bar)."),
+                    base_rule.word_wrap,
+                    theme,
+                ) {
+                    update_default_rule(Box::new(move |r| r.word_wrap = v));
+                }
+            });
+
+            settings_card(ui, Some("Indentation & saving (default rule)"), theme, |ui| {
+                if let Some(i) = settings_choice_row(
+                    ui,
+                    "Indent style",
+                    Some("Whether Tab inserts spaces or literal tab characters by default."),
+                    &["Spaces", "Tabs"],
+                    if base_rule.use_spaces { 0 } else { 1 },
+                    theme,
+                ) {
+                    let spaces = i == 0;
+                    update_default_rule(Box::new(move |r| r.use_spaces = spaces));
+                }
+                card_divider(ui, theme);
+                let width_idx = match base_rule.tab_width {
+                    2 => 0,
+                    8 => 2,
+                    _ => 1,
+                };
+                if let Some(i) = settings_choice_row(
+                    ui,
+                    "Tab width",
+                    Some("Default columns per indentation level."),
+                    &["2", "4", "8"],
+                    width_idx,
+                    theme,
+                ) {
+                    let w = [2u8, 4, 8][i];
+                    update_default_rule(Box::new(move |r| r.tab_width = w));
+                }
+                card_divider(ui, theme);
+                if let Some(v) = settings_toggle_row(
+                    ui,
+                    "Auto-indent on Enter",
+                    Some("Preserve leading whitespace and open blocks automatically."),
+                    base_rule.auto_indent,
+                    theme,
+                ) {
+                    update_default_rule(Box::new(move |r| r.auto_indent = v));
+                }
+                card_divider(ui, theme);
+                if let Some(v) = settings_toggle_row(
+                    ui,
+                    "Trim trailing whitespace",
+                    Some("Strip trailing spaces at line ends whenever saving files."),
+                    base_rule.trim_trailing_ws,
+                    theme,
+                ) {
+                    update_default_rule(Box::new(move |r| r.trim_trailing_ws = v));
+                }
+                card_divider(ui, theme);
+                if let Some(v) = settings_toggle_row(
+                    ui,
+                    "Ensure final newline on save",
+                    Some("Keep a single trailing newline at EOF for clean diffs and configs."),
+                    base_rule.final_newline,
+                    theme,
+                ) {
+                    update_default_rule(Box::new(move |r| r.final_newline = v));
+                }
+            });
+
+            settings_card(ui, Some("Per-file language rules"), theme, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Language-specific indentation, wrap and save rules live in the status bar \
+                             at the bottom of the editor whenever a file of that type is open.",
+                        )
+                        .size(11.5)
+                        .color(theme.fg_muted),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+                );
+                ui.add_space(6.0);
+                let chip_font = FontId::monospace(10.5);
+                let max_row_w = ui.available_width().max(160.0);
+                let chips: Vec<(String, f32)> = settings
+                    .editor_rules
+                    .iter()
+                    .map(|r| {
+                        let label = if r.ext == "*" {
+                            "* (default)".to_string()
+                        } else {
+                            format!(".{}", r.ext)
+                        };
+                        let tw = ui
+                            .painter()
+                            .layout_no_wrap(label.clone(), chip_font.clone(), theme.fg_muted)
+                            .size()
+                            .x;
+                        (label, (tw + 14.0).ceil())
+                    })
+                    .collect();
+                let mut rows: Vec<Vec<(String, f32)>> = Vec::new();
+                let mut cur_row: Vec<(String, f32)> = Vec::new();
+                let mut cur_w = 0.0_f32;
+                for (label, cw) in chips {
+                    let needed = if cur_row.is_empty() { cw } else { cw + 5.0 };
+                    if !cur_row.is_empty() && cur_w + needed > max_row_w {
+                        rows.push(std::mem::take(&mut cur_row));
+                        cur_w = 0.0;
+                    }
+                    cur_w += if cur_row.is_empty() { cw } else { cw + 5.0 };
+                    cur_row.push((label, cw));
+                }
+                if !cur_row.is_empty() {
+                    rows.push(cur_row);
+                }
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                    for row in rows {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            for (label, cw) in row {
+                                let (r, _) = ui.allocate_exact_size(Vec2::new(cw, 22.0), Sense::hover());
+                                let p = ui.painter();
+                                p.rect_filled(r, CornerRadius::same(6), theme.bg_rail);
+                                p.rect_stroke(r, CornerRadius::same(6), Stroke::new(1.0, theme.border), StrokeKind::Inside);
+                                p.text(r.center(), Align2::CENTER_CENTER, &label, chip_font.clone(), theme.fg_muted);
+                            }
+                        });
+                    }
+                });
+                card_divider(ui, theme);
+                if settings_action_row(
+                    ui,
+                    "Restore default rules",
+                    Some("Reset all file extension indentation, wrap and whitespace rules to factory defaults."),
+                    "Reset rules",
+                    theme,
+                ) {
+                    manager.update_settings(|s| s.editor_rules = ams_core::storage::default_editor_rules());
+                }
+            });
         }
         SettingsTab::Shortcuts => shortcuts_body(ui, modal, settings, manager, theme),
         SettingsTab::Sessions => {
-            section_heading(ui, "Export", theme);
-            ui.label(
-                RichText::new("Save all your saved sessions (hosts, folders, options) to a .json file to back them up or move them to another computer. Passwords are never written to the file.")
-                    .size(12.0)
-                    .color(theme.fg_muted),
-            );
-            ui.add_space(6.0);
-            if ui.button("Export sessions to a file…").clicked() {
-                actions.push(AppAction::ExportSessionsFile);
-            }
-            ui.add_space(14.0);
-            section_heading(ui, "Import", theme);
-            ui.label(
-                RichText::new("Add sessions from a file exported before. They are added next to the ones you have; nothing is overwritten.")
-                    .size(12.0)
-                    .color(theme.fg_muted),
-            );
-            ui.add_space(6.0);
-            if ui.button("Import sessions from a file…").clicked() {
-                actions.push(AppAction::ImportSessionsFile);
-            }
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new("Already use OpenSSH? Bring in the hosts from your ~/.ssh/config.")
-                    .size(12.0)
-                    .color(theme.fg_muted),
-            );
-            ui.add_space(6.0);
-            if ui.button("Import from ~/.ssh/config").clicked() {
-                actions.push(AppAction::ImportSshConfig);
-            }
+            settings_card(ui, Some("Backup & import"), theme, |ui| {
+                if settings_action_row(
+                    ui,
+                    "Export saved sessions",
+                    Some("Save hosts, folders and options to a portable .json file. Passwords are never exported."),
+                    "Export…",
+                    theme,
+                ) {
+                    actions.push(AppAction::ExportSessionsFile);
+                }
+                card_divider(ui, theme);
+                if settings_action_row(
+                    ui,
+                    "Import sessions from file",
+                    Some("Merge hosts from a previously exported .json file without overwriting existing ones."),
+                    "Import…",
+                    theme,
+                ) {
+                    actions.push(AppAction::ImportSessionsFile);
+                }
+                card_divider(ui, theme);
+                if settings_action_row(
+                    ui,
+                    "Import from ~/.ssh/config",
+                    Some("Bring in Host aliases, usernames, ports and key paths from your OpenSSH config."),
+                    "Import SSH",
+                    theme,
+                ) {
+                    actions.push(AppAction::ImportSshConfig);
+                }
+            });
 
-            ui.add_space(14.0);
-            section_heading(ui, "Trusted servers", theme);
-            ui.label(
-                RichText::new("The first time you connect to a server its key is remembered, and a different key later is refused (it could be someone in the middle). If a server really changed its key, forget it here and connect again.")
-                    .size(12.0)
-                    .color(theme.fg_muted),
-            );
-            ui.add_space(6.0);
-            let hosts = modal
-                .known_hosts
-                .get_or_insert_with(|| ams_ssh::KnownHostsStore::load_default().list())
-                .clone();
-            if hosts.is_empty() {
-                ui.label(RichText::new("No servers remembered yet.").size(12.0).color(theme.fg_muted));
-            }
-            for (id, algo, fp) in hosts {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&id).size(12.5).color(theme.fg_primary));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Forget").on_hover_text("Trust the next key this server shows").clicked() {
-                            actions.push(AppAction::ForgetKnownHost(id.clone()));
-                            modal.known_hosts = None;
-                        }
-                        if ui.small_button("Copy fingerprint").clicked() {
-                            ui.ctx().copy_text(fp.clone());
-                        }
+            settings_card(ui, Some("Trusted servers"), theme, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "The first time you connect to a server its key is saved; a different key later triggers a security warning.",
+                        )
+                        .size(11.5)
+                        .color(theme.fg_muted),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+                );
+                ui.add_space(6.0);
+                let hosts = modal
+                    .known_hosts
+                    .get_or_insert_with(|| ams_ssh::KnownHostsStore::load_default().list())
+                    .clone();
+                if hosts.is_empty() {
+                    ui.label(RichText::new("No servers remembered yet.").size(12.0).color(theme.fg_muted));
+                }
+                for (idx, (id, algo, fp)) in hosts.into_iter().enumerate() {
+                    if idx > 0 {
+                        card_divider(ui, theme);
+                    }
+                    ui.horizontal(|ui| {
+                        let row_w = ui.available_width();
+                        let text_w = (row_w - 190.0).max(120.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(text_w, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_max_width(text_w);
+                                ui.label(RichText::new(&id).size(12.5).color(theme.fg_primary));
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("{algo}  {fp}"))
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(theme.fg_muted),
+                                    )
+                                    .truncate(),
+                                );
+                            },
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if mini_button(ui, "Forget", 64.0, false, theme)
+                                .on_hover_text("Remove saved fingerprint so you can re-verify next connect")
+                                .clicked()
+                            {
+                                actions.push(AppAction::ForgetKnownHost(id.clone()));
+                                modal.known_hosts = None;
+                            }
+                            if mini_button(ui, "Copy", 56.0, false, theme)
+                                .on_hover_text("Copy SHA-256 fingerprint")
+                                .clicked()
+                            {
+                                ui.ctx().copy_text(fp);
+                            }
+                        });
                     });
-                });
-                ui.label(RichText::new(format!("{algo}  {fp}")).monospace().size(10.5).color(theme.fg_muted));
-                ui.add_space(4.0);
-            }
+                }
+            });
         }
         SettingsTab::About => {
-            section_heading(ui, "AMS Term", theme);
-            ui.label(
-                RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
-                    .size(12.5)
-                    .color(theme.fg_primary),
-            );
-            ui.add_space(8.0);
-            section_heading(ui, "Updates", theme);
-            if let Some(v) = settings_toggle_row(
-                ui,
-                "Check for updates when starting",
-                Some("Only asks GitHub's public releases page; nothing about you is sent."),
-                settings.check_updates,
-                theme,
-            ) {
-                manager.update_settings(|s| s.check_updates = v);
-            }
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            settings_card(ui, Some("AMS Term"), theme, |ui| {
+                settings_row_layout(
+                    ui,
+                    "Installed version",
+                    Some("Built with Rust & egui for fast native terminal and SFTP workflows."),
+                    90.0,
+                    theme,
+                    |ui| {
+                        ui.label(
+                            RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                .monospace()
+                                .size(12.5)
+                                .strong()
+                                .color(theme.accent),
+                        );
+                    },
+                );
+                card_divider(ui, theme);
+                if let Some(v) = settings_toggle_row(
+                    ui,
+                    "Check for updates on startup",
+                    Some("Queries GitHub public releases only; no telemetry leaves your machine."),
+                    settings.check_updates,
+                    theme,
+                ) {
+                    manager.update_settings(|s| s.check_updates = v);
+                }
+                card_divider(ui, theme);
                 let checking = matches!(modal.update, UpdateUi::Checking);
-                if ui.add_enabled(!checking, egui::Button::new("Check now")).clicked() {
-                    modal.update = UpdateUi::Checking;
-                    actions.push(AppAction::CheckForUpdates);
-                }
-                match &modal.update {
-                    UpdateUi::Unknown => {}
-                    UpdateUi::Checking => {
-                        ui.label(RichText::new("Checking…").size(12.0).color(theme.fg_muted));
-                    }
-                    UpdateUi::UpToDate => {
-                        ui.label(RichText::new("You have the latest version.").size(12.0).color(theme.fg_muted));
-                    }
-                    UpdateUi::Failed(e) => {
-                        ui.label(RichText::new(format!("Couldn't check: {e}")).size(12.0).color(theme.status_err));
-                    }
-                    UpdateUi::Available(r) => {
-                        ui.label(RichText::new(format!("Version {} is available.", r.version)).size(12.0).color(theme.accent));
-                        let url = r.download_url.clone().unwrap_or_else(|| r.page_url.clone());
-                        if ui.button("Download").clicked() {
-                            actions.push(AppAction::OpenUrl(url));
-                        }
-                        if ui.button("Release notes").clicked() {
-                            actions.push(AppAction::OpenUrl(r.page_url.clone()));
-                        }
-                    }
-                }
-            });
-            ui.add_space(12.0);
-            section_heading(ui, "Help", theme);
-            ui.horizontal(|ui| {
-                if ui.button("Show the welcome guide").clicked() {
-                    actions.push(AppAction::OpenGuide(crate::welcome::GuideKind::Welcome));
-                }
-                if ui.button("What's new").clicked() {
-                    actions.push(AppAction::OpenGuide(crate::welcome::GuideKind::WhatsNew));
-                }
-            });
-            ui.add_space(12.0);
-            section_heading(ui, "Your data", theme);
-            ui.label(
-                RichText::new("Sessions and settings are backed up automatically once a day (the last 7 are kept).")
-                    .size(12.0)
-                    .color(theme.fg_muted),
-            );
-            ui.add_space(6.0);
-            if let Some(dir) = ams_core::storage::config_dir() {
+                ui.add_space(2.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Open backups folder").clicked() {
-                        actions.push(AppAction::OpenFolder(dir.join("backups").to_string_lossy().into_owned()));
-                    }
-                    if ui.button("Open settings folder").clicked() {
-                        actions.push(AppAction::OpenFolder(dir.to_string_lossy().into_owned()));
-                    }
-                });
-            }
-        }
-        SettingsTab::Agents => {
-            section_heading(ui, "MCP server", theme);
-            if let Some(v) = settings_toggle_row(
-                ui,
-                "Enable local agent server",
-                Some("Lets AI tools drive your terminals. Applies on next launch."),
-                settings.agent_enabled,
-                theme,
-            ) {
-                manager.update_settings(|s| s.agent_enabled = v);
-            }
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.label(RichText::new("Preferred port").size(12.5).color(theme.fg_primary));
-                    ui.label(
-                        RichText::new("Applied on next launch · default 7878")
-                            .size(10.5)
-                            .color(theme.fg_muted),
-                    );
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let parsed = modal.port_buf.trim().parse::<u16>().ok().filter(|p| *p > 0);
-                    ui.add_enabled_ui(parsed.is_some() && parsed != Some(settings.agent_port), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("Apply").size(12.0))
-                                    .min_size(Vec2::new(64.0, 28.0)),
-                            )
+                    ui.add_enabled_ui(!checking, |ui| {
+                        if mini_button(ui, if checking { "Checking…" } else { "Check now" }, 96.0, false, theme)
                             .clicked()
-                            && let Some(p) = parsed
                         {
-                            manager.update_settings(|s| s.agent_port = p);
+                            modal.update = UpdateUi::Checking;
+                            actions.push(AppAction::CheckForUpdates);
                         }
                     });
-                    ui.add(
-                        egui::TextEdit::singleline(&mut modal.port_buf)
-                            .desired_width(68.0)
-                            .font(FontId::monospace(12.5)),
-                    );
+                    match &modal.update {
+                        UpdateUi::Unknown => {}
+                        UpdateUi::Checking => {
+                            ui.label(RichText::new("Contacting GitHub…").size(12.0).color(theme.fg_muted));
+                        }
+                        UpdateUi::UpToDate => {
+                            ui.label(RichText::new("You are on the latest version.").size(12.0).color(theme.fg_muted));
+                        }
+                        UpdateUi::Failed(e) => {
+                            ui.label(RichText::new(format!("Check failed: {e}")).size(12.0).color(theme.status_err));
+                        }
+                        UpdateUi::Available(r) => {
+                            ui.label(RichText::new(format!("Version {} available", r.version)).size(12.0).color(theme.accent));
+                            let url = r.download_url.clone().unwrap_or_else(|| r.page_url.clone());
+                            if mini_button(ui, "Download", 84.0, true, theme).clicked() {
+                                actions.push(AppAction::OpenUrl(url));
+                            }
+                            if mini_button(ui, "Notes", 66.0, false, theme).clicked() {
+                                actions.push(AppAction::OpenUrl(r.page_url.clone()));
+                            }
+                        }
+                    }
                 });
             });
-            if modal.port_buf.trim().parse::<u16>().ok().filter(|p| *p > 0).is_none() {
-                ui.label(
-                    RichText::new("Enter a port between 1 and 65535")
-                        .size(10.5)
-                        .color(theme.status_err),
+
+            settings_card(ui, Some("Help & local data"), theme, |ui| {
+                if settings_action_row(
+                    ui,
+                    "Welcome guide",
+                    Some("Revisit the interactive feature tour anytime."),
+                    "Show guide",
+                    theme,
+                ) {
+                    actions.push(AppAction::OpenGuide(crate::welcome::GuideKind::Welcome));
+                }
+                card_divider(ui, theme);
+                if settings_action_row(
+                    ui,
+                    "What's new",
+                    Some("Highlights from recent releases."),
+                    "What's new",
+                    theme,
+                ) {
+                    actions.push(AppAction::OpenGuide(crate::welcome::GuideKind::WhatsNew));
+                }
+                if let Some(dir) = ams_core::storage::config_dir() {
+                    card_divider(ui, theme);
+                    if settings_action_row(
+                        ui,
+                        "Backups folder",
+                        Some("Sessions and settings are backed up daily (last 7 kept)."),
+                        "Open backups",
+                        theme,
+                    ) {
+                        actions.push(AppAction::OpenFolder(
+                            dir.join("backups").to_string_lossy().into_owned(),
+                        ));
+                    }
+                    card_divider(ui, theme);
+                    if settings_action_row(
+                        ui,
+                        "Settings folder",
+                        Some("Contains settings.toml, sessions.toml and known_hosts.toml."),
+                        "Open folder",
+                        theme,
+                    ) {
+                        actions.push(AppAction::OpenFolder(dir.to_string_lossy().into_owned()));
+                    }
+                }
+            });
+        }
+        SettingsTab::Agents => {
+            settings_card(ui, Some("Local MCP server"), theme, |ui| {
+                if let Some(v) = settings_toggle_row(
+                    ui,
+                    "Enable local agent server",
+                    Some("Allows AI tools and scripts to drive your terminals. Applies on next launch."),
+                    settings.agent_enabled,
+                    theme,
+                ) {
+                    manager.update_settings(|s| s.agent_enabled = v);
+                }
+                card_divider(ui, theme);
+                let parsed = modal.port_buf.trim().parse::<u16>().ok().filter(|p| *p > 0);
+                settings_row_layout(
+                    ui,
+                    "Preferred port",
+                    Some("Applied on next launch (default 7878)."),
+                    152.0,
+                    theme,
+                    |ui| {
+                        ui.add_enabled_ui(
+                            parsed.is_some() && parsed != Some(settings.agent_port),
+                            |ui| {
+                                if mini_button(ui, "Apply", 64.0, false, theme).clicked()
+                                    && let Some(p) = parsed
+                                {
+                                    manager.update_settings(|s| s.agent_port = p);
+                                }
+                            },
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut modal.port_buf)
+                                .desired_width(68.0)
+                                .font(FontId::monospace(12.5)),
+                        );
+                    },
                 );
-            }
-            ui.add_space(10.0);
-            section_heading(ui, "Access control", theme);
-            ui.label(
-                RichText::new(
-                    "Permission level, token and connection snippets live in the AI Hub \
-                     tab of the sidebar (robot icon in the dock).",
-                )
-                .size(11.5)
-                .color(theme.fg_muted),
-            );
+                if parsed.is_none() {
+                    ui.label(
+                        RichText::new("Enter a port between 1 and 65535")
+                            .size(10.5)
+                            .color(theme.status_err),
+                    );
+                }
+            });
+
+            settings_card(ui, Some("Access control"), theme, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Permission level, bearer token and MCP client snippets live in the AI Hub \
+                             tab of the Sessions sidebar (robot icon in the dock).",
+                        )
+                        .size(11.5)
+                        .color(theme.fg_muted),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+                );
+            });
         }
     }
 }
@@ -2974,10 +3275,25 @@ fn shortcuts_body(
 ) {
     use crate::keymap::{COMMANDS, default_text, shortcut_text};
 
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut modal.shortcut_filter)
+                .hint_text("Filter shortcuts…")
+                .desired_width(ui.available_width()),
+        );
+    });
+    ui.add_space(6.0);
+
     if let Some(msg) = &modal.shortcut_msg {
         ui.label(RichText::new(msg).size(11.5).color(theme.accent));
-        ui.add_space(2.0);
+        ui.add_space(4.0);
     }
+    let filter = modal.shortcut_filter.trim().to_ascii_lowercase();
+    let matches_filter = |label: &str, group: &str| {
+        filter.is_empty()
+            || label.to_ascii_lowercase().contains(&filter)
+            || group.to_ascii_lowercase().contains(&filter)
+    };
     let mut start_capture: Option<String> = None;
     let mut set_text: Option<(String, Option<String>)> = None; // None = reset to default
 
@@ -2988,60 +3304,73 @@ fn shortcuts_body(
         }
     }
     for g in groups {
-        ui.add_space(6.0);
-        section_heading(ui, g, theme);
-        for c in COMMANDS.iter().filter(|c| c.group == g) {
-            let cur = shortcut_text(&settings.keybindings, c.id);
-            match shortcut_row(
-                ui,
-                c.label,
-                &cur,
-                cur != default_text(c.id),
-                modal.capturing.as_deref() == Some(c.id),
-                theme,
-            ) {
-                ShortcutClick::Rebind => start_capture = Some(c.id.to_string()),
-                ShortcutClick::Clear => set_text = Some((c.id.to_string(), Some(String::new()))),
-                ShortcutClick::Reset => set_text = Some((c.id.to_string(), None)),
-                ShortcutClick::None => {}
+        let items: Vec<_> = COMMANDS
+            .iter()
+            .filter(|c| c.group == g && matches_filter(c.label, g))
+            .collect();
+        if items.is_empty() {
+            continue;
+        }
+        settings_card(ui, Some(g), theme, |ui| {
+            for (idx, c) in items.iter().enumerate() {
+                if idx > 0 {
+                    card_divider(ui, theme);
+                }
+                let cur = shortcut_text(&settings.keybindings, c.id);
+                match shortcut_row(
+                    ui,
+                    c.label,
+                    &cur,
+                    cur != default_text(c.id),
+                    modal.capturing.as_deref() == Some(c.id),
+                    theme,
+                ) {
+                    ShortcutClick::Rebind => start_capture = Some(c.id.to_string()),
+                    ShortcutClick::Clear => set_text = Some((c.id.to_string(), Some(String::new()))),
+                    ShortcutClick::Reset => set_text = Some((c.id.to_string(), None)),
+                    ShortcutClick::None => {}
+                }
             }
-        }
+        });
     }
 
-    let snippets = manager.snippets();
-    ui.add_space(10.0);
-    section_heading(ui, "Snippets & macros", theme);
-    if snippets.is_empty() {
-        ui.label(
-            RichText::new("Create snippets in the sidebar, then give them a key here.")
-                .size(11.5)
-                .color(theme.fg_muted),
-        );
-    } else {
-        ui.label(
-            RichText::new("A bound snippet runs in the focused terminal.")
-                .size(11.0)
-                .color(theme.fg_muted),
-        );
-    }
-    for sn in snippets {
-        let id = format!("snippet:{}", sn.id);
-        let cur = settings.keybindings.get(&id).cloned().unwrap_or_default();
-        match shortcut_row(
-            ui,
-            &sn.name,
-            &cur,
-            false,
-            modal.capturing.as_deref() == Some(id.as_str()),
-            theme,
-        ) {
-            ShortcutClick::Rebind => start_capture = Some(id),
-            ShortcutClick::Clear | ShortcutClick::Reset => set_text = Some((id, None)),
-            ShortcutClick::None => {}
-        }
+    let snippets: Vec<_> = manager
+        .snippets()
+        .into_iter()
+        .filter(|sn| matches_filter(&sn.name, "Snippets & macros"))
+        .collect();
+    if filter.is_empty() || !snippets.is_empty() {
+        settings_card(ui, Some("Snippets & macros"), theme, |ui| {
+            if snippets.is_empty() {
+                ui.label(
+                    RichText::new("Create snippets in the sidebar, then bind them to a key here.")
+                        .size(11.5)
+                        .color(theme.fg_muted),
+                );
+            } else {
+                for (idx, sn) in snippets.iter().enumerate() {
+                    if idx > 0 {
+                        card_divider(ui, theme);
+                    }
+                    let id = format!("snippet:{}", sn.id);
+                    let cur = settings.keybindings.get(&id).cloned().unwrap_or_default();
+                    match shortcut_row(
+                        ui,
+                        &sn.name,
+                        &cur,
+                        false,
+                        modal.capturing.as_deref() == Some(id.as_str()),
+                        theme,
+                    ) {
+                        ShortcutClick::Rebind => start_capture = Some(id),
+                        ShortcutClick::Clear | ShortcutClick::Reset => set_text = Some((id, None)),
+                        ShortcutClick::None => {}
+                    }
+                }
+            }
+        });
     }
 
-    ui.add_space(12.0);
     if mini_button(ui, "Restore all defaults", 150.0, false, theme).clicked() {
         manager.update_settings(|s| s.keybindings.clear());
         modal.capturing = None;
@@ -3210,7 +3539,121 @@ fn settings_nav_item(
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-/// Row with a title and a few mutually exclusive choices. Returns the picked index.
+/// Rounded grouped card for related settings rows.
+fn settings_card(
+    ui: &mut Ui,
+    title: Option<&str>,
+    theme: &AppTheme,
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    if let Some(t) = title {
+        ui.label(RichText::new(t).size(11.5).strong().color(theme.fg_muted));
+        ui.add_space(4.0);
+    }
+    let w = ui.available_width();
+    egui::Frame::new()
+        .fill(theme.bg_panel)
+        .stroke(Stroke::new(1.0, theme.border))
+        .corner_radius(CornerRadius::same(11))
+        .inner_margin(egui::Margin::symmetric(14, 8))
+        .show(ui, |ui| {
+            ui.set_width((w - 28.0).max(160.0));
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 2.0);
+            add_contents(ui);
+        });
+    ui.add_space(12.0);
+}
+
+fn card_divider(ui: &mut Ui, theme: &AppTheme) {
+    ui.add_space(4.0);
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter()
+        .rect_filled(r, CornerRadius::ZERO, theme.border.gamma_multiply(0.7));
+    ui.add_space(4.0);
+}
+
+fn settings_row_layout<R>(
+    ui: &mut Ui,
+    title: &str,
+    desc: Option<&str>,
+    control_w: f32,
+    theme: &AppTheme,
+    control: impl FnOnce(&mut Ui) -> R,
+) -> (Rect, R) {
+    let row_w = ui.available_width();
+    let inner_w = (row_w - 4.0).max(160.0);
+    let text_w = (inner_w - control_w - 18.0).max(110.0);
+    let row = egui::Frame::new()
+        .inner_margin(egui::Margin::symmetric(2, 6))
+        .show(ui, |ui| {
+            ui.set_width(inner_w);
+            let row_left = ui.cursor().left();
+            let row_top = ui.cursor().top();
+            let text_resp = ui.allocate_ui_with_layout(
+                Vec2::new(text_w, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(text_w);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(title).size(12.5).color(theme.fg_primary),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Wrap),
+                    );
+                    if let Some(d) = desc {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(d).size(11.0).color(theme.fg_muted),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Wrap),
+                        );
+                    }
+                },
+            );
+            let row_h = text_resp.response.rect.height().max(28.0);
+            ui.expand_to_include_rect(Rect::from_min_size(
+                Pos2::new(row_left, row_top),
+                Vec2::new(inner_w, row_h),
+            ));
+            let ctrl_rect = Rect::from_min_size(
+                Pos2::new(row_left + inner_w - control_w, row_top),
+                Vec2::new(control_w, row_h),
+            );
+            let mut ctrl_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(ctrl_rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            ctrl_ui.set_max_width(control_w);
+            ctrl_ui.spacing_mut().item_spacing.x = 0.0;
+            control(&mut ctrl_ui)
+        });
+    (row.response.rect, row.inner)
+}
+
+fn stepper_seg_btn(ui: &mut Ui, label: &str, theme: &AppTheme) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(26.0, 24.0), Sense::click());
+    let hovered = resp.hovered();
+    let painter = ui.painter();
+    if hovered {
+        painter.rect_filled(rect, CornerRadius::same(6), theme.bg_hover);
+    }
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(13.0),
+        if hovered {
+            theme.fg_primary
+        } else {
+            theme.fg_muted
+        },
+    );
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// Row with a title and a segmented pill selector. Returns the picked index.
 fn settings_choice_row(
     ui: &mut Ui,
     title: &str,
@@ -3219,26 +3662,65 @@ fn settings_choice_row(
     current: usize,
     theme: &AppTheme,
 ) -> Option<usize> {
+    let font = FontId::proportional(11.5);
+    let widths: Vec<f32> = options
+        .iter()
+        .map(|l| {
+            let w = ui
+                .painter()
+                .layout_no_wrap((*l).to_string(), font.clone(), theme.fg_primary)
+                .size()
+                .x;
+            (w + 20.0).max(46.0)
+        })
+        .collect();
+    let total_w: f32 =
+        widths.iter().sum::<f32>() + 4.0 + (options.len().saturating_sub(1) as f32) * 2.0;
     let mut picked = None;
-    ui.horizontal(|ui| {
-        ui.add_space(10.0);
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            ui.label(RichText::new(title).size(12.5).color(theme.fg_primary));
-            if let Some(d) = desc {
-                ui.label(RichText::new(d).size(10.5).color(theme.fg_muted));
-            }
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add_space(10.0);
-            for (i, label) in options.iter().enumerate().rev() {
-                if mini_button(ui, label, 70.0, i == current, theme).clicked() {
-                    picked = Some(i);
-                }
-            }
-        });
+    settings_row_layout(ui, title, desc, total_w, theme, |ui| {
+        egui::Frame::new()
+            .fill(theme.bg_rail)
+            .stroke(Stroke::new(1.0, theme.border))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(2))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for (i, (label, &w)) in options.iter().zip(&widths).enumerate() {
+                        let active = i == current;
+                        let (rect, resp) =
+                            ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::click());
+                        let hovered = resp.hovered();
+                        let painter = ui.painter();
+                        if active {
+                            painter.rect_filled(rect, CornerRadius::same(6), theme.bg_surface);
+                            painter.rect_stroke(
+                                rect,
+                                CornerRadius::same(6),
+                                Stroke::new(1.0, theme.accent.gamma_multiply(0.75)),
+                                StrokeKind::Inside,
+                            );
+                        } else if hovered {
+                            painter.rect_filled(rect, CornerRadius::same(6), theme.bg_hover);
+                        }
+                        painter.text(
+                            rect.center(),
+                            Align2::CENTER_CENTER,
+                            *label,
+                            font.clone(),
+                            if active || hovered {
+                                theme.fg_primary
+                            } else {
+                                theme.fg_muted
+                            },
+                        );
+                        if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                            picked = Some(i);
+                        }
+                    }
+                });
+            });
     });
-    ui.add_space(6.0);
     picked
 }
 
@@ -3252,31 +3734,25 @@ fn settings_slider_row(
     theme: &AppTheme,
 ) -> Option<f32> {
     let mut v = value;
-    ui.horizontal(|ui| {
-        ui.add_space(10.0);
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            ui.label(RichText::new(title).size(12.5).color(theme.fg_primary));
-            if let Some(d) = desc {
-                ui.label(RichText::new(d).size(10.5).color(theme.fg_muted));
-            }
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add_space(10.0);
-            ui.spacing_mut().slider_width = 150.0;
-            ui.add(
-                egui::Slider::new(&mut v, range)
-                    .show_value(true)
-                    .custom_formatter(|n, _| format!("{:.0}%", n * 100.0))
-                    .custom_parser(|s| s.trim().trim_end_matches('%').parse::<f64>().ok().map(|n| n / 100.0)),
-            );
-        });
+    settings_row_layout(ui, title, desc, 204.0, theme, |ui| {
+        ui.spacing_mut().slider_width = 146.0;
+        ui.add(
+            egui::Slider::new(&mut v, range)
+                .show_value(true)
+                .custom_formatter(|n, _| format!("{:.0}%", n * 100.0))
+                .custom_parser(|s| {
+                    s.trim()
+                        .trim_end_matches('%')
+                        .parse::<f64>()
+                        .ok()
+                        .map(|n| n / 100.0)
+                }),
+        );
     });
-    ui.add_space(6.0);
     ((v - value).abs() > f32::EPSILON).then_some(v)
 }
 
-/// Row with a title, optional description and a `−  value  +` stepper. Returns -1, 0 or +1.
+/// Row with a title, optional description and a `−  value  +` pill stepper. Returns -1, 0 or +1.
 fn settings_stepper_row(
     ui: &mut Ui,
     title: &str,
@@ -3285,36 +3761,65 @@ fn settings_stepper_row(
     theme: &AppTheme,
 ) -> i32 {
     let mut delta = 0;
-    ui.horizontal(|ui| {
-        ui.add_space(10.0);
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            ui.label(RichText::new(title).size(12.5).color(theme.fg_primary));
-            if let Some(d) = desc {
-                ui.label(RichText::new(d).size(10.5).color(theme.fg_muted));
-            }
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add_space(10.0);
-            if mini_button(ui, "+", 26.0, false, theme).clicked() {
-                delta = 1;
-            }
-            ui.add_sized(
-                [74.0, 20.0],
-                egui::Label::new(
-                    RichText::new(value)
-                        .size(12.0)
-                        .monospace()
-                        .color(theme.fg_primary),
-                ),
-            );
-            if mini_button(ui, "−", 26.0, false, theme).clicked() {
-                delta = -1;
-            }
-        });
+    let val_font = FontId::monospace(11.5);
+    let val_w = (ui
+        .painter()
+        .layout_no_wrap(value.to_string(), val_font.clone(), theme.fg_primary)
+        .size()
+        .x
+        + 14.0)
+        .max(66.0);
+    let total_w = 26.0 + 2.0 + val_w + 2.0 + 26.0 + 4.0;
+    settings_row_layout(ui, title, desc, total_w, theme, |ui| {
+        egui::Frame::new()
+            .fill(theme.bg_rail)
+            .stroke(Stroke::new(1.0, theme.border))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(2))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    if stepper_seg_btn(ui, "−", theme).clicked() {
+                        delta = -1;
+                    }
+                    ui.add_sized(
+                        [val_w, 24.0],
+                        egui::Label::new(
+                            RichText::new(value)
+                                .font(val_font)
+                                .color(theme.fg_primary),
+                        ),
+                    );
+                    if stepper_seg_btn(ui, "+", theme).clicked() {
+                        delta = 1;
+                    }
+                });
+            });
     });
-    ui.add_space(2.0);
     delta
+}
+
+fn settings_action_row(
+    ui: &mut Ui,
+    title: &str,
+    desc: Option<&str>,
+    button_label: &str,
+    theme: &AppTheme,
+) -> bool {
+    let font = FontId::proportional(12.0);
+    let bw = (ui
+        .painter()
+        .layout_no_wrap(button_label.to_string(), font, theme.fg_primary)
+        .size()
+        .x
+        + 24.0)
+        .max(92.0);
+    let (_, clicked) = settings_row_layout(ui, title, desc, bw, theme, |ui| {
+        mini_button(ui, button_label, bw, false, theme)
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .clicked()
+    });
+    clicked
 }
 
 fn modal_done_button(ui: &mut Ui, label: &str, theme: &AppTheme) -> bool {
@@ -3347,76 +3852,48 @@ fn settings_toggle_row(
     value: bool,
     theme: &AppTheme,
 ) -> Option<bool> {
-    let height = if desc.is_some() { 44.0 } else { 34.0 };
-    let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
-    let hovered = response.hovered();
-    let painter = ui.painter();
-    if hovered {
-        painter.rect_filled(
-            rect,
-            CornerRadius::same(10),
-            theme.bg_hover.gamma_multiply(0.5),
+    let (_, clicked) = settings_row_layout(ui, title, desc, 38.0, theme, |ui| {
+        let sw = 38.0;
+        let sh = 22.0;
+        let (track, response) = ui.allocate_exact_size(Vec2::new(sw, sh), Sense::click());
+        let painter = ui.painter();
+        let track_fill = if value { theme.accent } else { theme.bg_rail };
+        painter.rect_filled(track, CornerRadius::same(11), track_fill);
+        painter.rect_stroke(
+            track,
+            CornerRadius::same(11),
+            Stroke::new(
+                1.0,
+                if value {
+                    theme.accent
+                } else if response.hovered() {
+                    theme.accent.gamma_multiply(0.6)
+                } else {
+                    theme.border
+                },
+            ),
+            StrokeKind::Inside,
         );
-    }
-    painter.text(
-        Pos2::new(rect.left() + 10.0, rect.top() + 15.0),
-        Align2::LEFT_CENTER,
-        title,
-        FontId::proportional(12.5),
-        theme.fg_primary,
-    );
-    if let Some(desc) = desc {
-        painter.text(
-            Pos2::new(rect.left() + 10.0, rect.top() + 31.0),
-            Align2::LEFT_CENTER,
-            desc,
-            FontId::proportional(10.5),
-            theme.fg_muted,
-        );
-    }
-    let sw = 38.0;
-    let sh = 22.0;
-    let track = Rect::from_min_size(
-        Pos2::new(rect.right() - 10.0 - sw, rect.center().y - sh * 0.5),
-        Vec2::new(sw, sh),
-    );
-    let track_fill = if value {
-        theme.accent
-    } else {
-        theme.bg_rail
-    };
-    painter.rect_filled(track, CornerRadius::same(11), track_fill);
-    painter.rect_stroke(
-        track,
-        CornerRadius::same(11),
-        Stroke::new(
-            1.0,
-            if value {
-                theme.accent
+        let knob_x = if value {
+            track.right() - 11.0
+        } else {
+            track.left() + 11.0
+        };
+        // The knob must stand out from the track in either state, whatever the accent colour is.
+        let lum = |c: Color32| 0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32;
+        let knob = if value {
+            if lum(theme.accent) > 140.0 {
+                Color32::from_rgb(24, 24, 28)
             } else {
-                theme.border
-            },
-        ),
-        StrokeKind::Inside,
-    );
-    let knob_x = if value {
-        track.right() - 11.0
-    } else {
-        track.left() + 11.0
-    };
-    // The knob must stand out from the track in either state, whatever the accent colour is.
-    let lum = |c: Color32| 0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32;
-    let knob = if value {
-        if lum(theme.accent) > 140.0 { Color32::from_rgb(24, 24, 28) } else { Color32::WHITE }
-    } else {
-        theme.fg_muted
-    };
-    painter.circle_filled(Pos2::new(knob_x, track.center().y), 8.0, knob);
-    response
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .clicked()
-        .then_some(!value)
+                Color32::WHITE
+            }
+        } else {
+            theme.fg_muted
+        };
+        painter.circle_filled(Pos2::new(knob_x, track.center().y), 8.0, knob);
+        response.on_hover_cursor(CursorIcon::PointingHand).clicked()
+    });
+    clicked.then_some(!value)
 }
 
 /// A live sample of the terminal cursor: types a command in a loop so you can see the shape,
@@ -3494,15 +3971,6 @@ fn cursor_preview(ui: &mut Ui, style: ams_core::CursorStyle, smooth: bool, theme
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(16));
     }
-}
-
-fn section_heading(ui: &mut Ui, title: &str, theme: &AppTheme) {
-    ui.label(
-        RichText::new(title)
-            .size(12.5)
-            .strong()
-            .color(theme.fg_primary),
-    );
 }
 
 fn paint_selectable_card_chrome(
@@ -3638,7 +4106,7 @@ fn icon_pack_card(
 }
 
 fn mini_button(ui: &mut Ui, label: &str, width: f32, active: bool, theme: &AppTheme) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click());
     let hovered = response.hovered();
     let fill = if active {
         theme.bg_surface
@@ -4203,5 +4671,52 @@ mod tests {
             "modals should paint shapes in a headless frame"
         );
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn settings_tabs_render_cleanly_within_window_bounds() {
+        let ctx = egui::Context::default();
+        let mut atlas = PixelIconAtlas::default();
+        atlas.ensure_loaded(&ctx);
+        atlas.ensure_previews_loaded(&ctx);
+        let theme = AppTheme::mono_ice();
+        theme.apply_egui_visuals(&ctx);
+        let manager = SessionManager::new(SessionStore::default(), AppSettings::default());
+        let mut actions = Vec::new();
+        for tab in [
+            SettingsTab::Appearance,
+            SettingsTab::Terminal,
+            SettingsTab::Editor,
+            SettingsTab::Shortcuts,
+            SettingsTab::Sessions,
+            SettingsTab::Agents,
+            SettingsTab::About,
+        ] {
+            let mut modal = SettingsModalState {
+                open: true,
+                tab,
+                ..Default::default()
+            };
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 720.0))),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    render_settings_modal(ui.ctx(), &mut modal, &manager, &atlas, &mut actions);
+                });
+                assert!(!out.shapes.is_empty(), "tab {:?} rendered shapes", tab);
+                out.textures_delta.clear();
+            }
+            let r = ctx
+                .memory(|m| m.area_rect(egui::Id::NULL.with("ams_settings_win")))
+                .expect("settings rect");
+            assert!(
+                r.width() <= 845.0,
+                "tab {:?} overflowed settings width: got {}",
+                tab,
+                r.width()
+            );
+        }
     }
 }

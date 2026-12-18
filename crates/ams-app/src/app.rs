@@ -1797,6 +1797,16 @@ impl AmsTermApp {
                                 ),
                             }
                         });
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(rect.left() + 18.0, rect.top() + 0.5),
+                                Pos2::new(rect.right() - 18.0, rect.top() + 0.5),
+                            ],
+                            Stroke::new(
+                                1.0,
+                                Color32::from_white_alpha(if theme.is_dark_ui { 22 } else { 140 }),
+                            ),
+                        );
                     });
                 }
             }
@@ -4546,7 +4556,10 @@ impl eframe::App for AmsTermApp {
         }
 
         let settings = self.manager.settings();
-        let glass = settings.ui_opacity < 0.995 && settings.frosted_glass;
+        let any_transparent = settings.backdrop_opacity < 0.995
+            || settings.panel_opacity < 0.995
+            || settings.terminal_opacity < 0.995;
+        let glass = any_transparent && settings.frosted_glass;
         if self.applied_glass != Some(glass) {
             crate::winfx::set_frosted_backdrop(glass);
             self.applied_glass = Some(glass);
@@ -4565,7 +4578,12 @@ impl eframe::App for AmsTermApp {
             install_fonts(&ctx, &settings.font_family);
             self.last_font_family = settings.font_family.clone();
         }
-        let theme = AppTheme::from_name(active_theme_name).with_surface_opacity(settings.ui_opacity);
+        let solid_theme = AppTheme::from_name(active_theme_name);
+        let theme = solid_theme.clone().with_layered_opacity(
+            settings.backdrop_opacity,
+            settings.panel_opacity,
+            settings.terminal_opacity,
+        );
         self.atlas.set_vector_tint(if theme.is_dark_ui {
             Color32::from_rgb(0xC9, 0xD1, 0xDE)
         } else {
@@ -5235,12 +5253,13 @@ impl eframe::App for AmsTermApp {
                                         }
 
                                         tab_resp.context_menu(|ui| {
-                                            ui.set_min_width(190.0);
-                                            if ui.button("Duplicate Tab").clicked() {
+                                            ui.set_width(TAB_MENU_W);
+                                            ui.set_max_width(TAB_MENU_W);
+                                            if tab_menu_item(ui, "Duplicate Tab", None, false, &solid_theme) {
                                                 actions.push(AppAction::DuplicateTab(idx));
                                                 ui.close();
                                             }
-                                            if ui.button("Rename Tab").clicked() {
+                                            if tab_menu_item(ui, "Rename Tab…", None, false, &solid_theme) {
                                                 tab_to_focus = Some(idx);
                                                 pending_rename = Some((
                                                     tab.id,
@@ -5249,32 +5268,32 @@ impl eframe::App for AmsTermApp {
                                                 ui.close();
                                             }
                                             if is_custom
-                                                && ui.button("Reset Tab Name").clicked()
+                                                && tab_menu_item(ui, "Reset Tab Name", None, false, &solid_theme)
                                             {
                                                 pending_reset_title = Some(tab.id);
                                                 ui.close();
                                             }
-                                            ui.separator();
-                                            if ui.button("Split Horizontal").clicked() {
+                                            tab_menu_divider(ui, &solid_theme);
+                                            if tab_menu_item(ui, "Split Horizontal", None, false, &solid_theme) {
                                                 tab_to_focus = Some(idx);
                                                 actions.push(AppAction::SplitActivePane(
                                                     SplitDir::Horizontal,
                                                 ));
                                                 ui.close();
                                             }
-                                            if ui.button("Split Vertical").clicked() {
+                                            if tab_menu_item(ui, "Split Vertical", None, false, &solid_theme) {
                                                 tab_to_focus = Some(idx);
                                                 actions.push(AppAction::SplitActivePane(
                                                     SplitDir::Vertical,
                                                 ));
                                                 ui.close();
                                             }
-                                            ui.separator();
-                                            if ui.button("Close Other Tabs").clicked() {
+                                            tab_menu_divider(ui, &solid_theme);
+                                            if tab_menu_item(ui, "Close Other Tabs", None, false, &solid_theme) {
                                                 actions.push(AppAction::CloseOtherTabs(idx));
                                                 ui.close();
                                             }
-                                            if ui.button("Close Tab").clicked() {
+                                            if tab_menu_item(ui, "Close Tab", Some("Ctrl+W"), true, &solid_theme) {
                                                 tab_to_close = Some(idx);
                                                 ui.close();
                                             }
@@ -5760,8 +5779,12 @@ impl eframe::App for AmsTermApp {
             .frame(egui::Frame::new().fill(theme.bg_rail))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                let body = ui.available_rect_before_wrap();
-                toast_anchor = Some(body.max - Vec2::new(24.0, 14.0));
+                let raw_body = ui.available_rect_before_wrap();
+                let body = Rect::from_min_max(
+                    Pos2::new(raw_body.left(), raw_body.top() + 6.0),
+                    Pos2::new(raw_body.right(), (raw_body.bottom() - 8.0).max(raw_body.top() + 26.0)),
+                );
+                toast_anchor = Some(raw_body.max - Vec2::new(24.0, 14.0));
                 // The editor's grip was grabbed last frame: pick the column up (side by side).
                 if std::mem::take(&mut self.editor.grab) && self.island_drag.is_none() && !self.tabs.is_empty() {
                     let was_full = !self.editor_split;
@@ -5832,10 +5855,30 @@ impl eframe::App for AmsTermApp {
                 }
                 let _ = &mut content_rect;
                 if self.show_home || self.tabs.is_empty() {
-                    ui.painter().rect_filled(content_rect, CornerRadius::same(14), theme.bg_terminal);
+                    let radius = CornerRadius::same(16);
+                    ui.painter().add(
+                        egui::Shadow {
+                            offset: [0, 10],
+                            blur: 28,
+                            spread: 0,
+                            color: Color32::from_black_alpha(if theme.is_dark_ui { 165 } else { 52 }),
+                        }
+                        .as_shape(content_rect, radius),
+                    );
+                    ui.painter().rect_filled(content_rect, radius, theme.bg_terminal);
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(content_rect.left() + 18.0, content_rect.top() + 0.5),
+                            Pos2::new(content_rect.right() - 18.0, content_rect.top() + 0.5),
+                        ],
+                        Stroke::new(
+                            1.0,
+                            Color32::from_white_alpha(if theme.is_dark_ui { 24 } else { 150 }),
+                        ),
+                    );
                     ui.painter().rect_stroke(
                         content_rect.shrink(0.5),
-                        CornerRadius::same(14),
+                        radius,
                         Stroke::new(1.0, theme.border),
                         egui::StrokeKind::Inside,
                     );
@@ -6000,7 +6043,7 @@ impl eframe::App for AmsTermApp {
                     active_pane_rect,
                     &mut self.search_overlay,
                     active_sess.as_ref(),
-                    &theme,
+                    &solid_theme,
                 );
             });
 
@@ -6039,7 +6082,7 @@ impl eframe::App for AmsTermApp {
                 place: self.dock_place || dock_resized || settings.dock_pos.is_none(),
             },
             &settings.keybindings,
-            &theme,
+            &solid_theme,
             &mut actions,
         );
 
@@ -6059,7 +6102,7 @@ impl eframe::App for AmsTermApp {
                 } else {
                     1.0
                 };
-                render_toast_pill(&ctx, anchor, msg, alpha, self.toast_error, &theme);
+                render_toast_pill(&ctx, anchor, msg, alpha, self.toast_error, &solid_theme);
             }
         }
 
@@ -6084,24 +6127,24 @@ impl eframe::App for AmsTermApp {
             &mut self.session_editor,
             &self.shells,
             &jump_candidates,
-            &theme,
+            &solid_theme,
             &mut actions,
         );
         render_snippet_editor_modal(
             &ctx,
             &self.atlas,
             &mut self.snippet_editor,
-            &theme,
+            &solid_theme,
             &mut actions,
         );
         render_snippet_prompt_modal(
             &ctx,
             &self.atlas,
             &mut self.snippet_prompt,
-            &theme,
+            &solid_theme,
             &mut actions,
         );
-        render_host_key_modal(&ctx, &self.atlas, &mut self.host_key_queue, &theme);
+        render_host_key_modal(&ctx, &self.atlas, &mut self.host_key_queue, &solid_theme);
         let open_files: Vec<(u64, String, String)> = if self.command_palette.open {
             self.editor
                 .docs
@@ -6121,14 +6164,14 @@ impl eframe::App for AmsTermApp {
             &self.manager,
             &self.shells,
             &open_files,
-            &theme,
+            &solid_theme,
             &mut actions,
         );
         crate::welcome::render_guide(
             &ctx,
             &mut self.guide,
             &self.manager.settings().keybindings,
-            &theme,
+            &solid_theme,
             &mut actions,
         );
         render_settings_modal(
@@ -6152,8 +6195,8 @@ impl eframe::App for AmsTermApp {
                 .fixed_size(Vec2::new(380.0, 0.0))
                 .frame(
                     egui::Frame::new()
-                        .fill(theme.bg_surface)
-                        .stroke(Stroke::new(1.0, theme.border))
+                        .fill(solid_theme.bg_surface)
+                        .stroke(Stroke::new(1.0, solid_theme.border))
                         .corner_radius(CornerRadius::same(14))
                         .inner_margin(egui::Margin::same(20)),
                 )
@@ -6161,7 +6204,7 @@ impl eframe::App for AmsTermApp {
                     ui.label(
                         egui::RichText::new(format!("Delete \"{name}\"?"))
                             .size(16.0)
-                            .color(theme.fg_primary),
+                            .color(solid_theme.fg_primary),
                     );
                     ui.add_space(6.0);
                     ui.label(
@@ -6169,14 +6212,14 @@ impl eframe::App for AmsTermApp {
                             "The saved connection and its stored password will be removed. This can't be undone.",
                         )
                         .size(12.0)
-                        .color(theme.fg_muted),
+                        .color(solid_theme.fg_muted),
                     );
                     ui.add_space(16.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let del = egui::Button::new(
                             egui::RichText::new("Delete").color(Color32::WHITE),
                         )
-                        .fill(theme.status_err)
+                        .fill(solid_theme.status_err)
                         .min_size(Vec2::new(84.0, 30.0));
                         if ui.add(del).clicked() {
                             decision = Some(true);
@@ -6227,14 +6270,14 @@ impl eframe::App for AmsTermApp {
                 .fixed_size(Vec2::new(400.0, 0.0))
                 .frame(
                     egui::Frame::new()
-                        .fill(theme.bg_surface)
-                        .stroke(Stroke::new(1.0, theme.border))
+                        .fill(solid_theme.bg_surface)
+                        .stroke(Stroke::new(1.0, solid_theme.border))
                         .corner_radius(CornerRadius::same(14))
                         .inner_margin(egui::Margin::same(20)),
                 )
                 .show(&ctx, |ui| {
                     ui.label(
-                        egui::RichText::new(what).size(16.0).color(theme.fg_primary),
+                        egui::RichText::new(what).size(16.0).color(solid_theme.fg_primary),
                     );
                     ui.add_space(6.0);
                     ui.label(
@@ -6243,16 +6286,16 @@ impl eframe::App for AmsTermApp {
                             drop.host, drop.remote_dir
                         ))
                         .size(12.0)
-                        .color(theme.fg_muted),
+                        .color(solid_theme.fg_muted),
                     );
                     ui.add_space(16.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    egui::RichText::new("Upload").color(theme.on_accent()),
+                                    egui::RichText::new("Upload").color(solid_theme.on_accent()),
                                 )
-                                .fill(theme.accent)
+                                .fill(solid_theme.accent)
                                 .min_size(Vec2::new(84.0, 30.0)),
                             )
                             .clicked()
@@ -6290,7 +6333,7 @@ impl eframe::App for AmsTermApp {
             }
         }
 
-        self.render_transfers(&ctx, &theme);
+        self.render_transfers(&ctx, &solid_theme);
 
         self.watch_sessions(&ctx, &mut actions);
         self.process_actions(actions, &ctx);
@@ -6488,12 +6531,12 @@ fn island_frame(theme: &AppTheme) -> egui::Frame {
     egui::Frame::new()
         .fill(theme.bg_panel)
         .corner_radius(CornerRadius::same(16))
-        .stroke(Stroke::new(1.0, theme.border.gamma_multiply(0.85)))
+        .stroke(Stroke::new(1.0, theme.border))
         .shadow(egui::Shadow {
-            offset: [0, 4],
-            blur: 18,
+            offset: [0, 10],
+            blur: 30,
             spread: 0,
-            color: Color32::from_black_alpha(if theme.is_dark_ui { 110 } else { 34 }),
+            color: Color32::from_black_alpha(if theme.is_dark_ui { 165 } else { 52 }),
         })
         .inner_margin(egui::Margin::same(12))
 }
@@ -6625,7 +6668,7 @@ fn render_dock(
     if st.place {
         let pos = match st.saved_pos {
             Some([fx, fy]) => egui::pos2(fx * screen.width(), fy * screen.height()),
-            None => egui::pos2(screen.center().x, screen.bottom() - 8.0),
+            None => egui::pos2(screen.center().x, screen.bottom() - 10.0),
         };
         area = area.current_pos(pos);
     }
@@ -6643,13 +6686,13 @@ fn render_dock(
         .show(ctx, |ui| {
             egui::Frame::new()
                 .fill(with_alpha(theme.bg_surface, st.opacity))
-                .corner_radius(CornerRadius::same(20))
-                .stroke(Stroke::new(1.0, theme.fg_primary.gamma_multiply(0.12)))
+                .corner_radius(CornerRadius::same(22))
+                .stroke(Stroke::new(1.0, theme.fg_primary.gamma_multiply(0.16)))
                 .shadow(egui::Shadow {
-                    offset: [0, 10],
-                    blur: 28,
+                    offset: [0, 12],
+                    blur: 34,
                     spread: 0,
-                    color: Color32::from_black_alpha(if theme.is_dark_ui { 150 } else { 50 }),
+                    color: Color32::from_black_alpha(if theme.is_dark_ui { 170 } else { 56 }),
                 })
                 .inner_margin(egui::Margin::same(6))
                 .show(ui, |ui| {
@@ -6927,6 +6970,67 @@ fn command_bar_button(
         theme.fg_muted,
     );
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+const TAB_MENU_W: f32 = 212.0;
+
+fn tab_menu_item(
+    ui: &mut egui::Ui,
+    label: &str,
+    shortcut: Option<&str>,
+    danger: bool,
+    theme: &AppTheme,
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(TAB_MENU_W, 28.0), egui::Sense::click());
+    let hovered = resp.hovered();
+    let painter = ui.painter();
+    if hovered {
+        let fill = if danger {
+            theme.status_err.gamma_multiply(0.14)
+        } else {
+            theme.bg_hover
+        };
+        painter.rect_filled(rect, CornerRadius::same(6), fill);
+    }
+    let fg = if danger {
+        theme.status_err
+    } else {
+        theme.fg_primary
+    };
+    painter.text(
+        Pos2::new(rect.left() + 10.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.5),
+        fg,
+    );
+    if let Some(sc) = shortcut {
+        painter.text(
+            Pos2::new(rect.right() - 10.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            sc,
+            FontId::monospace(10.5),
+            theme.fg_muted,
+        );
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+fn tab_menu_divider(ui: &mut egui::Ui, theme: &AppTheme) {
+    ui.add_space(3.0);
+    let (r, _) = ui.allocate_exact_size(
+        Vec2::new(TAB_MENU_W, 1.0),
+        egui::Sense::hover(),
+    );
+    ui.painter().rect_filled(
+        Rect::from_min_max(
+            Pos2::new(r.left() + 6.0, r.top()),
+            Pos2::new(r.right() - 6.0, r.bottom()),
+        ),
+        CornerRadius::ZERO,
+        theme.border.gamma_multiply(0.75),
+    );
+    ui.add_space(3.0);
 }
 
 fn menu_section_label(ui: &mut egui::Ui, text: &str, theme: &AppTheme) {
