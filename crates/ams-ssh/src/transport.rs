@@ -337,8 +337,17 @@ pub async fn spawn_ssh_session(
                             exit_code = Some(code);
                             session_for_task.set_status(SessionStatus::Exited(Some(code)));
                         }
-                        Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
+                        Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) => {
                             session_for_task.set_status(SessionStatus::Exited(exit_code));
+                            break;
+                        }
+                        None => {
+                            if let Some(code) = exit_code {
+                                session_for_task.set_status(SessionStatus::Exited(Some(code)));
+                            } else {
+                                session_for_task
+                                    .set_status(SessionStatus::Error("Connection lost".to_string()));
+                            }
                             break;
                         }
                         _ => {}
@@ -349,6 +358,10 @@ pub async fn spawn_ssh_session(
                         Some(SshCmd::Write(data)) => {
                             if let Err(err) = write_half.data_bytes(data).await {
                                 tracing::warn!("Failed to write to SSH channel: {err}");
+                                session_for_task.set_status(SessionStatus::Error(format!(
+                                    "Connection lost: {err}"
+                                )));
+                                break;
                             }
                         }
                         Some(SshCmd::Resize(cols, rows)) => {

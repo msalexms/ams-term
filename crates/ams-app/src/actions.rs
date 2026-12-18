@@ -487,6 +487,8 @@ pub enum AppAction {
     ApplyLayoutPreset(LayoutPreset),
     SplitActivePane(SplitDir),
     ClosePane(PaneId),
+    EqualizeTiles,
+    ResetTilingLayout,
     ToggleMultiExec,
     ToggleSidebar,
     SelectSidebarTab(SidebarTab),

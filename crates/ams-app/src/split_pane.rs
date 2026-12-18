@@ -1,3 +1,4 @@
+#[cfg(test)]
 use ams_core::SessionId;
 
 pub type PaneId = u64;
@@ -16,6 +17,8 @@ pub enum LayoutPreset {
     FourGrid,
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum PaneNode {
     Leaf {
@@ -30,6 +33,8 @@ pub enum PaneNode {
     },
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 impl PaneNode {
     pub fn single(id: PaneId, session_id: Option<SessionId>) -> Self {
         Self::Leaf { id, session_id }
@@ -316,7 +321,7 @@ impl PaneNode {
         &mut self,
         ui: &mut egui::Ui,
         rect: egui::Rect,
-        divider_color: egui::Color32,
+        _divider_color: egui::Color32,
         accent_color: egui::Color32,
         out: &mut Vec<(PaneId, Option<SessionId>, egui::Rect)>,
         salt: &mut u64,
@@ -331,7 +336,7 @@ impl PaneNode {
                 first,
                 second,
             } => {
-                let divider_thickness = 4.0;
+                let divider_thickness = crate::columns::GAP;
                 *salt += 1;
                 let id = ui.make_persistent_id(("ams_split_div", *salt));
 
@@ -350,24 +355,24 @@ impl PaneNode {
                             rect.max,
                         );
 
-                        let resp = ui.interact(div_rect, id, egui::Sense::drag());
+                        let resp = ui.interact(div_rect, id, egui::Sense::click_and_drag());
                         if resp.hovered() || resp.dragged() {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                            ui.painter().rect_filled(
+                                egui::Rect::from_center_size(div_rect.center(), egui::vec2(3.0, 44.0)),
+                                egui::CornerRadius::same(2),
+                                accent_color.gamma_multiply(0.85),
+                            );
                         }
-                        if resp.dragged() {
+                        if resp.double_clicked() {
+                            *ratio = 0.5;
+                        } else if resp.dragged() {
                             let new_w = (first_w + resp.drag_delta().x).clamp(40.0, avail - 40.0);
                             *ratio = new_w / avail;
                         }
-                        let color = if resp.hovered() || resp.dragged() {
-                            accent_color
-                        } else {
-                            divider_color
-                        };
-                        ui.painter()
-                            .rect_filled(div_rect.shrink2(egui::vec2(1.0, 0.0)), 0.0, color);
 
-                        first.layout_leaves(ui, r1, divider_color, accent_color, out, salt);
-                        second.layout_leaves(ui, r2, divider_color, accent_color, out, salt);
+                        first.layout_leaves(ui, r1, _divider_color, accent_color, out, salt);
+                        second.layout_leaves(ui, r2, _divider_color, accent_color, out, salt);
                     }
                     SplitDir::Vertical => {
                         let avail = (rect.height() - divider_thickness).max(80.0);
@@ -383,24 +388,24 @@ impl PaneNode {
                             rect.max,
                         );
 
-                        let resp = ui.interact(div_rect, id, egui::Sense::drag());
+                        let resp = ui.interact(div_rect, id, egui::Sense::click_and_drag());
                         if resp.hovered() || resp.dragged() {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                            ui.painter().rect_filled(
+                                egui::Rect::from_center_size(div_rect.center(), egui::vec2(44.0, 3.0)),
+                                egui::CornerRadius::same(2),
+                                accent_color.gamma_multiply(0.85),
+                            );
                         }
-                        if resp.dragged() {
+                        if resp.double_clicked() {
+                            *ratio = 0.5;
+                        } else if resp.dragged() {
                             let new_h = (first_h + resp.drag_delta().y).clamp(40.0, avail - 40.0);
                             *ratio = new_h / avail;
                         }
-                        let color = if resp.hovered() || resp.dragged() {
-                            accent_color
-                        } else {
-                            divider_color
-                        };
-                        ui.painter()
-                            .rect_filled(div_rect.shrink2(egui::vec2(0.0, 1.0)), 0.0, color);
 
-                        first.layout_leaves(ui, r1, divider_color, accent_color, out, salt);
-                        second.layout_leaves(ui, r2, divider_color, accent_color, out, salt);
+                        first.layout_leaves(ui, r1, _divider_color, accent_color, out, salt);
+                        second.layout_leaves(ui, r2, _divider_color, accent_color, out, salt);
                     }
                 }
             }

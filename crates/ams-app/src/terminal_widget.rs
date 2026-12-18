@@ -78,6 +78,7 @@ pub struct TerminalViewState {
 pub struct TerminalPaneOpts<'a> {
     pub pane_id: PaneId,
     pub is_split: bool,
+    pub can_close: bool,
     pub font_size: f32,
     pub is_focused: bool,
     pub multi_exec_active: bool,
@@ -90,8 +91,13 @@ pub struct TerminalPaneOpts<'a> {
     pub cursor_smooth: bool,
     /// The session's output is being recorded to a file.
     pub recording: bool,
+    /// Reconnect / restart request is currently running in the background.
+    pub reconnecting: bool,
+    /// Countdown (seconds) until the next automatic SSH reconnect try, if scheduled.
+    pub auto_reconnect_in_secs: Option<u64>,
 }
 
+#[derive(Default)]
 pub struct TerminalWidgetResult {
     pub clicked: bool,
     pub resized_to: Option<(u16, u16)>,
@@ -99,6 +105,7 @@ pub struct TerminalWidgetResult {
     pub copied_text: Option<String>,
     pub paste_requested: bool,
     pub open_url: Option<String>,
+    pub tile_grabbed: bool,
 }
 
 pub fn render_terminal_pane(
@@ -111,14 +118,7 @@ pub fn render_terminal_pane(
     opts: TerminalPaneOpts<'_>,
     actions: &mut Vec<AppAction>,
 ) -> TerminalWidgetResult {
-    let mut result = TerminalWidgetResult {
-        clicked: false,
-        resized_to: None,
-        bytes_to_send: Vec::new(),
-        copied_text: None,
-        paste_requested: false,
-        open_url: None,
-    };
+    let mut result = TerminalWidgetResult::default();
 
     // ---- "Screen" island: elevated floating card -------------------------
     let radius = CornerRadius::same(16);
@@ -146,7 +146,9 @@ pub fn render_terminal_pane(
     let border_color = if opts.multi_exec_active {
         theme.status_warn
     } else if opts.is_focused && opts.is_split {
-        theme.accent.gamma_multiply(0.55)
+        // Focus cue for the pane that receives typing. Kept faint: with pale
+        // accents (Mono Ice) a stronger ring read as a stray white outline.
+        theme.accent.gamma_multiply(0.30)
     } else {
         theme.border
     };
@@ -172,14 +174,21 @@ pub fn render_terminal_pane(
         );
 
         let btn_y = header_rect.min.y + (header_h - 20.0) * 0.5;
+        let show_hdr_btns = opts.is_split || ui.rect_contains_pointer(header_rect);
         let (close_rect, split_v_rect, split_h_rect, controls_left);
-        if opts.is_split {
-            close_rect = Rect::from_min_size(
-                Pos2::new(header_rect.max.x - 8.0 - 20.0, btn_y),
-                Vec2::splat(20.0),
-            );
+        if show_hdr_btns {
+            let mut right_edge = header_rect.max.x - 8.0;
+            if opts.can_close {
+                close_rect = Rect::from_min_size(
+                    Pos2::new(right_edge - 20.0, btn_y),
+                    Vec2::splat(20.0),
+                );
+                right_edge = close_rect.min.x - 2.0;
+            } else {
+                close_rect = Rect::NOTHING;
+            }
             split_v_rect = Rect::from_min_size(
-                Pos2::new(close_rect.min.x - 2.0 - 20.0, btn_y),
+                Pos2::new(right_edge - 20.0, btn_y),
                 Vec2::splat(20.0),
             );
             split_h_rect = Rect::from_min_size(
@@ -290,31 +299,67 @@ pub fn render_terminal_pane(
             );
         }
 
-        if opts.is_split {
-            let close_id = ui.make_persistent_id(("ams_term_hdr_close", &session.id));
+        if show_hdr_btns {
+            if opts.can_close {
+                let close_id = ui.make_persistent_id(("ams_term_hdr_close", &session.id));
+                if pane_header_icon_btn(
+                    ui, close_id, close_rect, atlas, PixelIcon::Close, "Close pane", theme,
+                )
+                .clicked()
+                {
+                    actions.push(AppAction::ClosePane(opts.pane_id));
+                }
+            }
             let split_v_id = ui.make_persistent_id(("ams_term_hdr_split_v", &session.id));
             let split_h_id = ui.make_persistent_id(("ams_term_hdr_split_h", &session.id));
             if pane_header_icon_btn(
-                ui, close_id, close_rect, atlas, PixelIcon::Close, "Close pane", theme,
-            )
-            .clicked()
-            {
-                actions.push(AppAction::ClosePane(opts.pane_id));
-            }
-            if pane_header_icon_btn(
-                ui, split_v_id, split_v_rect, atlas, PixelIcon::SplitV, "Split Vertical", theme,
+                ui, split_v_id, split_v_rect, atlas, PixelIcon::SplitV, "Split Down", theme,
             )
             .clicked()
             {
                 actions.push(AppAction::SplitActivePane(SplitDir::Vertical));
             }
             if pane_header_icon_btn(
-                ui, split_h_id, split_h_rect, atlas, PixelIcon::SplitH, "Split Horizontal", theme,
+                ui, split_h_id, split_h_rect, atlas, PixelIcon::SplitH, "Split Right", theme,
             )
             .clicked()
             {
                 actions.push(AppAction::SplitActivePane(SplitDir::Horizontal));
             }
+        }
+
+        // Tile grab handle across the header title area (same grip affordance as Sessions/Files).
+        let grab_rect = Rect::from_min_max(
+            header_rect.min,
+            Pos2::new(controls_left.max(header_rect.left()), header_rect.max.y),
+        );
+        let grab_resp = ui.interact(
+            grab_rect,
+            ui.make_persistent_id(("ams_term_tile_grab", opts.pane_id)),
+            Sense::click_and_drag(),
+        );
+        let grip = Rect::from_center_size(
+            Pos2::new(header_rect.center().x, header_rect.top() + 5.0),
+            Vec2::new(30.0, 4.0),
+        );
+        let grip_alpha = if grab_resp.hovered() || grab_resp.dragged() {
+            0.55
+        } else {
+            0.16
+        };
+        painter.rect_filled(
+            grip,
+            CornerRadius::same(2),
+            theme.fg_muted.gamma_multiply(grip_alpha),
+        );
+        if grab_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+        if grab_resp.clicked() {
+            result.clicked = true;
+        }
+        if grab_resp.dragged() && ui.input(|i| i.pointer.is_decidedly_dragging()) {
+            result.tile_grabbed = true;
         }
 
         term_rect = Rect::from_min_max(Pos2::new(rect.min.x, rect.min.y + header_h), rect.max);
@@ -1272,6 +1317,9 @@ pub fn render_terminal_pane(
         }
     }
 
+    let status = session.status();
+    let dead = matches!(status, SessionStatus::Exited(_) | SessionStatus::Error(_));
+
     if capture_keys {
         let mut needs_repaint = false;
         ui.memory_mut(|m| {
@@ -1299,7 +1347,13 @@ pub fn render_terminal_pane(
         let mods = ui.input(|i| i.modifiers);
         let events = ui.input(|i| i.events.clone());
         keyboard_select(session, term_mode, view_state, &events);
-        process_terminal_events(session, term_mode, rows, mods, &events, &mut result);
+        if dead {
+            if dead_terminal_key_actions(session, &events, opts.reconnecting, rows, &mut result) {
+                actions.push(AppAction::ReconnectSession(session.id.clone()));
+            }
+        } else {
+            process_terminal_events(session, term_mode, rows, mods, &events, &mut result);
+        }
 
         if !result.bytes_to_send.is_empty() && display_offset > 0 {
             session.terminal.scroll_display(Scroll::Bottom);
@@ -1349,77 +1403,292 @@ pub fn render_terminal_pane(
         }
     }
 
-    // Dead SSH session: offer a one-click reconnect instead of leaving a silent frozen tab.
-    let dead = matches!(
-        session.status(),
-        SessionStatus::Exited(_) | SessionStatus::Error(_)
-    );
-    if dead && matches!(session.kind, ams_core::SessionKind::Ssh { .. }) {
-        let reason = match session.status() {
-            SessionStatus::Error(e) => e,
-            _ => "Connection closed".to_owned(),
+    // Disconnected / exited session: show an opaque alert card on the terminal with Press R to retry.
+    if dead {
+        let is_ssh = matches!(session.kind, ams_core::SessionKind::Ssh { .. });
+        let heading = if opts.reconnecting {
+            if is_ssh {
+                "Reconnecting…"
+            } else {
+                "Restarting shell…"
+            }
+            .to_owned()
+        } else {
+            match &status {
+                SessionStatus::Error(_) if is_ssh => "Connection lost".to_owned(),
+                SessionStatus::Error(_) => "Shell stopped".to_owned(),
+                SessionStatus::Exited(Some(c)) if !is_ssh && *c != 0 => {
+                    format!("Shell exited (code {c})")
+                }
+                SessionStatus::Exited(_) if is_ssh => "Session disconnected".to_owned(),
+                SessionStatus::Exited(_) => "Shell exited".to_owned(),
+                _ => "Disconnected".to_owned(),
+            }
         };
-        let reason: String = reason.lines().next().unwrap_or("").chars().take(80).collect();
-        let font = egui::FontId::proportional(12.5);
-        let label = "Reconnect";
-        let hint = if opts.is_focused { "  Ctrl+Shift+R" } else { "" };
-        let msg_galley = ui.fonts_mut(|f| {
-            f.layout_no_wrap(reason.clone(), font.clone(), theme.fg_muted)
-        });
+
+        let detail = if opts.reconnecting {
+            if is_ssh {
+                "Establishing a new SSH session…".to_owned()
+            } else {
+                "Starting a fresh local shell…".to_owned()
+            }
+        } else {
+            let reason = match &status {
+                SessionStatus::Error(e) => e
+                    .lines()
+                    .next()
+                    .unwrap_or("Connection lost")
+                    .chars()
+                    .take(86)
+                    .collect::<String>(),
+                _ => {
+                    if let Some(secs) = opts.auto_reconnect_in_secs {
+                        return_detail_auto(secs)
+                    } else if is_ssh {
+                        "Remote connection closed".to_owned()
+                    } else {
+                        "Shell process finished".to_owned()
+                    }
+                }
+            };
+            if opts.auto_reconnect_in_secs.is_some() && matches!(status, SessionStatus::Error(_)) {
+                let secs = opts.auto_reconnect_in_secs.unwrap_or(0);
+                format!("{reason} · Retrying in {secs}s (or press R)")
+            } else if opts.auto_reconnect_in_secs.is_some() {
+                reason
+            } else {
+                format!("{reason} · Press R to retry")
+            }
+        };
+
+        let card_w = (term_rect.width() - 32.0).clamp(220.0, 520.0);
+        let stacked = card_w < 380.0;
+        let btn_label = if opts.reconnecting {
+            "Retrying…"
+        } else if is_ssh {
+            "Reconnect"
+        } else {
+            "Restart"
+        };
+        let title_font = FontId::proportional(13.0);
+        let detail_font = FontId::proportional(11.5);
+        let btn_font = FontId::proportional(12.0);
+        let badge_font = FontId::monospace(10.5);
+
         let btn_galley = ui.fonts_mut(|f| {
-            f.layout_no_wrap(format!("{label}{hint}"), font.clone(), theme.on_accent())
+            f.layout_no_wrap(btn_label.to_owned(), btn_font.clone(), theme.on_accent())
         });
-        let btn_size = Vec2::new(btn_galley.size().x + 24.0, 28.0);
-        let total_h = msg_galley.size().y + 10.0 + btn_size.y;
-        let top = term_rect.center().y - total_h * 0.5;
+        let r_galley = (!opts.reconnecting).then(|| {
+            ui.fonts_mut(|f| f.layout_no_wrap("R".to_owned(), badge_font, theme.on_accent()))
+        });
+        let badge_w = r_galley.as_ref().map_or(0.0, |g| g.size().x + 12.0);
+        let btn_w = (btn_galley.size().x + badge_w + if opts.reconnecting { 24.0 } else { 30.0 })
+            .max(94.0)
+            .min(card_w - 32.0);
+        let btn_h = 30.0;
+
+        let text_max_w = if stacked {
+            (card_w - 34.0).max(120.0)
+        } else {
+            (card_w - 34.0 - btn_w - 14.0).max(120.0)
+        };
+        let title_galley = ui.fonts_mut(|f| f.layout(heading, title_font, theme.fg_primary, text_max_w));
+        let detail_galley = ui.fonts_mut(|f| f.layout(detail, detail_font, theme.fg_muted, text_max_w));
+        let text_h = title_galley.size().y + 4.0 + detail_galley.size().y;
+        let card_h = if stacked {
+            text_h + 12.0 + btn_h + 26.0
+        } else {
+            text_h.max(btn_h) + 28.0
+        };
+
+        let bottom_y = (term_rect.max.y - 20.0).min(rect.max.y - 16.0);
+        let center_y = (bottom_y - card_h * 0.5).max(term_rect.center().y.min(term_rect.min.y + card_h * 0.5 + 12.0));
         let card = Rect::from_center_size(
-            Pos2::new(term_rect.center().x, top + total_h * 0.5),
-            Vec2::new(
-                (msg_galley.size().x.max(btn_size.x) + 48.0).min(term_rect.width() - 16.0),
-                total_h + 28.0,
-            ),
+            Pos2::new(term_rect.center().x, center_y),
+            Vec2::new(card_w, card_h),
         );
-        painter.rect_filled(card, CornerRadius::same(12), theme.bg_surface.gamma_multiply(0.96));
+
+        let accent_bar = if opts.reconnecting {
+            theme.status_warn
+        } else {
+            theme.status_err
+        };
+        painter.add(
+            egui::Shadow {
+                offset: [0, 10],
+                blur: 26,
+                spread: 0,
+                color: Color32::from_black_alpha(if theme.is_dark_ui { 165 } else { 52 }),
+            }
+            .as_shape(card, CornerRadius::same(12)),
+        );
+        // Card stays 100% opaque (`theme.bg_surface`) so reading it never mixes with background output.
+        painter.rect_filled(card, CornerRadius::same(12), theme.bg_surface);
         painter.rect_stroke(
             card,
             CornerRadius::same(12),
-            Stroke::new(1.0, theme.border),
+            Stroke::new(1.0, accent_bar.gamma_multiply(0.55)),
             egui::StrokeKind::Inside,
         );
+        // Accent stripe along the left edge.
+        let stripe = Rect::from_min_max(
+            Pos2::new(card.min.x + 8.0, card.min.y + 10.0),
+            Pos2::new(card.min.x + 11.5, card.max.y - 10.0),
+        );
+        painter.rect_filled(stripe, CornerRadius::same(2), accent_bar);
+
+        let text_left = card.min.x + 22.0;
+        let text_top = if stacked {
+            card.min.y + 13.0
+        } else {
+            card.center().y - text_h * 0.5
+        };
+        painter.galley(Pos2::new(text_left, text_top), title_galley.clone(), theme.fg_primary);
         painter.galley(
-            Pos2::new(card.center().x - msg_galley.size().x * 0.5, top),
-            msg_galley.clone(),
+            Pos2::new(text_left, text_top + title_galley.size().y + 4.0),
+            detail_galley,
             theme.fg_muted,
         );
-        let btn_rect = Rect::from_center_size(
-            Pos2::new(card.center().x, top + msg_galley.size().y + 10.0 + btn_size.y * 0.5),
-            btn_size,
-        );
-        let btn = ui.interact(
-            btn_rect,
-            ui.make_persistent_id(("ams_reconnect", &session.id)),
-            Sense::click(),
-        );
-        let fill = if btn.hovered() { theme.accent.gamma_multiply(0.85) } else { theme.accent };
-        painter.rect_filled(btn_rect, CornerRadius::same(8), fill);
-        painter.galley(
-            Pos2::new(
-                btn_rect.center().x - btn_galley.size().x * 0.5,
-                btn_rect.center().y - btn_galley.size().y * 0.5,
-            ),
-            btn_galley,
-            theme.on_accent(),
-        );
-        if btn.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        if btn.clicked() {
-            actions.push(AppAction::ReconnectSession(session.id.clone()));
+
+        let btn_rect = if stacked {
+            Rect::from_min_size(
+                Pos2::new(text_left, card.max.y - 13.0 - btn_h),
+                Vec2::new(btn_w, btn_h),
+            )
+        } else {
+            Rect::from_min_size(
+                Pos2::new(card.max.x - 14.0 - btn_w, card.center().y - btn_h * 0.5),
+                Vec2::new(btn_w, btn_h),
+            )
+        };
+
+        if opts.reconnecting {
+            painter.rect_filled(btn_rect, CornerRadius::same(8), theme.bg_hover);
+            painter.rect_stroke(
+                btn_rect,
+                CornerRadius::same(8),
+                Stroke::new(1.0, theme.border),
+                egui::StrokeKind::Inside,
+            );
+            painter.galley_with_override_text_color(
+                Pos2::new(
+                    btn_rect.center().x - btn_galley.size().x * 0.5,
+                    btn_rect.center().y - btn_galley.size().y * 0.5,
+                ),
+                btn_galley,
+                theme.fg_muted,
+            );
+            ui.ctx().request_repaint_after(Duration::from_millis(160));
+        } else {
+            let btn = ui.interact(
+                btn_rect,
+                ui.make_persistent_id(("ams_reconnect", &session.id)),
+                Sense::click(),
+            );
+            let fill = if btn.hovered() {
+                theme.accent.gamma_multiply(0.88)
+            } else {
+                theme.accent
+            };
+            painter.rect_filled(btn_rect, CornerRadius::same(8), fill);
+            let content_w = btn_galley.size().x + if badge_w > 0.0 { badge_w + 8.0 } else { 0.0 };
+            let start_x = btn_rect.center().x - content_w * 0.5;
+            painter.galley(
+                Pos2::new(start_x, btn_rect.center().y - btn_galley.size().y * 0.5),
+                btn_galley.clone(),
+                theme.on_accent(),
+            );
+            if let Some(rg) = r_galley {
+                let badge_rect = Rect::from_min_size(
+                    Pos2::new(start_x + btn_galley.size().x + 8.0, btn_rect.center().y - 9.0),
+                    Vec2::new(badge_w, 18.0),
+                );
+                painter.rect_filled(
+                    badge_rect,
+                    CornerRadius::same(4),
+                    theme.on_accent().gamma_multiply(0.18),
+                );
+                painter.galley(
+                    Pos2::new(
+                        badge_rect.center().x - rg.size().x * 0.5,
+                        badge_rect.center().y - rg.size().y * 0.5,
+                    ),
+                    rg,
+                    theme.on_accent(),
+                );
+            }
+            if btn.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if btn.clicked() {
+                result.clicked = true;
+                actions.push(AppAction::ReconnectSession(session.id.clone()));
+            }
         }
     }
 
     let _ = cols;
     result
+}
+
+fn return_detail_auto(secs: u64) -> String {
+    format!("Retrying automatically in {secs}s · Press R to retry now")
+}
+
+/// Handles keyboard shortcuts while a terminal session is disconnected/exited:
+/// plain `R` retries/reconnects, `Ctrl+C`/`Copy` copies selected scrollback,
+/// and `PageUp`/`PageDown` scrolls history without emitting PTY bytes.
+fn dead_terminal_key_actions(
+    session: &SessionHandle,
+    events: &[egui::Event],
+    reconnecting: bool,
+    rows: usize,
+    result: &mut TerminalWidgetResult,
+) -> bool {
+    let mut retry = false;
+    for ev in events {
+        match ev {
+            egui::Event::Copy => {
+                let mut term = session.terminal.term.lock();
+                if let Some(txt) = term.selection_to_string()
+                    && !txt.is_empty()
+                {
+                    result.copied_text = Some(txt);
+                }
+                term.selection = None;
+            }
+            egui::Event::Key {
+                key,
+                pressed: true,
+                repeat,
+                modifiers,
+                ..
+            } => {
+                let plain = !modifiers.ctrl && !modifiers.alt && !modifiers.command;
+                if *key == Key::R && plain && !*repeat && !reconnecting {
+                    retry = true;
+                } else if *key == Key::C && modifiers.ctrl && !modifiers.alt {
+                    let mut term = session.terminal.term.lock();
+                    if let Some(txt) = term.selection_to_string()
+                        && !txt.is_empty()
+                    {
+                        result.copied_text = Some(txt);
+                    }
+                    term.selection = None;
+                } else if *key == Key::PageUp {
+                    session
+                        .terminal
+                        .scroll_display(Scroll::Delta((rows / 2).max(1) as i32));
+                } else if *key == Key::PageDown {
+                    session
+                        .terminal
+                        .scroll_display(Scroll::Delta(-((rows / 2).max(1) as i32)));
+                }
+            }
+            _ => {}
+        }
+    }
+    retry
 }
 
 trait SignHelper {
@@ -2195,6 +2464,7 @@ mod tests {
                     TerminalPaneOpts {
                         pane_id: 1,
                         is_split: false,
+                        can_close: false,
                         font_size: 14.0,
                         is_focused: true,
                         multi_exec_active: false,
@@ -2206,6 +2476,8 @@ mod tests {
                         cursor_style: ams_core::CursorStyle::Bar,
                         cursor_smooth: false,
                         recording: false,
+                        reconnecting: false,
+                        auto_reconnect_in_secs: None,
                     },
                     &mut actions,
                 );
@@ -2420,14 +2692,7 @@ mod tests {
         let session = test_session();
         session.terminal.feed_bytes(b"hello world");
 
-        let mut res_no_sel = TerminalWidgetResult {
-            clicked: false,
-            resized_to: None,
-            bytes_to_send: Vec::new(),
-            copied_text: None,
-            paste_requested: false,
-            open_url: None,
-        };
+        let mut res_no_sel = TerminalWidgetResult::default();
         process_terminal_events(
             &session,
             TermMode::empty(),
@@ -2446,14 +2711,7 @@ mod tests {
             sel.update(Point::new(Line(0), Column(4)), Side::Right);
             term.selection = Some(sel);
         }
-        let mut res_with_sel = TerminalWidgetResult {
-            clicked: false,
-            resized_to: None,
-            bytes_to_send: Vec::new(),
-            copied_text: None,
-            paste_requested: false,
-            open_url: None,
-        };
+        let mut res_with_sel = TerminalWidgetResult::default();
         process_terminal_events(
             &session,
             TermMode::empty(),
@@ -2491,10 +2749,7 @@ mod tests {
         assert_eq!(session.terminal.term.lock().selection_to_string().as_deref(), None);
 
         // The shell must not receive anything (it would print "D").
-        let mut res = TerminalWidgetResult {
-            clicked: false, resized_to: None, bytes_to_send: Vec::new(),
-            copied_text: None, paste_requested: false, open_url: None,
-        };
+        let mut res = TerminalWidgetResult::default();
         process_terminal_events(
             &session, TermMode::empty(), 24, ctrl_shift,
             &[press(Key::ArrowLeft, ctrl_shift), press(Key::ArrowLeft, shift)], &mut res,
@@ -2516,14 +2771,7 @@ mod tests {
         };
 
         // Spanish AltGr+1 ('|'): Key::Num1 + Text("|") must emit only b"|".
-        let mut altgr_res = TerminalWidgetResult {
-            clicked: false,
-            resized_to: None,
-            bytes_to_send: Vec::new(),
-            copied_text: None,
-            paste_requested: false,
-            open_url: None,
-        };
+        let mut altgr_res = TerminalWidgetResult::default();
         process_terminal_events(
             &session,
             TermMode::empty(),
@@ -2544,14 +2792,7 @@ mod tests {
         assert_eq!(altgr_res.bytes_to_send, b"|");
 
         // Left Alt+b (word-backward): Key::B + Text("b") must emit b"\x1bb".
-        let mut meta_res = TerminalWidgetResult {
-            clicked: false,
-            resized_to: None,
-            bytes_to_send: Vec::new(),
-            copied_text: None,
-            paste_requested: false,
-            open_url: None,
-        };
+        let mut meta_res = TerminalWidgetResult::default();
         process_terminal_events(
             &session,
             TermMode::empty(),
@@ -2570,6 +2811,43 @@ mod tests {
             &mut meta_res,
         );
         assert_eq!(meta_res.bytes_to_send, b"\x1bb");
+    }
+
+    #[test]
+    fn pressing_r_on_disconnected_terminal_triggers_reconnect_without_sending_bytes() {
+        let session = test_session();
+        session.set_status(SessionStatus::Error("Connection lost".into()));
+        let mut res = TerminalWidgetResult::default();
+        let retry = super::dead_terminal_key_actions(
+            &session,
+            &[press(Key::R, Modifiers::NONE), egui::Event::Text("r".into())],
+            false,
+            24,
+            &mut res,
+        );
+        assert!(retry);
+        assert!(res.bytes_to_send.is_empty());
+    }
+
+    #[test]
+    fn ctrl_r_and_in_flight_reconnect_do_not_trigger_r_retry() {
+        let session = test_session();
+        session.set_status(SessionStatus::Exited(None));
+        let mut res = TerminalWidgetResult::default();
+        assert!(!super::dead_terminal_key_actions(
+            &session,
+            &[press(Key::R, Modifiers::CTRL)],
+            false,
+            24,
+            &mut res,
+        ));
+        assert!(!super::dead_terminal_key_actions(
+            &session,
+            &[press(Key::R, Modifiers::NONE)],
+            true,
+            24,
+            &mut res,
+        ));
     }
 }
 

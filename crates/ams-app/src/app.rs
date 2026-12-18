@@ -28,9 +28,10 @@ use crate::modals::{
 };
 use crate::pixel_icons::{PixelIcon, PixelIconAtlas};
 use crate::sidebar::{SidebarState, render_sftp_island, render_sidebar_drawer};
-use crate::split_pane::{LayoutPreset, PaneId, PaneNode, SplitDir};
+use crate::split_pane::{LayoutPreset, PaneId, SplitDir};
 use crate::terminal_widget::{TerminalPaneOpts, TerminalViewState, render_terminal_pane};
 use crate::theme::AppTheme;
+use crate::tiling::{DropTarget, TileKind, TileNode, resolve_drop_target, spatial_neighbor};
 
 pub enum BgMessage {
     UpdateChecked {
@@ -156,6 +157,10 @@ pub enum BgMessage {
     TelemetrySample {
         session_id: SessionId,
         sample: Result<Option<ServerTelemetry>, String>,
+    },
+    ReconnectFailed {
+        old_session_id: SessionId,
+        error: String,
     },
 }
 
@@ -391,13 +396,289 @@ struct PendingDrop {
 
 struct TabWorkspace {
     id: u64,
-    root: PaneNode,
+    tiles: TileNode,
+    pane_sessions: HashMap<PaneId, Option<SessionId>>,
     active_pane: PaneId,
+    focused_tile: TileKind,
+    /// Workspace rect of the last layout, to keep list tiles' pixel size on resize.
+    tiles_rect: Option<Rect>,
 }
 
 impl TabWorkspace {
+    fn new(id: u64, pane_id: PaneId, session_id: Option<SessionId>) -> Self {
+        let mut pane_sessions = HashMap::new();
+        pane_sessions.insert(pane_id, session_id);
+        Self {
+            id,
+            tiles: TileNode::Leaf(TileKind::Terminal(pane_id)),
+            pane_sessions,
+            active_pane: pane_id,
+            focused_tile: TileKind::Terminal(pane_id),
+            tiles_rect: None,
+        }
+    }
+
     fn active_session_id(&self) -> Option<SessionId> {
-        self.root.find_session(self.active_pane)
+        self.find_session(self.active_pane)
+    }
+
+    fn find_session(&self, pid: PaneId) -> Option<SessionId> {
+        self.pane_sessions.get(&pid).and_then(|s| s.clone())
+    }
+
+    fn set_pane_session(&mut self, pid: PaneId, sid: SessionId) -> bool {
+        if let std::collections::hash_map::Entry::Occupied(mut e) = self.pane_sessions.entry(pid)
+        {
+            e.insert(Some(sid));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn collect_session_ids(&self, out: &mut Vec<SessionId>) {
+        for pid in self.tiles.terminal_pane_ids() {
+            if let Some(Some(sid)) = self.pane_sessions.get(&pid) {
+                out.push(sid.clone());
+            }
+        }
+    }
+
+    fn collect_leaves(&self, out: &mut Vec<(PaneId, Option<SessionId>)>) {
+        for pid in self.tiles.terminal_pane_ids() {
+            out.push((pid, self.find_session(pid)));
+        }
+    }
+
+    fn pane_of_session(&self, sid: &str) -> Option<PaneId> {
+        self.tiles.terminal_pane_ids().into_iter().find(|pid| {
+            self.pane_sessions
+                .get(pid)
+                .and_then(|s| s.as_deref())
+                == Some(sid)
+        })
+    }
+
+    fn leaf_count(&self) -> usize {
+        self.tiles.terminal_count()
+    }
+
+    fn first_pane_id(&self) -> PaneId {
+        self.tiles.first_terminal().unwrap_or(self.active_pane)
+    }
+
+    fn current_preset(&self) -> LayoutPreset {
+        self.tiles.current_terminal_preset()
+    }
+
+    fn split_pane(
+        &mut self,
+        target: PaneId,
+        dir: SplitDir,
+        new_pane: PaneId,
+        sid: Option<SessionId>,
+    ) -> bool {
+        if self.tiles.split_tile(
+            &TileKind::Terminal(target),
+            dir,
+            TileKind::Terminal(new_pane),
+            false,
+            0.5,
+        ) {
+            self.pane_sessions.insert(new_pane, sid);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn close_pane(&mut self, pid: PaneId) -> bool {
+        if self.tiles.terminal_count() <= 1 || !self.tiles.contains(&TileKind::Terminal(pid)) {
+            return false;
+        }
+        let _ = self.tiles.remove_tile(&TileKind::Terminal(pid));
+        self.pane_sessions.remove(&pid);
+        if self.active_pane == pid {
+            self.active_pane = self.first_pane_id();
+        }
+        if self.focused_tile == TileKind::Terminal(pid) {
+            self.focused_tile = TileKind::Terminal(self.active_pane);
+        }
+        true
+    }
+
+    fn replace_terminal_subtree(node: &mut TileNode, anchor: PaneId, replacement: TileNode) -> bool {
+        match node {
+            TileNode::Leaf(TileKind::Terminal(pid)) if *pid == anchor => {
+                *node = replacement;
+                true
+            }
+            TileNode::Leaf(_) => false,
+            TileNode::Split { first, second, .. } => {
+                Self::replace_terminal_subtree(first, anchor, replacement.clone())
+                    || Self::replace_terminal_subtree(second, anchor, replacement)
+            }
+        }
+    }
+
+    fn apply_preset(
+        &mut self,
+        preset: LayoutPreset,
+        alloc_id: &mut impl FnMut() -> PaneId,
+    ) -> (Vec<PaneId>, Vec<SessionId>, PaneId) {
+        let mut leaves = Vec::new();
+        self.collect_leaves(&mut leaves);
+        if let Some(pos) = leaves.iter().position(|(id, _)| *id == self.active_pane) {
+            let active = leaves.remove(pos);
+            leaves.insert(0, active);
+        }
+
+        let want = match preset {
+            LayoutPreset::Single => 1,
+            LayoutPreset::TwoCols | LayoutPreset::TwoRows => 2,
+            LayoutPreset::FourGrid => 4,
+        };
+
+        let mut removed_sessions = Vec::new();
+        while leaves.len() > want {
+            if let Some((pid, sid)) = leaves.pop() {
+                let _ = self.tiles.remove_tile(&TileKind::Terminal(pid));
+                self.pane_sessions.remove(&pid);
+                if let Some(s) = sid {
+                    removed_sessions.push(s);
+                }
+            }
+        }
+
+        let mut need_spawn = Vec::new();
+        while leaves.len() < want {
+            let nid = alloc_id();
+            need_spawn.push(nid);
+            self.pane_sessions.insert(nid, None);
+            leaves.push((nid, None));
+        }
+
+        let focus_pane = leaves.first().map(|(id, _)| *id).unwrap_or(self.active_pane);
+        let term_root = match preset {
+            LayoutPreset::Single => TileNode::Leaf(TileKind::Terminal(leaves[0].0)),
+            LayoutPreset::TwoCols => TileNode::Split {
+                dir: SplitDir::Horizontal,
+                ratio: 0.5,
+                first: Box::new(TileNode::Leaf(TileKind::Terminal(leaves[0].0))),
+                second: Box::new(TileNode::Leaf(TileKind::Terminal(leaves[1].0))),
+            },
+            LayoutPreset::TwoRows => TileNode::Split {
+                dir: SplitDir::Vertical,
+                ratio: 0.5,
+                first: Box::new(TileNode::Leaf(TileKind::Terminal(leaves[0].0))),
+                second: Box::new(TileNode::Leaf(TileKind::Terminal(leaves[1].0))),
+            },
+            LayoutPreset::FourGrid => {
+                let top = TileNode::Split {
+                    dir: SplitDir::Horizontal,
+                    ratio: 0.5,
+                    first: Box::new(TileNode::Leaf(TileKind::Terminal(leaves[0].0))),
+                    second: Box::new(TileNode::Leaf(TileKind::Terminal(leaves[1].0))),
+                };
+                let bottom = TileNode::Split {
+                    dir: SplitDir::Horizontal,
+                    ratio: 0.5,
+                    first: Box::new(TileNode::Leaf(TileKind::Terminal(leaves[2].0))),
+                    second: Box::new(TileNode::Leaf(TileKind::Terminal(leaves[3].0))),
+                };
+                TileNode::Split {
+                    dir: SplitDir::Vertical,
+                    ratio: 0.5,
+                    first: Box::new(top),
+                    second: Box::new(bottom),
+                }
+            }
+        };
+
+        let surviving = self.tiles.terminal_pane_ids();
+        let anchor = surviving
+            .iter()
+            .copied()
+            .find(|pid| *pid == focus_pane)
+            .or_else(|| surviving.first().copied())
+            .unwrap_or(focus_pane);
+
+        for pid in surviving {
+            if pid != anchor {
+                let _ = self.tiles.remove_tile(&TileKind::Terminal(pid));
+            }
+        }
+        if !Self::replace_terminal_subtree(&mut self.tiles, anchor, term_root.clone()) {
+            self.tiles = term_root;
+        }
+        self.active_pane = focus_pane;
+        self.focused_tile = TileKind::Terminal(focus_pane);
+        (need_spawn, removed_sessions, focus_pane)
+    }
+
+    fn sync_panels(
+        &mut self,
+        show_sessions: bool,
+        show_files: bool,
+        show_editor: bool,
+        body_w: f32,
+        island_w: &[f32; 3],
+        default_split_ratio: f32,
+    ) {
+        let bw = body_w.max(600.0);
+        if show_sessions && !self.tiles.contains(&TileKind::Sessions) {
+            // Narrow windows: the session list yields space to the terminals.
+            let r = (island_w[0] / bw).clamp(0.16, 0.22);
+            self.tiles
+                .dock_at_root(SplitDir::Horizontal, TileKind::Sessions, true, r);
+        } else if !show_sessions && self.tiles.contains(&TileKind::Sessions) {
+            let _ = self.tiles.remove_tile(&TileKind::Sessions);
+        }
+
+        if show_files && !self.tiles.contains(&TileKind::Files) {
+            let r = (island_w[1] / bw).clamp(0.18, 0.38);
+            self.tiles
+                .dock_at_root(SplitDir::Horizontal, TileKind::Files, false, 1.0 - r);
+        } else if !show_files && self.tiles.contains(&TileKind::Files) {
+            let _ = self.tiles.remove_tile(&TileKind::Files);
+        }
+
+        if show_editor && !self.tiles.contains(&TileKind::Editor) {
+            let r = default_split_ratio.clamp(0.25, 0.75);
+            if !self.tiles.split_terminal_group(SplitDir::Horizontal, TileKind::Editor, false, r) {
+                self.tiles
+                    .dock_at_root(SplitDir::Horizontal, TileKind::Editor, false, r);
+            }
+        } else if !show_editor && self.tiles.contains(&TileKind::Editor) {
+            let _ = self.tiles.remove_tile(&TileKind::Editor);
+        }
+
+        if !self.tiles.contains(&self.focused_tile) {
+            self.focused_tile = TileKind::Terminal(self.active_pane);
+        }
+    }
+
+    fn reset_layout(
+        &mut self,
+        show_sessions: bool,
+        show_files: bool,
+        show_editor: bool,
+        body_w: f32,
+        island_w: &[f32; 3],
+        default_split_ratio: f32,
+    ) {
+        let _ = self.tiles.remove_tile(&TileKind::Sessions);
+        let _ = self.tiles.remove_tile(&TileKind::Files);
+        let _ = self.tiles.remove_tile(&TileKind::Editor);
+        self.sync_panels(
+            show_sessions,
+            show_files,
+            show_editor,
+            body_w,
+            island_w,
+            default_split_ratio,
+        );
+        self.tiles.equalize_ratios();
     }
 
     fn tab_title(&self, manager: &SessionManager) -> String {
@@ -464,18 +745,25 @@ pub struct AmsTermApp {
     reconnect_tries: HashMap<String, (usize, Instant)>,
     /// Reconnects scheduled: session id → when to try.
     reconnect_at: HashMap<SessionId, Instant>,
+    /// Sessions currently running an explicit or automatic reconnect/restart attempt.
+    reconnecting: HashSet<SessionId>,
     /// Files dropped on an SSH terminal, waiting for "upload or open?".
     pending_drop: Option<PendingDrop>,
-    /// Island currently being dragged to the other side of the workspace.
+    /// Island currently being dragged to the other side of the Home workspace.
     island_drag: Option<IslandDrag>,
-    /// Last drawn width (incl. margins) of the sessions / files islands.
+    /// Floating tile currently being dragged in the 2D BSP tiling workspace.
+    tile_drag: Option<(TileKind, String)>,
+    /// Last rendered leaf rects for spatial tile navigation (`Ctrl+Alt+Arrows`).
+    last_tile_rects: Vec<(TileKind, Rect)>,
+    /// Last drawn width (incl. margins) of the sessions / files / editor islands.
     island_w: [f32; 3],
     /// Where each settled column was last frame; used to pick the drop slot.
     col_rects: Vec<(ams_core::LayoutPane, Rect)>,
     /// Place the dock from settings on the next frame (startup / reset); afterwards egui remembers drags.
     dock_place: bool,
     dock_last_screen: Vec2,
-    applied_glass: Option<bool>,
+    applied_glass: Option<(bool, bool)>,
+    frame_count: u32,
     backdrop_tex: Option<(ams_core::BackdropStyle, bool, egui::TextureHandle)>,
     clipboard: Option<arboard::Clipboard>,
     bg_tx: mpsc::UnboundedSender<BgMessage>,
@@ -560,7 +848,7 @@ impl AmsTermApp {
                 e
             },
             editor_close_after_save: Default::default(),
-            editor_split: false,
+            editor_split: true,
             editor_split_ratio: 0.5,
             editor_focus: true,
             multi_exec: false,
@@ -584,13 +872,17 @@ impl AmsTermApp {
             recordings: HashMap::new(),
             reconnect_tries: HashMap::new(),
             reconnect_at: HashMap::new(),
+            reconnecting: HashSet::new(),
             pending_drop: None,
             island_drag: None,
+            tile_drag: None,
+            last_tile_rects: Vec::new(),
             island_w: [300.0, 360.0, 520.0],
             col_rects: Vec::new(),
             dock_place: true,
             dock_last_screen: Vec2::ZERO,
             applied_glass: None,
+            frame_count: 0,
             backdrop_tex: None,
             clipboard: arboard::Clipboard::new().ok(),
             bg_tx,
@@ -695,7 +987,7 @@ impl AmsTermApp {
         let mut active = 0usize;
         for (ti, tab) in self.tabs.iter().enumerate() {
             let mut sids = Vec::new();
-            tab.root.collect_session_ids(&mut sids);
+            tab.collect_session_ids(&mut sids);
             for sid in sids {
                 let Some(sess) = self.manager.get_session(&sid) else { continue };
                 let entry = match &sess.kind {
@@ -739,7 +1031,7 @@ impl AmsTermApp {
         let visible = if self.show_home { None } else { Some(self.active_tab_idx) };
         for (idx, tab) in self.tabs.iter().enumerate() {
             let mut sids = Vec::new();
-            tab.root.collect_session_ids(&mut sids);
+            tab.collect_session_ids(&mut sids);
             for sid in sids {
                 let Some(sess) = self.manager.get_session(&sid) else { continue };
                 let seq = sess.current_seq();
@@ -836,6 +1128,17 @@ impl AmsTermApp {
         target_pane: Option<(u64, PaneId)>,
         focus: bool,
     ) {
+        self.spawn_local_inner(shell, title, target_pane, focus, None);
+    }
+
+    fn spawn_local_inner(
+        &self,
+        shell: &str,
+        title: Option<String>,
+        target_pane: Option<(u64, PaneId)>,
+        focus: bool,
+        reconnect_of: Option<SessionId>,
+    ) {
         let manager = self.manager.clone();
         let tx = self.bg_tx.clone();
         let ctx = self.egui_ctx.clone();
@@ -854,7 +1157,15 @@ impl AmsTermApp {
                     });
                 }
                 Err(e) => {
-                    let _ = tx.send(BgMessage::ErrorToast(format!("Local spawn failed: {e}")));
+                    let msg = format!("Local spawn failed: {e}");
+                    if let Some(old_session_id) = reconnect_of {
+                        let _ = tx.send(BgMessage::ReconnectFailed {
+                            old_session_id,
+                            error: msg,
+                        });
+                    } else {
+                        let _ = tx.send(BgMessage::ErrorToast(msg));
+                    }
                 }
             }
             if let Some(c) = ctx {
@@ -868,6 +1179,16 @@ impl AmsTermApp {
         req: OpenSshRequest,
         target_pane: Option<(u64, PaneId)>,
         focus: bool,
+    ) {
+        self.spawn_ssh_inner(req, target_pane, focus, None);
+    }
+
+    fn spawn_ssh_inner(
+        &self,
+        req: OpenSshRequest,
+        target_pane: Option<(u64, PaneId)>,
+        focus: bool,
+        reconnect_of: Option<SessionId>,
     ) {
         let manager = self.manager.clone();
         let tx = self.bg_tx.clone();
@@ -890,7 +1211,15 @@ impl AmsTermApp {
                     });
                 }
                 Err(e) => {
-                    let _ = tx.send(BgMessage::ErrorToast(friendly_ssh_error(&e.to_string(), &target)));
+                    let msg = friendly_ssh_error(&e.to_string(), &target);
+                    if let Some(old_session_id) = reconnect_of {
+                        let _ = tx.send(BgMessage::ReconnectFailed {
+                            old_session_id,
+                            error: msg,
+                        });
+                    } else {
+                        let _ = tx.send(BgMessage::ErrorToast(msg));
+                    }
                 }
             }
             if let Some(c) = ctx {
@@ -913,11 +1242,12 @@ impl AmsTermApp {
     fn goto_session_terminal(&mut self, sid: &str, ctx: &egui::Context) -> bool {
         for (idx, tab) in self.tabs.iter_mut().enumerate() {
             let mut leaves = Vec::new();
-            tab.root.collect_leaves(&mut leaves);
+            tab.collect_leaves(&mut leaves);
             if let Some((pid, _)) = leaves.into_iter().find(|(_, s)| s.as_deref() == Some(sid)) {
                 self.active_tab_idx = idx;
                 self.show_home = false;
                 tab.active_pane = pid;
+                tab.focused_tile = TileKind::Terminal(pid);
                 self.manager.set_active_session_id(Some(sid.to_string()));
                 self.reveal_terminal();
                 self.clear_text_edit_focus(ctx);
@@ -939,14 +1269,17 @@ impl AmsTermApp {
         // both sync_external_sessions and BgMessage::SessionOpened observe the same session).
         if let Some(existing_idx) = self.tabs.iter().position(|t| {
             let mut sids = Vec::new();
-            t.root.collect_session_ids(&mut sids);
+            t.collect_session_ids(&mut sids);
             sids.contains(&sid)
         }) {
             self.known_sessions.insert(sid.clone());
+            self.reconnecting.remove(&sid);
             if focus {
                 self.active_tab_idx = existing_idx;
                 self.show_home = false;
                 self.reveal_terminal();
+                let pid = self.tabs[existing_idx].active_pane;
+                self.tabs[existing_idx].focused_tile = TileKind::Terminal(pid);
                 self.manager.set_active_session_id(Some(sid));
                 if let Some(ctx) = self.egui_ctx.clone() {
                     self.clear_text_edit_focus(&ctx);
@@ -958,8 +1291,8 @@ impl AmsTermApp {
         if let Some((tab_id, pane_id)) = target_pane
             && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id)
         {
-            let old_sid = tab.root.find_session(pane_id);
-            if set_pane_session(&mut tab.root, pane_id, sid.clone()) {
+            let old_sid = tab.find_session(pane_id);
+            if tab.set_pane_session(pane_id, sid.clone()) {
                 // Replacing a dead session (reconnect): carry its editor files over and drop it.
                 if let Some(old) = old_sid
                     && old != sid
@@ -971,6 +1304,8 @@ impl AmsTermApp {
                             ams_core::SessionStatus::Exited(_) | ams_core::SessionStatus::Error(_)
                         ))
                 {
+                    self.reconnecting.remove(&old);
+                    self.reconnect_at.remove(&old);
                     self.editor.remap_session(&old, &sid);
                     self.pane_views.remove(&old);
                     let mgr = self.manager.clone();
@@ -982,13 +1317,16 @@ impl AmsTermApp {
         }
         if let Some((tab_id, pane_id)) = target_pane
             && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id)
-            && tab.root.find_session(pane_id).as_deref() == Some(sid.as_str())
+            && tab.find_session(pane_id).as_deref() == Some(sid.as_str())
         {
             self.known_sessions.insert(sid.clone());
+            self.reconnecting.remove(&sid);
             self.pane_views.entry(sid.clone()).or_default();
             if focus {
                 tab.active_pane = pane_id;
+                tab.focused_tile = TileKind::Terminal(pane_id);
                 self.show_home = false;
+                self.editor_focus = false;
                 self.manager.set_active_session_id(Some(sid));
                 if let Some(ctx) = self.egui_ctx.clone() {
                     self.clear_text_edit_focus(&ctx);
@@ -1002,15 +1340,12 @@ impl AmsTermApp {
         }
 
         self.known_sessions.insert(sid.clone());
+        self.reconnecting.remove(&sid);
         self.pane_views.entry(sid.clone()).or_default();
 
         let tab_id = self.alloc_tab_id();
         let pane_id = self.alloc_pane_id();
-        self.tabs.push(TabWorkspace {
-            id: tab_id,
-            root: PaneNode::single(pane_id, Some(sid.clone())),
-            active_pane: pane_id,
-        });
+        self.tabs.push(TabWorkspace::new(tab_id, pane_id, Some(sid.clone())));
         if focus || self.tabs.len() == 1 {
             self.active_tab_idx = self.tabs.len() - 1;
             self.show_home = false;
@@ -1349,6 +1684,16 @@ impl AmsTermApp {
                         Err(_) => {}
                     }
                 }
+                BgMessage::ReconnectFailed {
+                    old_session_id,
+                    error,
+                } => {
+                    self.reconnecting.remove(&old_session_id);
+                    if let Some(sess) = self.manager.get_session(&old_session_id) {
+                        sess.set_status(ams_core::SessionStatus::Error(error.clone()));
+                    }
+                    self.set_error_toast(error);
+                }
             }
         }
     }
@@ -1358,7 +1703,7 @@ impl AmsTermApp {
     fn sync_external_sessions(&mut self) {
         let mut split_bound: Vec<SessionId> = Vec::new();
         for t in &self.tabs {
-            t.root.collect_session_ids(&mut split_bound);
+            t.collect_session_ids(&mut split_bound);
         }
 
         let live_ids: Vec<SessionId> = self.manager.session_ids();
@@ -1391,7 +1736,7 @@ impl AmsTermApp {
             self.renaming_tab = None;
         }
         let mut sids = Vec::new();
-        tab.root.collect_session_ids(&mut sids);
+        tab.collect_session_ids(&mut sids);
         let manager = self.manager.clone();
         self.runtime.spawn(async move {
             for sid in sids {
@@ -2308,6 +2653,9 @@ impl AmsTermApp {
 
     /// Re-reads a document from its origin. `user=true` replaces unsaved edits.
     fn editor_reload(&mut self, doc_id: u64, ctx: &egui::Context) {
+        if let Some(d) = self.editor.doc_mut(doc_id) {
+            d.clear_chunk_cache();
+        }
         // A windowed file reloads the window you're looking at.
         let start = self.editor.docs.iter().find(|d| d.id == doc_id).and_then(|d| {
             d.tail_of.map(|_| d.win_start)
@@ -2317,13 +2665,31 @@ impl AmsTermApp {
 
     /// Moves the visible window of a huge file.
     fn editor_move_window(&mut self, doc_id: u64, mv: WindowMove, ctx: &egui::Context) {
-        let Some(d) = self.editor.doc_mut(doc_id) else { return };
-        let Some(_total) = d.tail_of else { return };
-        if d.dirty {
+        let step = WINDOW_BYTES as u64;
+        let cached = {
+            let Some(d) = self.editor.doc_mut(doc_id) else { return };
+            let Some(total) = d.tail_of else { return };
+            if d.dirty {
+                return;
+            }
+            d.cache_current_window();
+            if mv != WindowMove::End {
+                d.follow = false;
+            }
+            d.find_cached_chunk(mv, step).map(|c| (c, total))
+        };
+        if let Some((c, total)) = cached {
+            if let Some(d) = self.editor.doc_mut(doc_id) {
+                d.poll_inflight = false;
+            }
+            let to_end = matches!(mv, WindowMove::Earlier | WindowMove::End);
+            self.editor.reload(doc_id, c.bytes, c.stamp, Some(total), c.win_start, to_end);
+            self.editor_ensure_line_base(doc_id, ctx);
+            ctx.request_repaint();
             return;
         }
+        let Some(d) = self.editor.doc_mut(doc_id) else { return };
         let cur = d.win_start;
-        let step = WINDOW_BYTES as u64;
         let (start, to_end) = match mv {
             WindowMove::Start => (Some(0), false),
             WindowMove::Earlier => (Some(cur.saturating_sub(step)), true),
@@ -2332,9 +2698,6 @@ impl AmsTermApp {
             WindowMove::End => (None, true),
             WindowMove::Seek(at) => (Some(at), false),
         };
-        if mv != WindowMove::End {
-            d.follow = false;
-        }
         self.editor_fetch(doc_id, true, ctx, start, to_end);
     }
 
@@ -2485,6 +2848,7 @@ impl AmsTermApp {
             alive
         });
         self.reconnect_at.retain(|k, _| live_ids.contains(k));
+        self.reconnecting.retain(|k| live_ids.contains(k));
         self.known_sessions.retain(|k| live_ids.contains(k));
         self.seen_seq.retain(|k, _| live_ids.contains(k));
         self.pane_views.retain(|k, _| live_ids.contains(k));
@@ -2537,7 +2901,10 @@ impl AmsTermApp {
                 }
                 continue;
             }
-            if !settings.auto_reconnect || self.reconnect_at.contains_key(&id) {
+            if !settings.auto_reconnect
+                || self.reconnect_at.contains_key(&id)
+                || self.reconnecting.contains(&id)
+            {
                 continue;
             }
             let (errored, exit) = match &status {
@@ -2829,7 +3196,7 @@ impl AmsTermApp {
         let mut targets = Vec::new();
         let tab_idx = self.active_tab_idx.min(self.tabs.len() - 1);
         if broadcast || self.multi_exec {
-            self.tabs[tab_idx].root.collect_session_ids(&mut targets);
+            self.tabs[tab_idx].collect_session_ids(&mut targets);
         } else if let Some(sid) = self.tabs[tab_idx].active_session_id() {
             targets.push(sid);
         }
@@ -2991,11 +3358,10 @@ impl AmsTermApp {
                         let new_pane = self.alloc_pane_id();
                         let tab_id = self.tabs[tab_idx].id;
                         let target = self.tabs[tab_idx].active_pane;
-                        if self.tabs[tab_idx]
-                            .root
-                            .split_pane(target, dir, new_pane, None)
-                        {
+                        if self.tabs[tab_idx].split_pane(target, dir, new_pane, None) {
                             self.tabs[tab_idx].active_pane = new_pane;
+                            self.tabs[tab_idx].focused_tile = TileKind::Terminal(new_pane);
+                            self.editor_focus = false;
                             self.launch_saved(&saved_id, Some((tab_id, new_pane)));
                         }
                     }
@@ -3760,10 +4126,8 @@ impl AmsTermApp {
                     let tab_idx = self.active_tab_idx.min(self.tabs.len() - 1);
                     let mut next_id = self.next_pane_id;
                     let tab_id = self.tabs[tab_idx].id;
-                    let active_pane = self.tabs[tab_idx].active_pane;
-                    let (need_spawn, removed, focus_pane) = self.tabs[tab_idx].root.apply_preset(
+                    let (need_spawn, removed, _focus_pane) = self.tabs[tab_idx].apply_preset(
                         preset,
-                        active_pane,
                         &mut || {
                             let id = next_id;
                             next_id += 1;
@@ -3771,7 +4135,6 @@ impl AmsTermApp {
                         },
                     );
                     self.next_pane_id = next_id;
-                    self.tabs[tab_idx].active_pane = focus_pane;
                     let mgr = self.manager.clone();
                     if !removed.is_empty() {
                         self.runtime.spawn(async move {
@@ -3791,8 +4154,10 @@ impl AmsTermApp {
                         let target_pane = tab.active_pane;
                         let new_pane = self.next_pane_id;
                         self.next_pane_id += 1;
-                        if tab.root.split_pane(target_pane, dir, new_pane, None) {
+                        if tab.split_pane(target_pane, dir, new_pane, None) {
                             tab.active_pane = new_pane;
+                            tab.focused_tile = TileKind::Terminal(new_pane);
+                            self.editor_focus = false;
                             self.spawn_local_into(
                                 "powershell",
                                 None,
@@ -3805,20 +4170,43 @@ impl AmsTermApp {
                 AppAction::ClosePane(pid) => {
                     if !self.tabs.is_empty() {
                         let tab_idx = self.active_tab_idx.min(self.tabs.len() - 1);
-                        if self.tabs[tab_idx].root.leaf_count() <= 1 {
+                        if self.tabs[tab_idx].leaf_count() <= 1 {
                             self.close_tab(tab_idx);
                         } else {
-                            let sid_opt = self.tabs[tab_idx].root.find_session(pid);
-                            self.tabs[tab_idx].root.close_pane(pid);
-                            self.tabs[tab_idx].active_pane =
-                                self.tabs[tab_idx].root.first_pane_id();
-                            if let Some(sid) = sid_opt {
+                            let sid_opt = self.tabs[tab_idx].find_session(pid);
+                            if self.tabs[tab_idx].close_pane(pid)
+                                && let Some(sid) = sid_opt
+                            {
                                 let mgr = self.manager.clone();
                                 self.runtime.spawn(async move {
                                     let _ = mgr.close_session(&sid).await;
                                 });
                             }
                         }
+                    }
+                }
+                AppAction::EqualizeTiles => {
+                    if !self.tabs.is_empty() && !self.show_home {
+                        let idx = self.active_tab_idx.min(self.tabs.len() - 1);
+                        self.tabs[idx].tiles.equalize_ratios();
+                        self.set_toast("Equalized tile sizes");
+                    }
+                }
+                AppAction::ResetTilingLayout => {
+                    if !self.tabs.is_empty() && !self.show_home {
+                        let idx = self.active_tab_idx.min(self.tabs.len() - 1);
+                        let editor_shown = self.editor.is_active() && self.editor_split;
+                        let body_w = ctx.content_rect().width();
+                        let default_r = self.editor_split_ratio.clamp(0.25, 0.75);
+                        self.tabs[idx].reset_layout(
+                            self.sidebar_visible,
+                            self.sftp_visible,
+                            editor_shown,
+                            body_w,
+                            &self.island_w,
+                            default_r,
+                        );
+                        self.set_toast("Tiling layout reset");
                     }
                 }
                 AppAction::ToggleMultiExec => {
@@ -3850,37 +4238,60 @@ impl AmsTermApp {
                     }
                 }
                 AppAction::ReconnectSession(old_sid) => {
+                    if self.reconnecting.contains(&old_sid) {
+                        continue;
+                    }
+                    self.reconnect_at.remove(&old_sid);
                     let dead = self.manager.get_session(&old_sid).filter(|s| {
                         matches!(
                             s.status(),
                             ams_core::SessionStatus::Exited(_) | ams_core::SessionStatus::Error(_)
                         )
                     });
-                    if let Some(sess) = dead
-                        && let ams_core::SessionKind::Ssh { host, port, username, saved_id } =
-                            &sess.kind
-                    {
-                        let target = self.tabs.iter().find_map(|t| {
-                            t.root.pane_of_session(&old_sid).map(|p| (t.id, p))
-                        });
-                        let req = OpenSshRequest {
-                            saved_id: saved_id.clone(),
-                            host: Some(host.clone()),
-                            port: Some(*port),
-                            username: Some(username.clone()),
-                            password: None,
-                            key_path: None,
-                            passphrase: None,
-                            auth_method: None,
-                            cols: None,
-                            rows: None,
-                            title: None,
-                            strict_host_key: None,
-                            jump_host: None,
-                            jump_resolved: None,
-                            agent_forwarding: false,
-                        };
-                        self.spawn_ssh_request(req, target, true);
+                    if let Some(sess) = dead {
+                        let target = self
+                            .tabs
+                            .iter()
+                            .find_map(|t| t.pane_of_session(&old_sid).map(|p| (t.id, p)));
+                        match &sess.kind {
+                            ams_core::SessionKind::Ssh {
+                                host,
+                                port,
+                                username,
+                                saved_id,
+                            } => {
+                                self.reconnecting.insert(old_sid.clone());
+                                let req = OpenSshRequest {
+                                    saved_id: saved_id.clone(),
+                                    host: Some(host.clone()),
+                                    port: Some(*port),
+                                    username: Some(username.clone()),
+                                    password: None,
+                                    key_path: None,
+                                    passphrase: None,
+                                    auth_method: None,
+                                    cols: None,
+                                    rows: None,
+                                    title: None,
+                                    strict_host_key: None,
+                                    jump_host: None,
+                                    jump_resolved: None,
+                                    agent_forwarding: false,
+                                };
+                                self.spawn_ssh_inner(req, target, true, Some(old_sid));
+                            }
+                            ams_core::SessionKind::Local { shell, .. } => {
+                                self.reconnecting.insert(old_sid.clone());
+                                let hint = match shell {
+                                    ShellType::Cmd => "cmd",
+                                    ShellType::Pwsh => "pwsh",
+                                    ShellType::Bash => "bash",
+                                    ShellType::Wsl(d) => d.as_str(),
+                                    _ => "powershell",
+                                };
+                                self.spawn_local_inner(hint, None, target, true, Some(old_sid));
+                            }
+                        }
                     }
                 }
                 AppAction::SetDockPos(pos) => {
@@ -3940,7 +4351,7 @@ impl AmsTermApp {
                         let mut closed_tab_ids = Vec::new();
                         for t in self.tabs.drain(..) {
                             closed_tab_ids.push(t.id);
-                            t.root.collect_session_ids(&mut to_close);
+                            t.collect_session_ids(&mut to_close);
                         }
                         for id in closed_tab_ids {
                             self.tab_custom_titles.remove(&id);
@@ -3968,21 +4379,20 @@ impl AmsTermApp {
                 AppAction::CloseSession(sid) => {
                     if let Some(tab_idx) = self.tabs.iter().position(|t| {
                         let mut sids = Vec::new();
-                        t.root.collect_session_ids(&mut sids);
+                        t.collect_session_ids(&mut sids);
                         sids.contains(&sid)
                     }) {
                         let tab = &mut self.tabs[tab_idx];
-                        if tab.root.leaf_count() <= 1 {
+                        if tab.leaf_count() <= 1 {
                             self.close_tab(tab_idx);
                         } else {
                             let mut leaves = Vec::new();
-                            tab.root.collect_leaves(&mut leaves);
+                            tab.collect_leaves(&mut leaves);
                             if let Some((pid, _)) = leaves
                                 .into_iter()
                                 .find(|(_, s)| s.as_deref() == Some(&sid))
                             {
-                                tab.root.close_pane(pid);
-                                tab.active_pane = tab.root.first_pane_id();
+                                tab.close_pane(pid);
                                 let mgr = self.manager.clone();
                                 self.runtime.spawn(async move {
                                     let _ = mgr.close_session(&sid).await;
@@ -4160,13 +4570,18 @@ impl AmsTermApp {
                 AppAction::EditorGotoSession(sid) => {
                     let found = self.tabs.iter().position(|t| {
                         let mut ids = Vec::new();
-                        t.root.collect_session_ids(&mut ids);
+                        t.collect_session_ids(&mut ids);
                         ids.contains(&sid)
                     });
                     match found {
                         Some(idx) => {
                             self.active_tab_idx = idx;
                             self.show_home = false;
+                            let pid = self.tabs[idx]
+                                .pane_of_session(&sid)
+                                .unwrap_or(self.tabs[idx].active_pane);
+                            self.tabs[idx].active_pane = pid;
+                            self.tabs[idx].focused_tile = TileKind::Terminal(pid);
                             if !self.editor_split {
                                 self.editor.visible = false;
                             } else {
@@ -4184,6 +4599,14 @@ impl AmsTermApp {
                         self.editor.visible = true;
                         self.show_home = false;
                         self.editor_focus = true;
+                        if !self.tabs.is_empty() {
+                            let idx = self.active_tab_idx.min(self.tabs.len() - 1);
+                            self.tabs[idx].focused_tile = if self.editor_split {
+                                TileKind::Editor
+                            } else {
+                                TileKind::Terminal(self.tabs[idx].active_pane)
+                            };
+                        }
                     }
                     if self.editor_split && self.tabs.is_empty() {
                         self.set_toast("Open a terminal to see it next to the editor");
@@ -4511,14 +4934,67 @@ impl AmsTermApp {
                     actions.push(AppAction::EditorToggleSplit);
                 }
             }
+            "tile.focus_left" | "tile.focus_right" | "tile.focus_up" | "tile.focus_down" => {
+                if !self.show_home && n > 0 {
+                    let (dx, dy) = match id {
+                        "tile.focus_left" => (-1, 0),
+                        "tile.focus_right" => (1, 0),
+                        "tile.focus_up" => (0, -1),
+                        _ => (0, 1),
+                    };
+                    let idx = self.active_tab_idx.min(n - 1);
+                    let cur = self.tabs[idx].focused_tile;
+                    if let Some(next) = spatial_neighbor(&self.last_tile_rects, &cur, dx, dy) {
+                        self.tabs[idx].focused_tile = next;
+                        match next {
+                            TileKind::Terminal(pid) => {
+                                self.tabs[idx].active_pane = pid;
+                                self.editor_focus = false;
+                                self.sidebar.sftp.has_focus = false;
+                                return true;
+                            }
+                            TileKind::Editor => {
+                                self.editor_focus = true;
+                                self.sidebar.sftp.has_focus = false;
+                                if let Some(d) = self.editor.docs.get_mut(self.editor.active) {
+                                    d.want_focus = true;
+                                }
+                            }
+                            TileKind::Files => {
+                                self.editor_focus = false;
+                                self.sidebar.sftp.has_focus = true;
+                            }
+                            TileKind::Sessions => {
+                                self.editor_focus = false;
+                                self.sidebar.sftp.has_focus = false;
+                            }
+                        }
+                    }
+                }
+            }
+            "tile.swap_left" | "tile.swap_right" | "tile.swap_up" | "tile.swap_down" => {
+                if !self.show_home && n > 0 {
+                    let (dx, dy) = match id {
+                        "tile.swap_left" => (-1, 0),
+                        "tile.swap_right" => (1, 0),
+                        "tile.swap_up" => (0, -1),
+                        _ => (0, 1),
+                    };
+                    let idx = self.active_tab_idx.min(n - 1);
+                    let cur = self.tabs[idx].focused_tile;
+                    if let Some(next) = spatial_neighbor(&self.last_tile_rects, &cur, dx, dy) {
+                        let _ = self.tabs[idx].tiles.swap_tiles(&cur, &next);
+                    }
+                }
+            }
             _ => {}
         }
         false
     }
 }
 
-impl eframe::App for AmsTermApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+impl AmsTermApp {
+    fn render_ui(&mut self, ui: &mut egui::Ui) {
         let _cpu = CpuTimer(Instant::now());
         let ctx = ui.ctx().clone();
         if let Some((target, last, dts)) = &mut self.bench {
@@ -4549,7 +5025,7 @@ impl eframe::App for AmsTermApp {
 
         for tab in &self.tabs {
             let mut sids = Vec::new();
-            tab.root.collect_session_ids(&mut sids);
+            tab.collect_session_ids(&mut sids);
             for sid in sids {
                 if let Some(s) = self.manager.get_session(&sid) {
                     s.terminal.clear_wakeup_pending();
@@ -4557,13 +5033,8 @@ impl eframe::App for AmsTermApp {
             }
         }
 
+        self.frame_count = self.frame_count.saturating_add(1);
         let settings = self.manager.settings();
-        let os_see_through = settings.backdrop_opacity < 0.995;
-        let glass = os_see_through && settings.frosted_glass;
-        if self.applied_glass != Some(glass) {
-            crate::winfx::set_frosted_backdrop(glass);
-            self.applied_glass = Some(glass);
-        }
         let active_icon_pack = self.icon_override.unwrap_or(settings.icon_pack);
         self.atlas.ensure_loaded_pack(&ctx, active_icon_pack);
         // Also needed by the icon-style menu in the status bar; loaded once, then free.
@@ -4580,7 +5051,22 @@ impl eframe::App for AmsTermApp {
         }
         let solid_theme = AppTheme::from_name(active_theme_name);
         // Islands, terminal, editor, modals, menus and dock always stay 100% opaque;
-        // only the ambient backdrop behind them responds to `backdrop_opacity`.
+        // only the ambient backdrop behind them blurs desktop windows or adjusts tint.
+        let os_see_through = settings.backdrop_opacity < 0.995;
+        let glass = os_see_through && settings.frosted_glass;
+        let want_glass = (glass, solid_theme.is_dark_ui);
+        if self.applied_glass != Some(want_glass) || (glass && self.frame_count <= 4) {
+            if crate::winfx::set_frosted_backdrop(glass, solid_theme.is_dark_ui) {
+                self.applied_glass = Some(want_glass);
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
+        let backdrop_alpha = if glass {
+            settings.backdrop_opacity.clamp(0.18, 0.92)
+        } else {
+            settings.backdrop_opacity.clamp(0.20, 1.0)
+        };
         let theme = solid_theme.clone();
         self.atlas.set_vector_tint(if theme.is_dark_ui {
             Color32::from_rgb(0xC9, 0xD1, 0xDE)
@@ -4660,7 +5146,7 @@ impl eframe::App for AmsTermApp {
                 self.backdrop_tex = Some((settings.backdrop_style, solid_theme.is_dark_ui, tex));
             }
             if let Some((_, _, tex)) = &self.backdrop_tex {
-                let a = (settings.backdrop_opacity.clamp(0.20, 1.0) * 255.0).round() as u8;
+                let a = (backdrop_alpha * 255.0).round() as u8;
                 ctx.layer_painter(egui::LayerId::background()).image(
                     tex.id(),
                     ctx.content_rect(),
@@ -4672,10 +5158,7 @@ impl eframe::App for AmsTermApp {
         let rail_fill = if has_ambient {
             Color32::TRANSPARENT
         } else {
-            with_alpha(
-                solid_theme.bg_rail,
-                settings.backdrop_opacity.clamp(0.20, 1.0),
-            )
+            with_alpha(solid_theme.bg_rail, backdrop_alpha)
         };
 
         // ====================================================================
@@ -4684,7 +5167,7 @@ impl eframe::App for AmsTermApp {
         const TAB_STRIP_H: f32 = 46.0;
         let cur_preset = if !self.tabs.is_empty() && !self.show_home {
             let idx = self.active_tab_idx.min(self.tabs.len() - 1);
-            Some(self.tabs[idx].root.current_preset())
+            Some(self.tabs[idx].current_preset())
         } else {
             None
         };
@@ -4777,6 +5260,29 @@ impl eframe::App for AmsTermApp {
                             &theme,
                         ) {
                             actions.push(AppAction::SplitActivePane(SplitDir::Vertical));
+                            ui.close();
+                        }
+                        ui.separator();
+                        if menu_item(
+                            ui,
+                            &self.atlas,
+                            PixelIcon::SplitQuad,
+                            "Equalize tile sizes",
+                            None,
+                            &theme,
+                        ) {
+                            actions.push(AppAction::EqualizeTiles);
+                            ui.close();
+                        }
+                        if menu_item(
+                            ui,
+                            &self.atlas,
+                            PixelIcon::SplitSingle,
+                            "Reset tiling layout",
+                            None,
+                            &theme,
+                        ) {
+                            actions.push(AppAction::ResetTilingLayout);
                             ui.close();
                         }
                         ui.separator();
@@ -4922,7 +5428,7 @@ impl eframe::App for AmsTermApp {
                                         let sess_opt = sid_opt
                                             .as_deref()
                                             .and_then(|s| self.manager.get_session(s));
-                                        let leaf_count = tab.root.leaf_count();
+                                        let leaf_count = tab.leaf_count();
                                         let base_title = tab.tab_title(&self.manager);
                                         let custom_title =
                                             self.tab_custom_titles.get(&tab.id).cloned();
@@ -5572,7 +6078,7 @@ impl eframe::App for AmsTermApp {
                     } else {
                         self.tabs
                             .get(self.active_tab_idx)
-                            .map(|t| t.root.leaf_count())
+                            .map(|t| t.leaf_count())
                             .unwrap_or(0)
                     };
                     if split_leaf_count > 1 {
@@ -5819,79 +6325,27 @@ impl eframe::App for AmsTermApp {
                 let raw_body = ui.available_rect_before_wrap();
                 let body = Rect::from_min_max(
                     Pos2::new(raw_body.left(), raw_body.top() + 6.0),
-                    Pos2::new(raw_body.right(), (raw_body.bottom() - 8.0).max(raw_body.top() + 26.0)),
+                    Pos2::new(
+                        raw_body.right(),
+                        (raw_body.bottom() - 8.0).max(raw_body.top() + 26.0),
+                    ),
                 );
                 toast_anchor = Some(raw_body.max - Vec2::new(24.0, 14.0));
-                // The editor's grip was grabbed last frame: pick the column up (side by side).
-                if std::mem::take(&mut self.editor.grab) && self.island_drag.is_none() && !self.tabs.is_empty() {
-                    let was_full = !self.editor_split;
-                    self.editor_split = true;
-                    let w = if was_full {
-                        body.width() * (1.0 - self.editor_split_ratio.clamp(0.2, 0.8))
-                    } else {
-                        self.island_w[IslandKind::Editor.idx()]
-                    };
-                    self.island_w[IslandKind::Editor.idx()] = w;
-                    self.island_drag = Some(IslandDrag { kind: IslandKind::Editor, width: w });
-                }
-                self.editor.can_split = !self.tabs.is_empty();
-                self.editor.split = self.editor_split && !self.tabs.is_empty();
-                let editor_shown = self.editor.is_active() && !self.show_home;
-                let split_mode = editor_shown && self.editor_split && !self.tabs.is_empty();
-                let (main_rect, editor_rect) =
-                    self.layout_columns(ui, body, &theme, &settings, split_mode, &mut actions);
-                let mut content_rect = main_rect;
-                if editor_shown && !split_mode {
-                    if ui.input(|i| {
-                        i.pointer.primary_pressed()
-                            && i.pointer.interact_pos().is_some_and(|p| content_rect.contains(p))
-                    }) {
-                        self.sidebar.sftp.has_focus = false;
-                    }
-                    let settings_snapshot = self.manager.settings();
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
-                        render_editor(
-                            ui,
-                            &mut self.editor,
-                            &theme,
-                            &settings_snapshot,
-                            &self.atlas,
-                            !modal_open && !self.command_palette.open,
-                            &mut actions,
-                        );
-                    });
-                    return;
-                }
-                if let Some(editor_rect) = editor_rect.filter(|_| split_mode) {
-                    // Whichever side was clicked last owns the keyboard.
-                    let pressed = ui.input(|i| {
-                        i.pointer.primary_pressed().then(|| i.pointer.interact_pos()).flatten()
-                    });
-                    if let Some(pos) = pressed {
-                        if editor_rect.contains(pos) {
-                            self.editor_focus = true;
-                            self.sidebar.sftp.has_focus = false;
-                        } else if content_rect.contains(pos) && self.editor_focus {
-                            self.editor_focus = false;
-                            self.clear_text_edit_focus(ui.ctx());
-                        }
-                    }
-                    let settings_snapshot = self.manager.settings();
-                    let editor_keys = self.editor_focus && !modal_open && !self.command_palette.open;
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(editor_rect), |ui| {
-                        render_editor(
-                            ui,
-                            &mut self.editor,
-                            &theme,
-                            &settings_snapshot,
-                            &self.atlas,
-                            editor_keys,
-                            &mut actions,
-                        );
-                    });
-                }
-                let _ = &mut content_rect;
+                // Island drop shadows (offset down, ~30 px blur) spill past the
+                // central panel into the status bar. Clipping them at the panel
+                // edge left a hard horizontal cut, so let them fade out over the
+                // bottom rail instead (the dock sits on a higher layer anyway).
+                let screen = ui.ctx().content_rect();
+                ui.set_clip_rect(Rect::from_min_max(
+                    Pos2::new(screen.left(), raw_body.top()),
+                    screen.max,
+                ));
+
                 if self.show_home || self.tabs.is_empty() {
+                    self.editor.can_split = false;
+                    self.editor.split = false;
+                    let (content_rect, _) =
+                        self.layout_columns(ui, body, &theme, &settings, false, &mut actions);
                     let radius = CornerRadius::same(16);
                     ui.painter().add(
                         egui::Shadow {
@@ -5934,142 +6388,531 @@ impl eframe::App for AmsTermApp {
                     return;
                 }
 
-                let tab_idx = self.active_tab_idx.min(self.tabs.len() - 1);
-                let mut leaves = Vec::new();
-                let mut salt = 0u64;
-                let active_pane_id = self.tabs[tab_idx].active_pane;
-                self.tabs[tab_idx].root.layout_leaves(
-                    ui,
-                    content_rect,
-                    theme.bg_rail,
-                    theme.accent,
-                    &mut leaves,
-                    &mut salt,
+                // Active workspace tab: unified 2D BSP tiling mode (or Monocle F7 full-width editor).
+                self.editor.can_split = true;
+                if std::mem::take(&mut self.editor.grab) && self.tile_drag.is_none() {
+                    self.editor_split = true;
+                    self.tile_drag =
+                        Some((TileKind::Editor, TileKind::Editor.label().to_string()));
+                }
+                self.editor.split = self.editor_split;
+                let editor_shown = self.editor.is_active();
+                let split_mode = editor_shown && self.editor_split;
+                let tiles_rect = Rect::from_min_max(
+                    Pos2::new(body.left() + crate::columns::EDGE, body.top()),
+                    Pos2::new(body.right() - crate::columns::EDGE, body.bottom()),
                 );
 
-                let is_split = leaves.len() > 1;
-                let all_tab_sids: Vec<SessionId> =
-                    leaves.iter().filter_map(|(_, s, _)| s.clone()).collect();
+                if editor_shown && !split_mode {
+                    if ui.input(|i| {
+                        i.pointer.primary_pressed()
+                            && i.pointer.interact_pos().is_some_and(|p| tiles_rect.contains(p))
+                    }) {
+                        self.sidebar.sftp.has_focus = false;
+                        self.editor_focus = true;
+                    }
+                    let settings_snapshot = self.manager.settings();
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(tiles_rect), |ui| {
+                        render_editor(
+                            ui,
+                            &mut self.editor,
+                            &theme,
+                            &settings_snapshot,
+                            &self.atlas,
+                            !modal_open && !self.command_palette.open,
+                            &mut actions,
+                        );
+                    });
+                    return;
+                }
 
-                let allow_kbd = !modal_open
-                    && !(split_mode && self.editor_focus)
+                let tab_idx = self.active_tab_idx.min(self.tabs.len() - 1);
+                let default_r = self.editor_split_ratio.clamp(0.25, 0.75);
+                self.tabs[tab_idx].sync_panels(
+                    self.sidebar_visible,
+                    self.sftp_visible,
+                    split_mode,
+                    tiles_rect.width(),
+                    &self.island_w,
+                    default_r,
+                );
+
+                {
+                    let tab = &mut self.tabs[tab_idx];
+                    if let Some(old) = tab.tiles_rect
+                        && (old.size() - tiles_rect.size()).length() > 0.5
+                    {
+                        tab.tiles.keep_side_sizes(old, tiles_rect, crate::columns::GAP);
+                    }
+                    tab.tiles_rect = Some(tiles_rect);
+                }
+
+                let mut tile_leaves: Vec<(TileKind, Rect)> = Vec::new();
+                let mut tile_dividers = Vec::new();
+                self.tabs[tab_idx].tiles.compute_layout(
+                    tiles_rect,
+                    crate::columns::GAP,
+                    &mut tile_leaves,
+                    &mut tile_dividers,
+                );
+                self.last_tile_rects = tile_leaves.clone();
+
+                let active_pane_id = self.tabs[tab_idx].active_pane;
+                let active_sid = self.tabs[tab_idx].active_session_id();
+                let mut all_tab_sids = Vec::new();
+                self.tabs[tab_idx].collect_session_ids(&mut all_tab_sids);
+                let terminal_count = self.tabs[tab_idx].leaf_count();
+                let is_split = terminal_count > 1;
+                let dragging_tile = self.tile_drag.as_ref().map(|(k, _)| *k);
+
+                if dragging_tile.is_none()
+                    && let Some(pos) = ui.input(|i| {
+                        i.pointer.primary_pressed().then(|| i.pointer.interact_pos()).flatten()
+                    })
+                    && let Some((clicked_tile, _)) =
+                        tile_leaves.iter().find(|(_, r)| r.contains(pos)).copied()
+                {
+                    self.tabs[tab_idx].focused_tile = clicked_tile;
+                    match clicked_tile {
+                        TileKind::Editor => {
+                            self.editor_focus = true;
+                            self.sidebar.sftp.has_focus = false;
+                        }
+                        TileKind::Files => {
+                            self.editor_focus = false;
+                            self.sidebar.sftp.has_focus = true;
+                        }
+                        TileKind::Sessions => {
+                            self.editor_focus = false;
+                            self.sidebar.sftp.has_focus = false;
+                        }
+                        TileKind::Terminal(_) => {
+                            self.editor_focus = false;
+                            self.sidebar.sftp.has_focus = false;
+                            self.clear_text_edit_focus(ui.ctx());
+                        }
+                    }
+                }
+
+                let focused_tile = self.tabs[tab_idx].focused_tile;
+                let allow_term_kbd = !modal_open
+                    && !(split_mode && (self.editor_focus || focused_tile == TileKind::Editor))
                     && !self.search_overlay.open
                     && self.renaming_tab.is_none()
                     && !egui::Popup::is_any_open(ui.ctx());
+                let editor_keys = (self.editor_focus || focused_tile == TileKind::Editor)
+                    && !modal_open
+                    && !self.command_palette.open;
 
                 let mut newly_focused_pane = None;
-                let mut active_pane_rect = content_rect;
+                let mut active_pane_rect = tiles_rect;
+                let mut drag_begin: Option<TileKind> = None;
+                let mut new_sess_w: Option<f32> = None;
+                let mut new_files_w: Option<f32> = None;
+                let mut new_editor_w: Option<f32> = None;
+                let now_inst = Instant::now();
 
-                for (pid, sid_opt, rect) in leaves {
-                    let is_focused = pid == active_pane_id;
-                    if is_focused {
-                        active_pane_rect = rect;
-                    }
-                    let Some(sid) = sid_opt else {
-                        ui.painter().rect_filled(rect, 0.0, theme.bg_terminal);
+                for (kind, rect) in &tile_leaves {
+                    let rect = *rect;
+                    if dragging_tile == Some(*kind) {
+                        ui.painter().rect_filled(
+                            rect,
+                            CornerRadius::same(16),
+                            with_alpha(theme.bg_panel, 0.35),
+                        );
+                        ui.painter().rect_stroke(
+                            rect.shrink(0.5),
+                            CornerRadius::same(16),
+                            Stroke::new(1.0, with_alpha(theme.border, 0.55)),
+                            egui::StrokeKind::Inside,
+                        );
                         continue;
-                    };
-                    let Some(sess) = self.manager.get_session(&sid) else {
-                        continue;
-                    };
-                    let view = self.pane_views.entry(sid.clone()).or_default();
-                    let matches_slice = if is_focused && self.search_overlay.open {
-                        self.search_overlay.matches.as_slice()
-                    } else {
-                        &[]
-                    };
-                    let active_match = if is_focused && self.search_overlay.open {
-                        self.search_overlay.active_idx
-                    } else {
-                        None
-                    };
+                    }
 
-                    let opts = TerminalPaneOpts {
-                        pane_id: pid,
-                        is_split,
-                        font_size: settings.font_size,
-                        is_focused,
-                        multi_exec_active: self.multi_exec && is_split,
-                        search_matches: matches_slice,
-                        active_search_idx: active_match,
-                        copy_on_select: settings.copy_on_select,
-                        right_click_paste: settings.right_click_paste,
-                        allow_keyboard_capture: allow_kbd && !self.sidebar.sftp.has_focus,
-                        cursor_style: settings.cursor_style,
-                        cursor_smooth: settings.cursor_smooth,
-                        recording: self.recordings.contains_key(&sid),
-                    };
-
-                    let wres = render_terminal_pane(
-                        ui,
-                        rect,
-                        &self.atlas,
-                        &sess,
-                        view,
-                        &theme,
-                        opts,
-                        &mut actions,
-                    );
-
-                    if wres.clicked {
-                        self.sidebar.sftp.has_focus = false;
-                        newly_focused_pane = Some((pid, sid.clone()));
-                    }
-                    if let Some(txt) = wres.copied_text {
-                        self.copy_to_clipboard(&txt, Some("Copied to clipboard"));
-                    }
-                    if let Some(url) = wres.open_url {
-                        if url.starts_with("http://") || url.starts_with("https://") {
-                            ctx.open_url(egui::OpenUrl::new_tab(url));
-                        } else {
-                            // A file path in the output: open it in the editor.
-                            self.open_terminal_path(&sess, &url, &mut actions);
-                        }
-                    }
-                    if let Some((cols, rows)) = wres.resized_to {
-                        let s_clone = sess.clone();
-                        self.runtime.spawn(async move {
-                            let _ = s_clone.resize(cols, rows).await;
-                        });
-                    }
-                    if wres.paste_requested
-                        && let Some(clip) = self.read_clipboard()
-                        && !clip.is_empty()
-                    {
-                        let targets = if self.multi_exec {
-                            all_tab_sids.clone()
-                        } else {
-                            vec![sid.clone()]
-                        };
-                        for target_sid in targets {
-                            if let Some(ts) = self.manager.get_session(&target_sid) {
-                                let bytes = clip.as_bytes().to_vec();
-                                self.runtime.spawn(async move {
-                                    let _ = ts.send_bytes(&bytes).await;
+                    match *kind {
+                        TileKind::Sessions | TileKind::Files => {
+                            if *kind == TileKind::Sessions {
+                                new_sess_w = Some(rect.width());
+                            } else {
+                                new_files_w = Some(rect.width());
+                            }
+                            let frame = island_frame(&theme);
+                            let m = frame.total_margin().sum();
+                            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                                frame.show(ui, |ui| {
+                                    ui.set_width((rect.width() - m.x).max(0.0));
+                                    ui.set_height((rect.height() - m.y).max(0.0));
+                                    let grab_id = if *kind == TileKind::Sessions {
+                                        "ams_grab_sidebar_tile"
+                                    } else {
+                                        "ams_grab_files_tile"
+                                    };
+                                    if island_grab(ui, rect, grab_id, &theme) {
+                                        drag_begin = Some(*kind);
+                                    }
+                                    if *kind == TileKind::Sessions {
+                                        render_sidebar_drawer(
+                                            ui,
+                                            &self.atlas,
+                                            &mut self.sidebar,
+                                            &self.manager,
+                                            &self.shells,
+                                            active_sid.as_deref(),
+                                            self.agent_port,
+                                            &theme,
+                                            &mut actions,
+                                        );
+                                    } else {
+                                        render_sftp_island(
+                                            ui,
+                                            &self.atlas,
+                                            &mut self.sidebar,
+                                            &self.manager,
+                                            active_sid.as_deref(),
+                                            &theme,
+                                            &mut actions,
+                                        );
+                                    }
                                 });
+                                ui.painter().line_segment(
+                                    [
+                                        Pos2::new(rect.left() + 18.0, rect.top() + 0.5),
+                                        Pos2::new(rect.right() - 18.0, rect.top() + 0.5),
+                                    ],
+                                    Stroke::new(
+                                        1.0,
+                                        Color32::from_white_alpha(if theme.is_dark_ui { 22 } else { 140 }),
+                                    ),
+                                );
+                            });
+                        }
+                        TileKind::Editor => {
+                            new_editor_w = Some(rect.width());
+                            let settings_snapshot = self.manager.settings();
+                            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                                render_editor(
+                                    ui,
+                                    &mut self.editor,
+                                    &theme,
+                                    &settings_snapshot,
+                                    &self.atlas,
+                                    editor_keys,
+                                    &mut actions,
+                                );
+                            });
+                            if std::mem::take(&mut self.editor.grab) {
+                                drag_begin = Some(TileKind::Editor);
                             }
                         }
-                    }
-                    if !wres.bytes_to_send.is_empty() {
-                        let targets = if self.multi_exec {
-                            all_tab_sids.clone()
-                        } else {
-                            vec![sid.clone()]
-                        };
-                        for target_sid in targets {
-                            if let Some(ts) = self.manager.get_session(&target_sid) {
-                                let bytes = wres.bytes_to_send.clone();
+                        TileKind::Terminal(pid) => {
+                            let is_focused = pid == active_pane_id;
+                            if is_focused {
+                                active_pane_rect = rect;
+                            }
+                            let Some(sid) = self.tabs[tab_idx].find_session(pid) else {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    CornerRadius::same(16),
+                                    theme.bg_terminal,
+                                );
+                                continue;
+                            };
+                            let Some(sess) = self.manager.get_session(&sid) else {
+                                continue;
+                            };
+                            let view = self.pane_views.entry(sid.clone()).or_default();
+                            let matches_slice = if is_focused && self.search_overlay.open {
+                                self.search_overlay.matches.as_slice()
+                            } else {
+                                &[]
+                            };
+                            let active_match = if is_focused && self.search_overlay.open {
+                                self.search_overlay.active_idx
+                            } else {
+                                None
+                            };
+                            let auto_reconnect_in_secs = self
+                                .reconnect_at
+                                .get(&sid)
+                                .and_then(|at| {
+                                    at.checked_duration_since(now_inst)
+                                        .map(|d| d.as_secs().saturating_add(1))
+                                })
+                                .filter(|secs| *secs <= 300);
+
+                            let opts = TerminalPaneOpts {
+                                pane_id: pid,
+                                is_split,
+                                can_close: terminal_count > 1,
+                                font_size: settings.font_size,
+                                is_focused,
+                                multi_exec_active: self.multi_exec && is_split,
+                                search_matches: matches_slice,
+                                active_search_idx: active_match,
+                                copy_on_select: settings.copy_on_select,
+                                right_click_paste: settings.right_click_paste,
+                                allow_keyboard_capture: allow_term_kbd && !self.sidebar.sftp.has_focus,
+                                cursor_style: settings.cursor_style,
+                                cursor_smooth: settings.cursor_smooth,
+                                recording: self.recordings.contains_key(&sid),
+                                reconnecting: self.reconnecting.contains(&sid),
+                                auto_reconnect_in_secs,
+                            };
+
+                            let wres = render_terminal_pane(
+                                ui,
+                                rect,
+                                &self.atlas,
+                                &sess,
+                                view,
+                                &theme,
+                                opts,
+                                &mut actions,
+                            );
+                            if wres.tile_grabbed {
+                                drag_begin = Some(TileKind::Terminal(pid));
+                            }
+                            if wres.clicked {
+                                self.sidebar.sftp.has_focus = false;
+                                self.editor_focus = false;
+                                newly_focused_pane = Some((pid, sid.clone()));
+                            }
+                            if let Some(txt) = wres.copied_text {
+                                self.copy_to_clipboard(&txt, Some("Copied to clipboard"));
+                            }
+                            if let Some(url) = wres.open_url {
+                                if url.starts_with("http://") || url.starts_with("https://") {
+                                    ctx.open_url(egui::OpenUrl::new_tab(url));
+                                } else {
+                                    self.open_terminal_path(&sess, &url, &mut actions);
+                                }
+                            }
+                            if let Some((cols, rows)) = wres.resized_to {
+                                let s_clone = sess.clone();
                                 self.runtime.spawn(async move {
-                                    let _ = ts.send_bytes(&bytes).await;
+                                    let _ = s_clone.resize(cols, rows).await;
                                 });
+                            }
+                            if wres.paste_requested
+                                && let Some(clip) = self.read_clipboard()
+                                && !clip.is_empty()
+                            {
+                                let targets = if self.multi_exec {
+                                    all_tab_sids.clone()
+                                } else {
+                                    vec![sid.clone()]
+                                };
+                                for target_sid in targets {
+                                    if let Some(ts) = self.manager.get_session(&target_sid) {
+                                        let bytes = clip.as_bytes().to_vec();
+                                        self.runtime.spawn(async move {
+                                            let _ = ts.send_bytes(&bytes).await;
+                                        });
+                                    }
+                                }
+                            }
+                            if !wres.bytes_to_send.is_empty() {
+                                let targets = if self.multi_exec {
+                                    all_tab_sids.clone()
+                                } else {
+                                    vec![sid.clone()]
+                                };
+                                for target_sid in targets {
+                                    if let Some(ts) = self.manager.get_session(&target_sid) {
+                                        let bytes = wres.bytes_to_send.clone();
+                                        self.runtime.spawn(async move {
+                                            let _ = ts.send_bytes(&bytes).await;
+                                        });
+                                    }
+                                }
                             }
                         }
                     }
                 }
 
+                if dragging_tile.is_none() {
+                    if let Some(w) = new_sess_w {
+                        self.island_w[0] = w;
+                    }
+                    if let Some(w) = new_files_w {
+                        self.island_w[1] = w;
+                    }
+                    if let Some(w) = new_editor_w {
+                        self.island_w[2] = w;
+                    }
+                }
+
                 if let Some((pid, sid)) = newly_focused_pane {
                     self.tabs[tab_idx].active_pane = pid;
+                    self.tabs[tab_idx].focused_tile = TileKind::Terminal(pid);
                     self.manager.set_active_session_id(Some(sid));
+                }
+
+                // Transparent 12 px gaps between tiles: zero opaque divider at rest,
+                // hover/drag accent pill, double-click resets ratio to 0.5.
+                if dragging_tile.is_none() {
+                    for (idx, div) in tile_dividers.iter().enumerate() {
+                        if div.rect.width() < 2.0 || div.rect.height() < 2.0 {
+                            continue;
+                        }
+                        let resp = ui.interact(
+                            div.rect,
+                            egui::Id::NULL.with(("ams_tile_div", idx, div.path.clone())),
+                            egui::Sense::click_and_drag(),
+                        );
+                        if resp.hovered() || resp.dragged() {
+                            let is_h = div.dir == SplitDir::Horizontal;
+                            ctx.set_cursor_icon(if is_h {
+                                egui::CursorIcon::ResizeHorizontal
+                            } else {
+                                egui::CursorIcon::ResizeVertical
+                            });
+                            let pill = if is_h {
+                                Vec2::new(3.0, 44.0)
+                            } else {
+                                Vec2::new(44.0, 3.0)
+                            };
+                            ui.painter().rect_filled(
+                                Rect::from_center_size(div.rect.center(), pill),
+                                CornerRadius::same(2),
+                                theme.accent.gamma_multiply(0.85),
+                            );
+                        }
+                        if resp.double_clicked() {
+                            self.tabs[tab_idx].tiles.set_ratio_by_path(&div.path, 0.5);
+                        } else if resp.dragged() {
+                            let delta = if div.dir == SplitDir::Horizontal {
+                                resp.drag_delta().x
+                            } else {
+                                resp.drag_delta().y
+                            };
+                            if delta.abs() > 0.01 && div.avail > 1.0 {
+                                let new_first = div.first_size + delta;
+                                self.tabs[tab_idx]
+                                    .tiles
+                                    .set_ratio_by_path(&div.path, new_first / div.avail);
+                            }
+                        }
+                    }
+                }
+
+                if self.tile_drag.is_none()
+                    && let Some(kind) = drag_begin
+                    && tile_leaves.len() > 1
+                {
+                    let label = match kind {
+                        TileKind::Terminal(pid) => self.tabs[tab_idx]
+                            .find_session(pid)
+                            .and_then(|sid| self.manager.get_session(&sid))
+                            .map(|s| shorten_windows_title(&s.display_title(), &s.base_title()))
+                            .unwrap_or_else(|| "Terminal".to_string()),
+                        other => other.label().to_string(),
+                    };
+                    self.tile_drag = Some((kind, label));
+                }
+
+                if let Some((drag_kind, drag_label)) = self.tile_drag.clone() {
+                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                    let pointer = ctx.input(|i| i.pointer.hover_pos());
+                    let resolved = pointer.and_then(|p| {
+                        resolve_drop_target(tiles_rect, &tile_leaves, &drag_kind, p)
+                    });
+
+                    if let Some((drop_target, preview_rect)) = resolved {
+                        ui.painter().rect_filled(
+                            preview_rect,
+                            CornerRadius::same(14),
+                            with_alpha(theme.accent, 0.14),
+                        );
+                        ui.painter().rect_stroke(
+                            preview_rect.shrink(1.0),
+                            CornerRadius::same(14),
+                            Stroke::new(2.0, with_alpha(theme.accent, 0.85)),
+                            egui::StrokeKind::Inside,
+                        );
+                        let (zone, is_edge) = match drop_target {
+                            DropTarget::OnTile { zone, .. } => (zone, false),
+                            DropTarget::WorkspaceEdge(zone) => (zone, true),
+                        };
+                        let pill_text = zone.label(is_edge);
+                        let pill_rect =
+                            Rect::from_center_size(preview_rect.center(), Vec2::new(112.0, 26.0));
+                        ui.painter().rect_filled(
+                            pill_rect,
+                            CornerRadius::same(13),
+                            theme.bg_surface,
+                        );
+                        ui.painter().rect_stroke(
+                            pill_rect,
+                            CornerRadius::same(13),
+                            Stroke::new(1.0, theme.accent),
+                            egui::StrokeKind::Inside,
+                        );
+                        ui.painter().text(
+                            pill_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            pill_text,
+                            egui::FontId::proportional(11.5),
+                            theme.fg_primary,
+                        );
+                    }
+
+                    if let Some(p) = pointer {
+                        let gw = 220.0;
+                        egui::Area::new(egui::Id::NULL.with("ams_tile_drag_ghost"))
+                            .order(egui::Order::Tooltip)
+                            .fixed_pos(Pos2::new(p.x - gw * 0.5, p.y - 18.0))
+                            .interactable(false)
+                            .show(&ctx, |ui| {
+                                egui::Frame::new()
+                                    .fill(theme.bg_panel)
+                                    .stroke(Stroke::new(1.5, theme.accent))
+                                    .corner_radius(CornerRadius::same(14))
+                                    .inner_margin(egui::Margin::symmetric(14, 10))
+                                    .shadow(egui::Shadow {
+                                        offset: [0, 12],
+                                        blur: 28,
+                                        spread: 2,
+                                        color: Color32::from_black_alpha(140),
+                                    })
+                                    .show(ui, |ui| {
+                                        ui.set_width(gw - 28.0);
+                                        ui.label(
+                                            egui::RichText::new(drag_label)
+                                                .size(13.5)
+                                                .color(theme.fg_primary),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new("Drop on tile or edge to dock")
+                                                .size(10.5)
+                                                .color(theme.fg_muted),
+                                        );
+                                    });
+                            });
+                    }
+
+                    let cancelled = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+                    let released = ctx.input(|i| !i.pointer.any_down());
+                    if cancelled || released {
+                        self.tile_drag = None;
+                        if !cancelled
+                            && let Some((drop_target, _)) = resolved
+                        {
+                            let def_ratio = match drag_kind {
+                                TileKind::Sessions => (self.island_w[0]
+                                    / tiles_rect.width().max(600.0))
+                                .clamp(0.16, 0.36),
+                                TileKind::Files => (self.island_w[1]
+                                    / tiles_rect.width().max(600.0))
+                                .clamp(0.18, 0.38),
+                                _ => 0.34,
+                            };
+                            self.tabs[tab_idx]
+                                .tiles
+                                .move_tile(&drag_kind, &drop_target, def_ratio);
+                        }
+                    }
+                    ctx.request_repaint();
                 }
 
                 let active_sess = self
@@ -6111,7 +6954,7 @@ impl eframe::App for AmsTermApp {
                 } else {
                     self.tabs
                         .get(self.active_tab_idx)
-                        .map(|t| t.root.leaf_count())
+                        .map(|t| t.leaf_count())
                         .unwrap_or(0)
                 },
                 opacity: 1.0,
@@ -6418,6 +7261,12 @@ impl eframe::App for AmsTermApp {
             ctx.request_repaint_after(wait);
         }
     }
+}
+
+impl eframe::App for AmsTermApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.render_ui(ui);
+    }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         // The window is transparent; every surface paints its own (possibly see-through) fill.
@@ -6487,20 +7336,6 @@ async fn fetch_stamp(
     match sftp {
         Some(f) => f.stat(path).await.ok().and_then(|e| entry_stamp(&e)),
         None => tokio::fs::metadata(path).await.ok().and_then(|m| meta_stamp(&m)),
-    }
-}
-
-fn set_pane_session(node: &mut PaneNode, target_pane: PaneId, sid: SessionId) -> bool {
-    match node {
-        PaneNode::Leaf { id, session_id } if *id == target_pane => {
-            *session_id = Some(sid);
-            true
-        }
-        PaneNode::Leaf { .. } => false,
-        PaneNode::Split { first, second, .. } => {
-            set_pane_session(first, target_pane, sid.clone())
-                || set_pane_session(second, target_pane, sid)
-        }
     }
 }
 

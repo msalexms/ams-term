@@ -650,7 +650,7 @@ fn default_explorer_font_size() -> f32 {
 }
 
 fn default_backdrop_opacity() -> f32 {
-    1.0
+    0.62
 }
 
 fn default_panel_opacity() -> f32 {
@@ -725,7 +725,7 @@ impl Default for AppSettings {
             sidebar_width: 288.0,
             compact_toolbar: false,
             sftp_follow_terminal: true,
-            appearance_version: 6,
+            appearance_version: 7,
             editor_font_size: default_editor_font_size(),
             editor_line_numbers: true,
             editor_highlight_current_line: true,
@@ -837,6 +837,15 @@ impl AppSettings {
             settings.terminal_opacity = 1.0;
             settings.dock_opacity = 1.0;
             settings.appearance_version = 6;
+            let _ = settings.save_default();
+        }
+        if settings.appearance_version < 7 {
+            // Enable native frosted glass blur behind the backdrop with balanced smoky tint.
+            settings.frosted_glass = true;
+            if settings.backdrop_opacity > 0.95 {
+                settings.backdrop_opacity = 0.62;
+            }
+            settings.appearance_version = 7;
             let _ = settings.save_default();
         }
         settings
@@ -1301,7 +1310,7 @@ font_size = 13.0
         let defaults = AppSettings::default();
         assert_eq!(defaults.theme, ThemeName::MonoIce);
         assert_eq!(defaults.icon_pack, IconPack::Signal);
-        assert_eq!(defaults.appearance_version, 6);
+        assert_eq!(defaults.appearance_version, 7);
     }
 
     #[test]
@@ -1344,7 +1353,7 @@ host = "10.0.0.1"
         let legacy = "font_size = 13.0\n";
         let parsed: AppSettings = toml::from_str(legacy).unwrap();
         assert_eq!(parsed.backdrop_style, BackdropStyle::Midnight);
-        assert!((parsed.backdrop_opacity - 1.0).abs() < f32::EPSILON);
+        assert!((parsed.backdrop_opacity - 0.62).abs() < f32::EPSILON);
         assert!((parsed.panel_opacity - 1.0).abs() < f32::EPSILON);
         assert!((parsed.terminal_opacity - 1.0).abs() < f32::EPSILON);
         assert!(parsed.editor_highlight_current_line);

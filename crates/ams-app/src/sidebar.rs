@@ -2415,23 +2415,25 @@ fn render_sftp_tab(
             let prev_hover: Option<ams_core::SftpEntry> =
                 ui.data(|d| d.get_temp::<Option<ams_core::SftpEntry>>(footer_target_id)).flatten();
             let detail_entry = prev_hover.or(focused_entry_fallback);
-            let footer_text = detail_entry
-                .as_ref()
-                .map(format_entry_footer)
-                .unwrap_or_else(|| "↑↓ navigate · Enter open · F2 rename · Del delete".to_string());
-            let (footer_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
-            ui.painter().rect_filled(footer_rect, CornerRadius::same(6), theme.bg_panel);
-            ui.painter().rect_stroke(footer_rect, CornerRadius::same(6), Stroke::new(1.0, theme.border), StrokeKind::Inside);
-            paint_text_left(
-                ui.painter(),
-                footer_rect.left() + 8.0,
-                footer_rect.center().y,
-                (footer_rect.width() - 16.0).max(20.0),
-                &footer_text,
-                FontId::monospace(10.5),
-                theme.fg_muted,
-            );
-            ui.add_space(3.0);
+            if detail_entry.is_some() || area_rect.height() >= 84.0 {
+                let footer_text = detail_entry
+                    .as_ref()
+                    .map(format_entry_footer)
+                    .unwrap_or_else(|| "↑↓ navigate · Enter open · F2 rename · Del delete".to_string());
+                let (footer_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
+                ui.painter().rect_filled(footer_rect, CornerRadius::same(6), theme.bg_panel);
+                ui.painter().rect_stroke(footer_rect, CornerRadius::same(6), Stroke::new(1.0, theme.border), StrokeKind::Inside);
+                paint_text_left(
+                    ui.painter(),
+                    footer_rect.left() + 8.0,
+                    footer_rect.center().y,
+                    (footer_rect.width() - 16.0).max(20.0),
+                    &footer_text,
+                    FontId::monospace(10.5),
+                    theme.fg_muted,
+                );
+                ui.add_space(3.0);
+            }
             if let Some((items, cut)) = state.sftp.clipboard.clone() {
                 bar(ui, neutral(theme), |ui| {
                     ui.horizontal_wrapped(|ui| {

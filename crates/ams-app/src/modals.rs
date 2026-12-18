@@ -2548,7 +2548,7 @@ fn settings_section_body(
                 }
             });
 
-            settings_card(ui, Some("Backdrop & transparency"), theme, |ui| {
+            settings_card(ui, Some("Backdrop & frosted glass"), theme, |ui| {
                 use ams_core::BackdropStyle;
                 const STYLES: [BackdropStyle; 5] = [
                     BackdropStyle::Midnight,
@@ -2564,7 +2564,7 @@ fn settings_section_body(
                 if let Some(i) = settings_choice_row(
                     ui,
                     "Ambient backdrop",
-                    Some("Built-in canvas behind floating islands. Panels, terminal and editor always stay solid."),
+                    Some("Built-in colour atmosphere behind floating tiles. Panels, terminal and editor always stay 100% opaque."),
                     &["Midnight", "Nebula", "Aurora", "Ember", "Solid"],
                     cur_style,
                     theme,
@@ -2573,26 +2573,28 @@ fn settings_section_body(
                     manager.update_settings(|s| s.backdrop_style = chosen);
                 }
                 card_divider(ui, theme);
-                if let Some(v) = settings_slider_row(
-                    ui,
-                    "Backdrop opacity",
-                    Some("Only the backdrop behind floating islands turns translucent; reading and writing surfaces stay 100% opaque."),
-                    settings.backdrop_opacity,
-                    0.30..=1.0,
-                    theme,
-                ) {
-                    manager.update_settings(|s| s.backdrop_opacity = v);
-                }
-                card_divider(ui, theme);
                 if let Some(v) = settings_toggle_row(
                     ui,
-                    "Frosted glass blur",
-                    Some("Blur windows behind translucent backdrop areas when Backdrop opacity is below 100% (Windows 11)."),
+                    "Frosted glass",
+                    Some("Blur desktop windows behind the backdrop (Windows 11/10). Turn off for a completely solid backdrop."),
                     settings.frosted_glass,
                     theme,
                 ) {
                     manager.update_settings(|s| s.frosted_glass = v);
                 }
+                card_divider(ui, theme);
+                ui.add_enabled_ui(settings.frosted_glass, |ui| {
+                    if let Some(v) = settings_slider_row(
+                        ui,
+                        "Frost tint",
+                        Some("How strongly the ambient backdrop tints over the frosted blur (lower = clearer glass, higher = deeper smoke)."),
+                        settings.backdrop_opacity,
+                        0.20..=0.92,
+                        theme,
+                    ) {
+                        manager.update_settings(|s| s.backdrop_opacity = v);
+                    }
+                });
             });
         }
         SettingsTab::Terminal => {
