@@ -226,6 +226,12 @@ pub struct EditorDoc {
     pub status_note: Option<(String, bool)>,
     /// Editor group the tab lives in: 0 = main editor, 1 = the editor opened to the side.
     pub group: u8,
+    /// Bookmarked lines (absolute 1-based line numbers, as shown in the gutter).
+    pub bookmarks: std::collections::BTreeSet<usize>,
+    /// A live read-only view of another tab (same file shown in both editors).
+    pub mirror_of: Option<u64>,
+    /// `content_key` of the source last copied into this view.
+    mirror_key: u64,
 }
 
 impl EditorDoc {
@@ -509,6 +515,15 @@ pub struct EditorState {
     next_id: u64,
     /// Group (0 main, 1 side) that receives newly opened files and the keyboard.
     pub focus_group: u8,
+    /// A tab dragged out of the tab strip: the app turns it into a tile drag
+    /// so it can be docked anywhere as its own editor.
+    pub tear_out: Option<u64>,
+    /// Both editors follow each other's cursor by log timestamp.
+    pub sync_time: bool,
+    /// Timestamp last synced from (doc id, time), so moving within the same second doesn't re-seek.
+    pub sync_last: Option<(u64, chrono::NaiveDateTime)>,
+    /// Caret (doc, char index) last looked at by the time sync, so the line is only re-read on a move.
+    sync_cursor: Option<(u64, usize)>,
     /// Active document id of each group.
     group_active: [u64; 2],
     /// Tab-strip / find state of the group not currently being drawn.
@@ -569,6 +584,7 @@ impl EditorState {
     /// Keeps groups coherent: the main group is never empty while the side one
     /// has tabs (they fold back), and `active` names the focused group's tab.
     pub fn normalize_groups(&mut self) {
+        self.sync_mirrors();
         if self.docs.is_empty() {
             self.focus_group = 0;
             return;
@@ -602,6 +618,162 @@ impl EditorState {
         if let Some(i) = idx {
             self.active = i;
             self.focus_group = group;
+        }
+    }
+
+    /// Shows `id` in the other editor as well, as a live read-only view.
+    pub fn mirror_to_other_group(&mut self, id: u64) -> bool {
+        let Some(src) = self.docs.iter().find(|d| d.id == id) else { return false };
+        let src_id = src.mirror_of.unwrap_or(src.id);
+        let Some(src) = self.docs.iter().find(|d| d.id == src_id) else { return false };
+        let to = 1 - src.group;
+        if let Some(existing) = self.docs.iter().position(|d| d.mirror_of == Some(src_id) && d.group == to) {
+            self.active = existing;
+            self.focus_group = to;
+            self.group_active[to as usize] = self.docs[existing].id;
+            return true;
+        }
+        let (name, origin, detail, sid, path, bytes) = (
+            src.name.clone(),
+            src.origin.clone(),
+            src.origin_detail.clone(),
+            src.session_id.clone(),
+            src.path.clone(),
+            src.content.clone().into_bytes(),
+        );
+        let prev_focus = self.focus_group;
+        self.focus_group = to;
+        self.open_remote(sid, (origin, detail), format!("view://{src_id}/{path}"), format!("{name} · view"), bytes, None);
+        self.focus_group = prev_focus;
+        if let Some(d) = self.docs.last_mut() {
+            d.read_only = true;
+            d.mirror_of = Some(src_id);
+            d.group = to;
+        }
+        self.active = self.docs.len() - 1;
+        self.focus_group = to;
+        self.visible = true;
+        self.group_active[to as usize] = self.docs[self.active].id;
+        self.sync_mirrors();
+        true
+    }
+
+    /// Copies each source's latest text into its views; drops views whose source closed.
+    pub fn sync_mirrors(&mut self) {
+        if !self.docs.iter().any(|d| d.mirror_of.is_some()) {
+            return;
+        }
+        let active_id = self.docs.get(self.active).map(|d| d.id);
+        let sources: Vec<(u64, u64)> = self.docs.iter().map(|d| (d.id, d.content_key)).collect();
+        let mut gone = Vec::new();
+        for i in 0..self.docs.len() {
+            let Some(src_id) = self.docs[i].mirror_of else { continue };
+            let Some(&(_, key)) = sources.iter().find(|(id, _)| *id == src_id) else {
+                gone.push(self.docs[i].id);
+                continue;
+            };
+            if self.docs[i].mirror_key == key {
+                continue;
+            }
+            let j = self.docs.iter().position(|d| d.id == src_id).unwrap_or(i);
+            let (content, base, exact) = (self.docs[j].content.clone(), self.docs[j].line_base, self.docs[j].line_exact);
+            let d = &mut self.docs[i];
+            d.content = content;
+            d.line_base = base;
+            d.line_exact = exact;
+            d.size_bytes = d.content.len();
+            d.refresh_key();
+            d.mirror_key = key;
+        }
+        if !gone.is_empty() {
+            self.docs.retain(|d| !gone.contains(&d.id));
+            self.active = active_id
+                .and_then(|id| self.docs.iter().position(|d| d.id == id))
+                .unwrap_or(0)
+                .min(self.docs.len().saturating_sub(1));
+            if self.docs.is_empty() {
+                self.visible = false;
+            }
+        }
+    }
+
+    /// 1-based line (relative to the loaded text) where the caret of `id` sits.
+    pub fn cursor_line(&self, ctx: &egui::Context, id: u64) -> Option<usize> {
+        let d = self.docs.iter().find(|d| d.id == id)?;
+        let ci = TextEditState::load(ctx, key_id(d.id))?.cursor.char_range()?.primary.index.0;
+        let bi = byte_of(&d.content, ci.min(d.content.chars().count()));
+        Some(memchr::memchr_iter(b'\n', &d.content.as_bytes()[..bi]).count() + 1)
+    }
+
+    /// Time sync: when the caret of the focused editor lands on a line with a new
+    /// timestamp, the other editor's active tab scrolls to the same moment.
+    pub fn time_sync_tick(&mut self, ctx: &egui::Context) {
+        if !self.sync_time || !self.has_side() || self.docs.is_empty() {
+            return;
+        }
+        let lead = &self.docs[self.active.min(self.docs.len() - 1)];
+        let lead_id = lead.id;
+        let Some(ci) = TextEditState::load(ctx, key_id(lead_id))
+            .and_then(|st| st.cursor.char_range())
+            .map(|r| r.primary.index.0)
+        else {
+            return;
+        };
+        if self.sync_cursor == Some((lead_id, ci)) {
+            return;
+        }
+        self.sync_cursor = Some((lead_id, ci));
+        let Some(line) = self.cursor_line_text(ctx, lead_id) else { return };
+        let Some(t) = crate::logtime::parse_log_time(line.as_bytes()) else { return };
+        if self.sync_last == Some((lead_id, t)) {
+            return;
+        }
+        self.sync_last = Some((lead_id, t));
+        let other_group = 1 - self.focus_group.min(1);
+        let follow = self.group_active[other_group as usize];
+        if follow != lead_id && self.docs.iter().any(|d| d.id == follow && d.group == other_group) {
+            self.goto_time_ex(follow, t, false);
+        }
+    }
+
+    /// Text of the line under the caret (for time sync).
+    pub fn cursor_line_text(&self, ctx: &egui::Context, id: u64) -> Option<String> {
+        let ln = self.cursor_line(ctx, id)?;
+        let d = self.docs.iter().find(|d| d.id == id)?;
+        d.content.split('\n').nth(ln - 1).map(str::to_string)
+    }
+
+    /// Toggles a bookmark on the caret's line.
+    pub fn toggle_bookmark_at_cursor(&mut self, ctx: &egui::Context, id: u64) {
+        let Some(ln) = self.cursor_line(ctx, id) else { return };
+        if let Some(d) = self.doc_mut(id) {
+            let abs = ln + (d.line_base.max(1) - 1) as usize;
+            if !d.bookmarks.remove(&abs) {
+                d.bookmarks.insert(abs);
+            }
+        }
+    }
+
+    /// Jumps to the next (or previous) bookmark after the caret, wrapping around.
+    pub fn jump_bookmark(&mut self, ctx: &egui::Context, id: u64, forward: bool) -> bool {
+        let cur = self.cursor_line(ctx, id).unwrap_or(0);
+        let Some(d) = self.docs.iter().find(|d| d.id == id) else { return false };
+        let off = (d.line_base.max(1) - 1) as usize;
+        let total = d.content.split('\n').count();
+        // Only bookmarks inside the loaded part of a big file can be reached directly.
+        let marks: Vec<usize> = d.bookmarks.iter().copied().filter(|l| *l > off && *l <= off + total).collect();
+        let abs = cur + off;
+        let target = if forward {
+            marks.iter().copied().find(|l| *l > abs).or_else(|| marks.first().copied())
+        } else {
+            marks.iter().rev().copied().find(|l| *l < abs).or_else(|| marks.last().copied())
+        };
+        match target {
+            Some(t) => {
+                self.goto_line(id, t);
+                true
+            }
+            None => false,
         }
     }
 
@@ -726,6 +898,9 @@ impl EditorState {
             csv_cache: None,
             status_note: None,
             group: self.focus_group,
+            bookmarks: Default::default(),
+            mirror_of: None,
+            mirror_key: 0,
         };
         doc.last_committed = Some(doc.content.clone());
         self.docs.push(doc);
@@ -811,6 +986,9 @@ impl EditorState {
             csv_cache: None,
             status_note: None,
             group: self.focus_group,
+            bookmarks: Default::default(),
+            mirror_of: None,
+            mirror_key: 0,
         };
         self.docs.push(doc);
         self.active = self.docs.len() - 1;
@@ -836,13 +1014,18 @@ impl EditorState {
 
     /// Selects the first line at or after `target` in a document held whole in memory.
     pub fn goto_time(&mut self, id: u64, target: chrono::NaiveDateTime) -> bool {
+        self.goto_time_ex(id, target, true)
+    }
+
+    /// Like `goto_time`; with `focus = false` the other editor keeps the keyboard (time sync).
+    pub fn goto_time_ex(&mut self, id: u64, target: chrono::NaiveDateTime, focus: bool) -> bool {
         let Some(d) = self.doc_mut(id) else { return false };
         let mut off = 0usize;
         for l in d.content.split_inclusive('\n') {
             if crate::logtime::parse_log_time(l.as_bytes()).is_some_and(|t| t >= target) {
                 d.pending_sel = Some((off, off));
                 d.scroll_to_sel = true;
-                d.want_focus = true;
+                d.want_focus = focus;
                 return true;
             }
             off += l.len();
@@ -1674,6 +1857,9 @@ pub fn render_editor_group(
     if !ed.docs.iter().any(|d| d.group == group) {
         return;
     }
+    if group == 0 {
+        ed.time_sync_tick(ui.ctx());
+    }
     let focus_id = ed.docs.get(ed.active).map(|d| d.id);
     let all = std::mem::take(&mut ed.docs);
     let (mine, others): (Vec<_>, Vec<_>) = all.into_iter().partition(|d| d.group == group);
@@ -1801,6 +1987,8 @@ pub fn render_editor(
     let mut hide = false;
     let mut do_undo = false;
     let mut do_redo = false;
+    let mut bm_toggle = false;
+    let mut bm_jump: Option<bool> = None;
     if allow_keys {
     let doc_focused = !is_image_doc
         && !ed.docs[ed.active].csv_table_mode
@@ -1822,6 +2010,13 @@ pub fn render_editor(
         if !is_image_doc && i.consume_key(Modifiers::COMMAND, Key::G) {
             ed.find.goto_open = true;
             ed.find.focus = true;
+        }
+        if !is_image_doc && i.consume_key(Modifiers::COMMAND, Key::F2) {
+            bm_toggle = true;
+        } else if !is_image_doc && i.consume_key(Modifiers::SHIFT, Key::F2) {
+            bm_jump = Some(false);
+        } else if !is_image_doc && i.consume_key(Modifiers::NONE, Key::F2) {
+            bm_jump = Some(true);
         }
         if i.consume_key(Modifiers::COMMAND, Key::W) {
             let d = &ed.docs[ed.active];
@@ -1865,6 +2060,17 @@ pub fn render_editor(
     }
     if hide {
         actions.push(AppAction::EditorHide);
+    }
+    if bm_toggle {
+        ed.toggle_bookmark_at_cursor(&ctx, active_id);
+    }
+    if let Some(fwd) = bm_jump
+        && !ed.jump_bookmark(&ctx, active_id, fwd)
+    {
+        ed.docs[ed.active].status_note = Some((
+            "No bookmarks here — Ctrl+F2 or click a line number to add one".into(),
+            false,
+        ));
     }
     if do_undo || do_redo {
         let d = &mut ed.docs[ed.active];
@@ -1969,6 +2175,27 @@ pub fn render_editor(
                         let lbl = if d.group == 1 { "Move to main editor  (F9)" } else { "Open to the side  (F9)" };
                         if (d.group == 1 || ed.docs.len() > 1) && ui.button(lbl).clicked() {
                             actions.push(AppAction::EditorMoveToOtherGroup(d.id));
+                            ui.close();
+                        }
+                        if d.image.is_none()
+                            && ed.can_split
+                            && ui
+                                .button("Show in both editors")
+                                .on_hover_text("A live read-only view of this file in the other editor, to look at two places at once")
+                                .clicked()
+                        {
+                            actions.push(AppAction::EditorMirrorToOtherGroup(d.id));
+                            ui.close();
+                        }
+                    }
+                    if ed.has_side() {
+                        let lbl = if ed.sync_time { "✓ Sync editors by time" } else { "Sync editors by time" };
+                        if ui
+                            .button(lbl)
+                            .on_hover_text("Moving the caret in one log scrolls the other editor to the same timestamp")
+                            .clicked()
+                        {
+                            actions.push(AppAction::EditorToggleTimeSync);
                             ui.close();
                         }
                     }
@@ -2386,6 +2613,10 @@ pub fn render_editor(
                                                     actions.push(AppAction::EditorMoveToOtherGroup(d.id));
                                                     ui.close();
                                                 }
+                                                if d.image.is_none() && ui.button("Show in the other editor too").clicked() {
+                                                    actions.push(AppAction::EditorMirrorToOtherGroup(d.id));
+                                                    ui.close();
+                                                }
                                                 ui.separator();
                                                 if !d.path.starts_with("filter://") && ui.button("Copy path").clicked() {
                                                     ui.ctx().copy_text(d.path.clone());
@@ -2418,9 +2649,19 @@ pub fn render_editor(
                                             ed.active = i;
                                             ed.docs[i].want_focus = true;
                                         }
+                                        // Pulled well away from the strip: tear the tab out (the app docks it).
+                                        let torn = drag_from.is_some()
+                                            && ui.input(|i| i.pointer.interact_pos()).zip(rects.first()).is_some_and(
+                                                |(p, r)| (p.y - r.center().y).abs() > 36.0,
+                                            );
+                                        if torn && let Some(i) = drag_from {
+                                            ed.tear_out = Some(ed.docs[i].id);
+                                        }
                                         // Drag a tab to reorder: show where it will land, move it on release.
-                                        if let (Some(_), Some(pos)) = (drag_from.or(dropped), ui.input(|i| i.pointer.interact_pos()))
+                                        if !torn
+                                            && let (Some(_), Some(pos)) = (drag_from.or(dropped), ui.input(|i| i.pointer.interact_pos()))
                                             && let (Some(first), Some(last)) = (rects.first(), rects.last())
+                                            && (pos.y - first.center().y).abs() <= 36.0
                                         {
                                             let target = rects.iter().position(|r| pos.x < r.center().x).unwrap_or(rects.len());
                                             if drag_from.is_some() {
@@ -2705,7 +2946,7 @@ pub fn render_editor(
                         }
                     }
                     if chip(ui, "Filter", theme)
-                        .on_hover_text("Open a new tab with only the lines that contain this text (the whole file)")
+                        .on_hover_text("Open a new tab with only the lines that contain this text (the whole file).\nSeparate alternatives with \" | \", e.g. ERROR | WARN")
                         .clicked()
                         && !ed.find.query.is_empty()
                     {
@@ -2715,6 +2956,26 @@ pub fn render_editor(
                             case_sensitive: ed.find.case_sensitive,
                         });
                     }
+                    let levels = chip(ui, "Levels ▾", theme)
+                        .on_hover_text("Keep only the lines of some log levels, in a new tab");
+                    egui::Popup::menu(&levels).show(|ui| {
+                        ui.set_min_width(170.0);
+                        for (lbl, q) in [
+                            ("Errors only", "ERROR"),
+                            ("Errors + warnings", "ERROR | WARN"),
+                            ("Errors, warnings, info", "ERROR | WARN | INFO"),
+                            ("Debug only", "DEBUG"),
+                        ] {
+                            if ui.button(lbl).clicked() {
+                                actions.push(AppAction::EditorFilterFile {
+                                    doc_id: ed.docs[ed.active].id,
+                                    query: q.to_string(),
+                                    case_sensitive: true,
+                                });
+                                ui.close();
+                            }
+                        }
+                    });
                     if chip(ui, if ed.find.replace_open { "Replace ▾" } else { "Replace ▸" }, theme).clicked() {
                         ed.find.replace_open = !ed.find.replace_open;
                     }
@@ -3054,42 +3315,73 @@ pub fn render_editor(
                         CornerRadius::ZERO,
                         theme.bg_terminal,
                     );
-                    if settings.editor_line_numbers {
-                        let cur_ln = cursor_info.0;
+                    // One pass over the rows (O(n)); numbers and bookmarks on each line's first row.
+                    let cur_ln = cursor_info.0;
+                    let mut visible_lines: Vec<(f32, usize)> = Vec::new();
+                    {
                         let mut ln = 0usize;
-                        let mut new_line = true;
+                        let mut first = true;
                         for row in galley.rows.iter() {
-                            if new_line {
+                            let is_first = first;
+                            if is_first {
                                 ln += 1;
                             }
-                            new_line = row.ends_with_newline;
+                            first = row.ends_with_newline;
                             let y = galley_pos.y + row.pos.y;
-                            if y + row_h < clip.top() || y > clip.bottom() {
+                            if !is_first || y + row_h < clip.top() {
                                 continue;
                             }
-                            if row.ends_with_newline || ln > 0 {
-                                // draw the number on the first visual row of each logical line only
+                            if y > clip.bottom() {
+                                break;
                             }
-                            // first visual row of this logical line?
-                            let first = {
-                                let idx = galley.rows.iter().position(|r| std::ptr::eq(r, row)).unwrap_or(0);
-                                idx == 0 || galley.rows[idx - 1].ends_with_newline
-                            };
-                            if !first {
-                                continue;
-                            }
+                            visible_lines.push((y, ln));
+                        }
+                    }
+                    for &(y, ln) in &visible_lines {
+                        let abs = ln + line_off;
+                        if doc.bookmarks.contains(&abs) {
+                            let mark = Rect::from_min_size(
+                                Pos2::new(origin.x + 3.0, y + 4.0),
+                                Vec2::new(3.0, (row_h - 8.0).max(6.0)),
+                            );
+                            gp.rect_filled(mark, CornerRadius::same(2), theme.accent);
+                        }
+                        if settings.editor_line_numbers {
                             gp.text(
-                                Pos2::new(origin.x + gutter_w - 12.0, y + 6.0 + 0.0),
+                                Pos2::new(origin.x + gutter_w - 12.0, y + 6.0),
                                 egui::Align2::RIGHT_TOP,
-                                (ln + line_off).to_string(),
+                                abs.to_string(),
                                 FontId::monospace(font_size - 1.5),
-                                if ln == cur_ln { theme.fg_primary } else { alpha(theme.term_muted, if line_exact { 0.75 } else { 0.45 }) },
+                                if ln == cur_ln {
+                                    theme.fg_primary
+                                } else {
+                                    alpha(theme.term_muted, if line_exact { 0.75 } else { 0.45 })
+                                },
                             );
                         }
+                    }
+                    if settings.editor_line_numbers {
                         gp.line_segment(
                             [Pos2::new(origin.x + gutter_w - 0.5, clip.top()), Pos2::new(origin.x + gutter_w - 0.5, clip.bottom())],
                             Stroke::new(1.0, alpha(theme.border, 0.7)),
                         );
+                    }
+                    // Click a line number to bookmark that line.
+                    let gutter_rect = Rect::from_min_max(
+                        Pos2::new(origin.x, clip.top()),
+                        Pos2::new(origin.x + gutter_w - 2.0, clip.bottom()),
+                    );
+                    let g_resp = ui
+                        .interact(gutter_rect, ui.scope_id().with(("ams_gutter", doc.id)), Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if g_resp.clicked()
+                        && let Some(p) = g_resp.interact_pointer_pos()
+                        && let Some(&(_, ln)) = visible_lines.iter().rev().find(|(y, _)| *y <= p.y)
+                    {
+                        let abs = ln + line_off;
+                        if !doc.bookmarks.remove(&abs) {
+                            doc.bookmarks.insert(abs);
+                        }
                     }
 
                     if doc.scroll_to_sel {
@@ -3371,7 +3663,10 @@ pub fn render_editor(
         Pos2::new((right_used.left() - 12.0).max(status_inner.left() + 40.0), status_inner.max.y),
     );
     let mut map_toggle = false;
+    let mut bm_chip_next = false;
     ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
+        // Narrow editors: the left items get cut off instead of running under the right ones.
+        ui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let d = &ed.docs[ed.active];
@@ -3424,8 +3719,29 @@ pub fn render_editor(
                         map_toggle = true;
                     }
                 }
-            } else if d.read_only && d.image.is_none() {
+            } else if d.read_only && d.image.is_none() && left_rect.width() > 170.0 {
                 ui.label(RichText::new("READ-ONLY").size(10.5).color(theme.status_warn));
+            }
+            if !d.bookmarks.is_empty() {
+                let n = d.bookmarks.len();
+                let chip = ui
+                    .add(
+                        egui::Label::new(
+                            RichText::new(format!(" ◆ {n} "))
+                                .size(10.5)
+                                .color(theme.accent)
+                                .background_color(alpha(theme.accent, 0.10)),
+                        )
+                        .sense(Sense::click()),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(format!(
+                        "{n} bookmark{} — click or F2 for the next one, Shift+F2 for the previous.\nCtrl+F2 or a click on a line number adds / removes one.",
+                        if n == 1 { "" } else { "s" }
+                    ));
+                if chip.clicked() {
+                    bm_chip_next = true;
+                }
             }
             if d.saving {
                 ui.label(RichText::new("◌ Saving…").size(11.0).color(theme.accent));
@@ -3472,6 +3788,10 @@ pub fn render_editor(
     });
     if map_toggle {
         ed.map_big = !ed.map_big;
+    }
+    if bm_chip_next && let Some(id) = ed.docs.get(ed.active).map(|d| d.id) {
+        let ctx = ui.ctx().clone();
+        ed.jump_bookmark(&ctx, id, true);
     }
 }
 
@@ -3891,6 +4211,47 @@ mod origin_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mirror_view_follows_its_source_and_closes_with_it() {
+        let mut ed = EditorState::default();
+        ed.open_remote(String::new(), ("PC".into(), String::new()), "/a.log".into(), "a.log".into(), b"one\n".to_vec(), None);
+        let src = ed.docs[0].id;
+        assert!(ed.mirror_to_other_group(src));
+        assert_eq!(ed.docs.len(), 2);
+        let view = ed.docs.iter().find(|d| d.mirror_of == Some(src)).unwrap();
+        assert!(view.read_only);
+        assert_eq!(view.group, 1);
+        assert_eq!(view.content, "one\n");
+        // Asking again focuses the same view instead of opening another.
+        assert!(ed.mirror_to_other_group(src));
+        assert_eq!(ed.docs.len(), 2);
+
+        let s = ed.doc_mut(src).unwrap();
+        s.content.push_str("two\n");
+        s.refresh_key();
+        ed.sync_mirrors();
+        assert_eq!(ed.docs.iter().find(|d| d.mirror_of == Some(src)).unwrap().content, "one\ntwo\n");
+
+        ed.close_doc(src);
+        ed.sync_mirrors();
+        assert!(ed.docs.is_empty());
+    }
+
+    #[test]
+    fn bookmarks_jump_forward_and_back_with_wraparound() {
+        let ctx = egui::Context::default();
+        let mut ed = EditorState::default();
+        ed.open_remote(String::new(), ("PC".into(), String::new()), "/b.txt".into(), "b.txt".into(), b"a\nb\nc\nd\n".to_vec(), None);
+        let id = ed.docs[0].id;
+        assert!(!ed.jump_bookmark(&ctx, id, true));
+        ed.docs[0].bookmarks.extend([2, 4]);
+        assert!(ed.jump_bookmark(&ctx, id, true));
+        assert_eq!(ed.docs[0].pending_sel, Some((2, 2)));
+        // Backwards from the top wraps to the last bookmark.
+        assert!(ed.jump_bookmark(&ctx, id, false));
+        assert_eq!(ed.docs[0].pending_sel, Some((6, 6)));
+    }
+
     #[test]
     fn side_editor_groups_move_fold_back_and_keep_focus() {
         let mut ed = EditorState::default();

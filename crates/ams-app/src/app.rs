@@ -394,6 +394,43 @@ struct PendingDrop {
     files: Vec<String>,
 }
 
+/// Layout transition state: what was on screen, and since when it is moving.
+#[derive(Default)]
+struct TileAnim {
+    tab: u64,
+    key: u64,
+    shown: Vec<(TileKind, Rect)>,
+    from: Vec<(TileKind, Rect)>,
+    start: Option<f64>,
+}
+
+/// Hash of the tile tree's shape (which tile sits where), ignoring split ratios,
+/// so dragging a divider or resizing the window doesn't start an animation.
+fn tile_shape_hash(node: &TileNode, zoomed: Option<TileKind>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    fn walk(n: &TileNode, h: &mut std::collections::hash_map::DefaultHasher) {
+        match n {
+            TileNode::Leaf(k) => {
+                0u8.hash(h);
+                k.hash(h);
+            }
+            TileNode::Split { dir, first, second, .. } => {
+                (1u8, *dir == SplitDir::Vertical).hash(h);
+                walk(first, h);
+                walk(second, h);
+            }
+        }
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    walk(node, &mut h);
+    zoomed.hash(&mut h);
+    h.finish()
+}
+
+fn lerp_rect(a: Rect, b: Rect, t: f32) -> Rect {
+    Rect::from_min_max(a.min + (b.min - a.min) * t, a.max + (b.max - a.max) * t)
+}
+
 struct TabWorkspace {
     id: u64,
     tiles: TileNode,
@@ -405,6 +442,8 @@ struct TabWorkspace {
     /// Which panels (Sessions, Files, editor) this tab had open, restored when
     /// switching back to it so closing one in another tab doesn't affect this one.
     panels: Option<TabPanels>,
+    /// A tile shown alone over the whole workspace (Ctrl+Shift+M); the layout is kept.
+    zoomed: Option<TileKind>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -426,6 +465,7 @@ impl TabWorkspace {
             focused_tile: TileKind::Terminal(pane_id),
             tiles_rect: None,
             panels: None,
+            zoomed: None,
         }
     }
 
@@ -717,6 +757,8 @@ pub struct AmsTermApp {
     show_home: bool,
     /// Tab whose panel state the global visibility flags currently reflect.
     panels_tab_id: Option<u64>,
+    /// Editor tab being dragged out to dock as its own editor (see `EditorState::tear_out`).
+    torn_doc: Option<u64>,
     next_tab_id: u64,
     next_pane_id: u64,
     pane_views: HashMap<SessionId, TerminalViewState>,
@@ -737,6 +779,10 @@ pub struct AmsTermApp {
     /// In split view: keyboard input goes to the editor (true) or the terminal (false).
     editor_focus: bool,
     multi_exec: bool,
+    /// Tiles glide to their new place when the layout changes shape.
+    tile_anim: TileAnim,
+    /// Panes excluded from broadcast input (click their BROADCAST pill).
+    broadcast_skip: HashSet<SessionId>,
     session_editor: Option<SessionEditorState>,
     snippet_editor: Option<SnippetEditorState>,
     snippet_prompt: Option<SnippetPromptState>,
@@ -847,6 +893,7 @@ impl AmsTermApp {
             renaming_tab: None,
             show_home: false,
             panels_tab_id: None,
+            torn_doc: None,
             next_tab_id: 1,
             next_pane_id: 1,
             pane_views: HashMap::new(),
@@ -867,6 +914,8 @@ impl AmsTermApp {
             editor_split_ratio: 0.5,
             editor_focus: true,
             multi_exec: false,
+            broadcast_skip: HashSet::new(),
+            tile_anim: TileAnim::default(),
             session_editor: None,
             snippet_editor: None,
             snippet_prompt: None,
@@ -968,7 +1017,17 @@ impl AmsTermApp {
             return false;
         }
         let mut any = false;
-        for (i, entry) in settings.workspace.iter().enumerate() {
+        if !settings.workspace_tabs.is_empty() {
+            let active = settings.workspace_tab_active.min(settings.workspace_tabs.len() - 1);
+            for (i, t) in settings.workspace_tabs.iter().enumerate() {
+                any |= self.restore_saved_tab(t, i == active);
+            }
+            if any {
+                // The focused tab's own panels apply on the first frame (see `sync_tab_panels`).
+                self.panels_tab_id = None;
+            }
+        }
+        for (i, entry) in settings.workspace.iter().enumerate().filter(|_| settings.workspace_tabs.is_empty()) {
             let focus = i == settings.workspace_active.min(settings.workspace.len().saturating_sub(1));
             match entry {
                 WorkspaceEntry::Local { shell } => {
@@ -993,6 +1052,126 @@ impl AmsTermApp {
             self.editor.visible = false;
         }
         any
+    }
+
+    /// What to reopen for a live session, if it can be reopened at all.
+    fn workspace_entry_for(&self, sid: &SessionId) -> Option<ams_core::WorkspaceEntry> {
+        use ams_core::WorkspaceEntry;
+        let sess = self.manager.get_session(sid)?;
+        Some(match &sess.kind {
+            ams_core::SessionKind::Local { shell, .. } => WorkspaceEntry::Local {
+                shell: match shell {
+                    ShellType::Cmd => "cmd".to_string(),
+                    ShellType::Pwsh => "pwsh".to_string(),
+                    ShellType::Bash => "bash".to_string(),
+                    ShellType::Wsl(d) => d.clone(),
+                    _ => "powershell".to_string(),
+                },
+            },
+            ams_core::SessionKind::Ssh { saved_id: Some(id), .. } => WorkspaceEntry::Ssh { saved_id: id.clone() },
+            _ => return None,
+        })
+    }
+
+    /// A tab's layout for saving: panes that can't be reopened and editor tiles drop out.
+    fn saved_tab(&self, tab: &TabWorkspace) -> Option<ams_core::SavedTab> {
+        fn walk(
+            app: &AmsTermApp,
+            tab: &TabWorkspace,
+            node: &TileNode,
+            panes: &mut Vec<ams_core::WorkspaceEntry>,
+        ) -> Option<ams_core::SavedTile> {
+            use ams_core::SavedTile;
+            match node {
+                TileNode::Leaf(TileKind::Terminal(pid)) => {
+                    let sid = tab.find_session(*pid)?;
+                    let entry = app.workspace_entry_for(&sid)?;
+                    panes.push(entry);
+                    Some(SavedTile::Pane { idx: panes.len() - 1 })
+                }
+                TileNode::Leaf(TileKind::Sessions) => Some(SavedTile::Sessions),
+                TileNode::Leaf(TileKind::Files) => Some(SavedTile::Files),
+                TileNode::Leaf(_) => None,
+                TileNode::Split { dir, ratio, first, second } => {
+                    let a = walk(app, tab, first, panes);
+                    let b = walk(app, tab, second, panes);
+                    match (a, b) {
+                        (Some(a), Some(b)) => Some(SavedTile::Split {
+                            vertical: *dir == SplitDir::Vertical,
+                            ratio: *ratio,
+                            first: Box::new(a),
+                            second: Box::new(b),
+                        }),
+                        (a, b) => a.or(b),
+                    }
+                }
+            }
+        }
+        let mut panes = Vec::new();
+        let layout = walk(self, tab, &tab.tiles, &mut panes)?;
+        (!panes.is_empty()).then_some(ams_core::SavedTab { panes, layout })
+    }
+
+    /// Rebuilds a saved tab with fresh pane ids and starts its sessions into their panes.
+    fn restore_saved_tab(&mut self, saved: &ams_core::SavedTab, focus: bool) -> bool {
+        use ams_core::{SavedTile, WorkspaceEntry};
+        fn build(
+            node: &SavedTile,
+            ids: &[Option<PaneId>],
+        ) -> Option<TileNode> {
+            match node {
+                SavedTile::Pane { idx } => ids.get(*idx).copied().flatten().map(|p| TileNode::Leaf(TileKind::Terminal(p))),
+                SavedTile::Sessions => Some(TileNode::Leaf(TileKind::Sessions)),
+                SavedTile::Files => Some(TileNode::Leaf(TileKind::Files)),
+                SavedTile::Split { vertical, ratio, first, second } => {
+                    match (build(first, ids), build(second, ids)) {
+                        (Some(a), Some(b)) => Some(TileNode::Split {
+                            dir: if *vertical { SplitDir::Vertical } else { SplitDir::Horizontal },
+                            ratio: ratio.clamp(0.05, 0.95),
+                            first: Box::new(a),
+                            second: Box::new(b),
+                        }),
+                        (a, b) => a.or(b),
+                    }
+                }
+            }
+        }
+        // Panes whose saved SSH session was deleted are skipped.
+        let ids: Vec<Option<PaneId>> = saved
+            .panes
+            .iter()
+            .map(|e| match e {
+                WorkspaceEntry::Ssh { saved_id } if self.manager.get_saved_session(saved_id).is_none() => None,
+                _ => Some(self.alloc_pane_id()),
+            })
+            .collect();
+        let Some(first_pid) = ids.iter().flatten().next().copied() else { return false };
+        let Some(tiles) = build(&saved.layout, &ids) else { return false };
+        let tab_id = self.alloc_tab_id();
+        let mut tab = TabWorkspace::new(tab_id, first_pid, None);
+        for pid in ids.iter().flatten() {
+            tab.pane_sessions.insert(*pid, None);
+        }
+        let has = |k: TileKind| tiles.contains(&k);
+        tab.panels = Some(TabPanels {
+            sessions: has(TileKind::Sessions),
+            files: has(TileKind::Files),
+            editor: false,
+        });
+        tab.tiles = tiles;
+        self.tabs.push(tab);
+        if focus {
+            self.active_tab_idx = self.tabs.len() - 1;
+        }
+        for (entry, pid) in saved.panes.iter().zip(ids) {
+            let Some(pid) = pid else { continue };
+            let target = Some((tab_id, pid));
+            match entry {
+                WorkspaceEntry::Local { shell } => self.spawn_local_into(shell, None, target, focus && pid == first_pid),
+                WorkspaceEntry::Ssh { saved_id } => self.launch_saved(saved_id, target),
+            }
+        }
+        true
     }
 
     /// Snapshot of what's open, written on exit so the next launch can restore it.
@@ -1030,13 +1209,25 @@ impl AmsTermApp {
             .editor
             .docs
             .iter()
-            .filter(|d| d.session_id.is_empty())
+            .filter(|d| d.session_id.is_empty() && !d.path.contains("://"))
             .map(|d| d.path.clone())
             .collect();
+        let mut tabs = Vec::new();
+        let mut tab_active = 0usize;
+        for (ti, tab) in self.tabs.iter().enumerate() {
+            if let Some(t) = self.saved_tab(tab) {
+                if ti == self.active_tab_idx {
+                    tab_active = tabs.len();
+                }
+                tabs.push(t);
+            }
+        }
         self.manager.update_settings(|s| {
             s.workspace = entries;
             s.workspace_active = active;
             s.workspace_files = files;
+            s.workspace_tabs = tabs;
+            s.workspace_tab_active = tab_active;
         });
     }
 
@@ -1987,7 +2178,8 @@ impl AmsTermApp {
         split_mode: bool,
         actions: &mut Vec<AppAction>,
     ) -> (Rect, Option<Rect>) {
-        use crate::columns::{GAP, SegIn, place};
+        use crate::columns::{SegIn, place};
+        let gap_px = crate::columns::gap();
         use ams_core::LayoutPane as P;
         enum Seg {
             Slot,
@@ -2043,7 +2235,7 @@ impl AmsTermApp {
                 SLIDE,
             );
             (g * drag_w >= 1.0)
-                .then_some((Seg::Slot, P::Terminal, g, SegIn { fixed: Some(g * drag_w), weight: 0.0, gap: g * GAP }))
+                .then_some((Seg::Slot, P::Terminal, g, SegIn { fixed: Some(g * drag_w), weight: 0.0, gap: g * gap_px }))
         };
         let mut k = 0;
         for &p in &order {
@@ -2055,24 +2247,24 @@ impl AmsTermApp {
                 let f = open(kind.unwrap());
                 let w = f * self.island_w[kind.unwrap().idx()];
                 if w >= 1.0 {
-                    items.push((Seg::Collapse, p, f, SegIn { fixed: Some(w), weight: 0.0, gap: f * GAP }));
+                    items.push((Seg::Collapse, p, f, SegIn { fixed: Some(w), weight: 0.0, gap: f * gap_px }));
                 }
                 continue;
             }
             items.extend(slot(k));
             k += 1;
             match p {
-                P::Terminal => items.push((Seg::Pane(p), p, 1.0, SegIn { fixed: None, weight: ratio, gap: GAP })),
+                P::Terminal => items.push((Seg::Pane(p), p, 1.0, SegIn { fixed: None, weight: ratio, gap: gap_px })),
                 P::Editor => {
                     let f = open(IslandKind::Editor);
-                    items.push((Seg::Pane(p), p, f, SegIn { fixed: None, weight: (1.0 - ratio) * f, gap: f * GAP }));
+                    items.push((Seg::Pane(p), p, f, SegIn { fixed: None, weight: (1.0 - ratio) * f, gap: f * gap_px }));
                 }
                 P::Sessions | P::Files => {
                     let kind = IslandKind::of_pane(p).unwrap();
                     let f = open(kind);
                     let w = f * self.island_w[kind.idx()];
                     if w >= 1.0 {
-                        items.push((Seg::Pane(p), p, f, SegIn { fixed: Some(w), weight: 0.0, gap: f * GAP }));
+                        items.push((Seg::Pane(p), p, f, SegIn { fixed: Some(w), weight: 0.0, gap: f * gap_px }));
                     }
                 }
             }
@@ -3212,6 +3404,8 @@ impl AmsTermApp {
         let tab_idx = self.active_tab_idx.min(self.tabs.len() - 1);
         if broadcast || self.multi_exec {
             self.tabs[tab_idx].collect_session_ids(&mut targets);
+            let active = self.tabs[tab_idx].active_session_id();
+            targets.retain(|t| !self.broadcast_skip.contains(t) || Some(t) == active.as_ref());
         } else if let Some(sid) = self.tabs[tab_idx].active_session_id() {
             targets.push(sid);
         }
@@ -3357,13 +3551,20 @@ impl AmsTermApp {
                                 )
                         })
                     });
+                    // Clicking it again while you're already on that terminal opens another one.
+                    let already_here = !self.show_home
+                        && open.as_ref().is_some_and(|sid| self.active_session_id().as_ref() == Some(sid));
                     match open {
-                        Some(sid) if self.goto_session_terminal(&sid, ctx) => {}
+                        Some(sid) if !already_here && self.goto_session_terminal(&sid, ctx) => {}
                         _ => {
                             self.launch_saved(&saved_id, None);
                             self.reveal_terminal();
                         }
                     }
+                }
+                AppAction::LaunchSavedNew(saved_id) => {
+                    self.launch_saved(&saved_id, None);
+                    self.reveal_terminal();
                 }
                 AppAction::LaunchSavedInSplit { saved_id, dir } => {
                     if self.tabs.is_empty() || self.show_home {
@@ -4226,6 +4427,65 @@ impl AmsTermApp {
                 }
                 AppAction::ToggleMultiExec => {
                     self.multi_exec = !self.multi_exec;
+                    if !self.multi_exec {
+                        self.broadcast_skip.clear();
+                    }
+                }
+                AppAction::ToggleBroadcastPane(sid) => {
+                    if !self.broadcast_skip.remove(&sid) {
+                        self.broadcast_skip.insert(sid);
+                        self.set_toast("Pane skipped by broadcast — click SKIPPED to include it again");
+                    } else {
+                        self.set_toast("Pane receives broadcast input again");
+                    }
+                }
+                AppAction::ToggleZoomTile(kind) => {
+                    if !self.tabs.is_empty() && !self.show_home {
+                        let idx = self.active_tab_idx.min(self.tabs.len() - 1);
+                        let tab = &mut self.tabs[idx];
+                        let target = kind.unwrap_or(tab.focused_tile);
+                        if tab.zoomed.is_some() {
+                            tab.zoomed = None;
+                        } else if tab.tiles.leaf_kinds_len() > 1 {
+                            tab.zoomed = Some(target);
+                            tab.focused_tile = target;
+                            if let TileKind::Terminal(pid) = target {
+                                tab.active_pane = pid;
+                            }
+                            self.set_toast("Tile maximized — Ctrl+Shift+M to restore the layout");
+                        }
+                    }
+                }
+                AppAction::SetDockMode(mode) => {
+                    self.manager.update_settings(|s| s.dock_mode = mode);
+                    self.set_toast(format!("Dock: {}", dock_mode_label(mode)));
+                }
+                AppAction::CycleDockMode => {
+                    use ams_core::DockMode as D;
+                    let next = match self.manager.settings().dock_mode {
+                        D::Floating => D::Top,
+                        D::Top => D::Rail,
+                        D::Rail => D::Hidden,
+                        D::Hidden => D::Floating,
+                    };
+                    self.manager.update_settings(|s| s.dock_mode = next);
+                    self.set_toast(format!("Dock: {} · Ctrl+Shift+J to cycle", dock_mode_label(next)));
+                }
+                AppAction::EditorMirrorToOtherGroup(id) => {
+                    if self.editor.mirror_to_other_group(id) {
+                        self.editor.visible = true;
+                        self.show_home = false;
+                        self.editor_split = true;
+                    }
+                }
+                AppAction::EditorToggleTimeSync => {
+                    self.editor.sync_time = !self.editor.sync_time;
+                    self.editor.sync_last = None;
+                    self.set_toast(if self.editor.sync_time {
+                        "Editors synced by timestamp — moving in one scrolls the other"
+                    } else {
+                        "Editor time sync off"
+                    });
                 }
                 AppAction::ToggleSidebar => {
                     self.sidebar_visible = !self.sidebar_visible;
@@ -4958,6 +5218,12 @@ impl AmsTermApp {
                     });
                 }
             }
+            "tile.zoom" => {
+                actions.push(AppAction::ToggleZoomTile(None));
+            }
+            "dock.cycle" => {
+                actions.push(AppAction::CycleDockMode);
+            }
             "editor.side" => {
                 if let Some(d) = self.editor.docs.get(self.editor.active) {
                     actions.push(AppAction::EditorMoveToOtherGroup(d.id));
@@ -5059,6 +5325,52 @@ impl AmsTermApp {
         });
     }
 
+    /// A tab dragged out of an editor and dropped on the workspace: onto an
+    /// editor's centre it joins that editor; anywhere else it becomes the side
+    /// editor docked there (or, if it's the main editor's only tab, the main
+    /// editor itself moves there).
+    fn dock_torn_tab(&mut self, tab_idx: usize, doc_id: u64, drop: DropTarget) {
+        use crate::tiling::DropZone;
+        let Some(group) = self.editor.docs.iter().find(|d| d.id == doc_id).map(|d| d.group) else {
+            return;
+        };
+        self.editor_focus = true;
+        match drop {
+            DropTarget::OnTile { target: TileKind::Editor, zone: DropZone::Swap } => {
+                if group == 1 {
+                    self.editor.move_to_other_group(doc_id);
+                }
+                return;
+            }
+            DropTarget::OnTile { target: TileKind::EditorSide, zone: DropZone::Swap } => {
+                if group == 0 {
+                    self.editor.move_to_other_group(doc_id);
+                }
+                return;
+            }
+            _ => {}
+        }
+        let main_alone = group == 0 && self.editor.docs.iter().filter(|d| d.group == 0).count() == 1;
+        let tile = if main_alone {
+            TileKind::Editor
+        } else {
+            if group == 0 {
+                self.editor.move_to_other_group(doc_id);
+            }
+            let tiles = &mut self.tabs[tab_idx].tiles;
+            if !tiles.contains(&TileKind::EditorSide)
+                && !tiles.split_tile(&TileKind::Editor, SplitDir::Horizontal, TileKind::EditorSide, false, 0.5)
+            {
+                tiles.dock_at_root(SplitDir::Horizontal, TileKind::EditorSide, false, 0.5);
+            }
+            TileKind::EditorSide
+        };
+        if self.tabs[tab_idx].tiles.move_tile(&tile, &drop, 0.4) {
+            self.tabs[tab_idx].focused_tile = tile;
+        }
+        self.editor.focus_group_tab(u8::from(tile == TileKind::EditorSide));
+    }
+
     fn dock_state(&self, settings: &ams_core::AppSettings, place: bool) -> DockState {
         DockState {
             sidebar_visible: self.sidebar_visible,
@@ -5128,6 +5440,12 @@ impl AmsTermApp {
 
         self.frame_count = self.frame_count.saturating_add(1);
         let settings = self.manager.settings();
+        // Island spacing glides to a new value instead of jumping.
+        crate::columns::set_gap(ctx.animate_value_with_time(
+            egui::Id::NULL.with("ams_island_gap"),
+            settings.island_gap.clamp(4.0, 24.0),
+            0.18,
+        ));
         let active_icon_pack = self.icon_override.unwrap_or(settings.icon_pack);
         self.atlas.ensure_loaded_pack(&ctx, active_icon_pack);
         // Also needed by the icon-style menu in the status bar; loaded once, then free.
@@ -5247,6 +5565,30 @@ impl AmsTermApp {
                     Color32::from_white_alpha(a),
                 );
             }
+        }
+        // The islands' drop shadows darken the gaps of the workspace, which left the
+        // backdrop under the tab bar (and just below it) as a lighter band. Dim that
+        // strip by the same amount and fade it out where the shadows take over.
+        if has_ambient && solid_theme.is_dark_ui && !self.show_home {
+            let top_h: f32 = if settings.dock_mode == ams_core::DockMode::Floating { 46.0 } else { 36.0 };
+            let screen = ctx.content_rect();
+            let dim = Color32::from_black_alpha((92.0 * backdrop_alpha) as u8);
+            let solid_end = screen.top() + top_h + 18.0;
+            let fade_end = solid_end + 24.0;
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            painter.rect_filled(
+                Rect::from_min_max(screen.min, Pos2::new(screen.right(), solid_end)),
+                CornerRadius::ZERO,
+                dim,
+            );
+            let mut mesh = egui::Mesh::default();
+            mesh.colored_vertex(Pos2::new(screen.left(), solid_end), dim);
+            mesh.colored_vertex(Pos2::new(screen.right(), solid_end), dim);
+            mesh.colored_vertex(Pos2::new(screen.right(), fade_end), Color32::TRANSPARENT);
+            mesh.colored_vertex(Pos2::new(screen.left(), fade_end), Color32::TRANSPARENT);
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+            painter.add(egui::Shape::mesh(mesh));
         }
         let rail_fill = if has_ambient {
             Color32::TRANSPARENT
@@ -5377,6 +5719,19 @@ impl AmsTermApp {
                             ui.close();
                         }
                         ui.separator();
+                        let zoomed_now = !self.tabs.is_empty()
+                            && self.tabs[self.active_tab_idx.min(self.tabs.len() - 1)].zoomed.is_some();
+                        if menu_item(
+                            ui,
+                            &self.atlas,
+                            PixelIcon::SplitSingle,
+                            if zoomed_now { "Restore tiles" } else { "Maximize focused tile" },
+                            Some("Ctrl+Shift+M"),
+                            &theme,
+                        ) {
+                            actions.push(AppAction::ToggleZoomTile(None));
+                            ui.close();
+                        }
                         if menu_item(
                             ui,
                             &self.atlas,
@@ -6541,8 +6896,8 @@ impl AmsTermApp {
                 let editor_shown = self.editor.is_active();
                 let split_mode = editor_shown && self.editor_split;
                 let tiles_rect = Rect::from_min_max(
-                    Pos2::new(body.left() + crate::columns::EDGE, body.top()),
-                    Pos2::new(body.right() - crate::columns::EDGE, body.bottom()),
+                    Pos2::new(body.left() + crate::columns::edge(), body.top()),
+                    Pos2::new(body.right() - crate::columns::edge(), body.bottom()),
                 );
 
                 if editor_shown && !split_mode {
@@ -6558,11 +6913,16 @@ impl AmsTermApp {
                     // Full width: with a side editor open, both groups share the width.
                     let mut groups = vec![(0u8, tiles_rect)];
                     if self.editor.has_side() {
-                        let half = (tiles_rect.width() - crate::columns::GAP) * 0.5;
+                        let half = (tiles_rect.width() - crate::columns::gap()) * 0.5;
                         groups = vec![
                             (0, Rect::from_min_size(tiles_rect.min, Vec2::new(half, tiles_rect.height()))),
-                            (1, Rect::from_min_max(Pos2::new(tiles_rect.left() + half + crate::columns::GAP, tiles_rect.top()), tiles_rect.max)),
+                            (1, Rect::from_min_max(Pos2::new(tiles_rect.left() + half + crate::columns::gap(), tiles_rect.top()), tiles_rect.max)),
                         ];
+                    }
+                    if self.editor.tear_out.is_some() && !self.tabs.is_empty() {
+                        // Tearing a tab out from full width: go tiled so it can be docked.
+                        self.editor_split = true;
+                        ctx.request_repaint();
                     }
                     for (g, r) in groups {
                         if ui.input(|i| {
@@ -6620,7 +6980,7 @@ impl AmsTermApp {
                     if let Some(old) = tab.tiles_rect
                         && (old.size() - tiles_rect.size()).length() > 0.5
                     {
-                        tab.tiles.keep_side_sizes(old, tiles_rect, crate::columns::GAP);
+                        tab.tiles.keep_side_sizes(old, tiles_rect, crate::columns::gap());
                     }
                     tab.tiles_rect = Some(tiles_rect);
                 }
@@ -6629,10 +6989,61 @@ impl AmsTermApp {
                 let mut tile_dividers = Vec::new();
                 self.tabs[tab_idx].tiles.compute_layout(
                     tiles_rect,
-                    crate::columns::GAP,
+                    crate::columns::gap(),
                     &mut tile_leaves,
                     &mut tile_dividers,
                 );
+                let zoomed = match self.tabs[tab_idx].zoomed {
+                    Some(z) if tile_leaves.iter().any(|(k, _)| *k == z) => Some(z),
+                    _ => {
+                        self.tabs[tab_idx].zoomed = None;
+                        None
+                    }
+                };
+                if let Some(z) = zoomed {
+                    tile_leaves = vec![(z, tiles_rect)];
+                    tile_dividers.clear();
+                }
+                // Layout transitions: when a tile appears, closes, moves or is maximized,
+                // every tile eases from where it was to its new rect (cubic ease-out, 200 ms).
+                let tiles_animating = {
+                    let tab_id = self.tabs[tab_idx].id;
+                    let key = tile_shape_hash(&self.tabs[tab_idx].tiles, zoomed);
+                    let now = ctx.input(|i| i.time);
+                    let a = &mut self.tile_anim;
+                    if a.tab != tab_id {
+                        // Switching tabs shows the other layout at once.
+                        a.tab = tab_id;
+                        a.start = None;
+                    } else if a.key != key && !a.shown.is_empty() {
+                        a.from = std::mem::take(&mut a.shown);
+                        a.start = Some(now);
+                    }
+                    a.key = key;
+                    let mut moving = false;
+                    if let Some(start) = a.start {
+                        let t = (((now - start) / 0.20) as f32).clamp(0.0, 1.0);
+                        if t >= 1.0 {
+                            a.start = None;
+                        } else {
+                            let e = 1.0 - (1.0 - t).powi(3);
+                            for (k, r) in tile_leaves.iter_mut() {
+                                let from = a
+                                    .from
+                                    .iter()
+                                    .find(|(fk, _)| fk == k)
+                                    .map(|(_, fr)| *fr)
+                                    .unwrap_or_else(|| Rect::from_center_size(r.center(), r.size() * 0.94));
+                                *r = lerp_rect(from, *r, e);
+                            }
+                            tile_dividers.clear();
+                            moving = true;
+                            ctx.request_repaint();
+                        }
+                    }
+                    a.shown = tile_leaves.clone();
+                    moving
+                };
                 self.last_tile_rects = tile_leaves.clone();
 
                 let active_pane_id = self.tabs[tab_idx].active_pane;
@@ -6641,6 +7052,7 @@ impl AmsTermApp {
                 self.tabs[tab_idx].collect_session_ids(&mut all_tab_sids);
                 let terminal_count = self.tabs[tab_idx].leaf_count();
                 let is_split = terminal_count > 1;
+                let can_zoom = self.tabs[tab_idx].tiles.leaf_kinds_len() > 1;
                 let dragging_tile = self.tile_drag.as_ref().map(|(k, _)| *k);
 
                 if dragging_tile.is_none()
@@ -6831,6 +7243,9 @@ impl AmsTermApp {
                                 font_size: settings.font_size,
                                 is_focused,
                                 multi_exec_active: self.multi_exec && is_split,
+                                broadcast_skip: self.broadcast_skip.contains(&sid),
+                                can_zoom: can_zoom || zoomed.is_some(),
+                                zoomed: zoomed.is_some(),
                                 search_matches: matches_slice,
                                 active_search_idx: active_match,
                                 copy_on_select: settings.copy_on_select,
@@ -6841,6 +7256,7 @@ impl AmsTermApp {
                                 recording: self.recordings.contains_key(&sid),
                                 reconnecting: self.reconnecting.contains(&sid),
                                 auto_reconnect_in_secs,
+                                defer_resize: tiles_animating,
                             };
 
                             let wres = render_terminal_pane(
@@ -6882,7 +7298,11 @@ impl AmsTermApp {
                                 && !clip.is_empty()
                             {
                                 let targets = if self.multi_exec {
-                                    all_tab_sids.clone()
+                                    all_tab_sids
+                                        .iter()
+                                        .filter(|t| **t == sid || !self.broadcast_skip.contains(*t))
+                                        .cloned()
+                                        .collect()
                                 } else {
                                     vec![sid.clone()]
                                 };
@@ -6897,7 +7317,11 @@ impl AmsTermApp {
                             }
                             if !wres.bytes_to_send.is_empty() {
                                 let targets = if self.multi_exec {
-                                    all_tab_sids.clone()
+                                    all_tab_sids
+                                        .iter()
+                                        .filter(|t| **t == sid || !self.broadcast_skip.contains(*t))
+                                        .cloned()
+                                        .collect()
                                 } else {
                                     vec![sid.clone()]
                                 };
@@ -6911,6 +7335,136 @@ impl AmsTermApp {
                                 }
                             }
                         }
+                    }
+                }
+
+                // Files dragged out of the Files browser: drop on an editor to open them,
+                // on a terminal to type their paths there.
+                if dragging_tile.is_none()
+                    && let Some(paths) = egui::DragAndDrop::payload::<Vec<String>>(&ctx)
+                    && let Some(p) = ctx.pointer_latest_pos()
+                    && let Some(&(kind, r)) = tile_leaves.iter().find(|(_, r)| r.contains(p))
+                    && matches!(kind, TileKind::Editor | TileKind::EditorSide | TileKind::Terminal(_))
+                {
+                    let files_sid = self.sidebar.sftp.bound_session_id.clone();
+                    let file_paths: Vec<(String, String)> = paths
+                        .iter()
+                        .filter(|path| {
+                            !self.sidebar.sftp.entries.iter().any(|e| &e.path == *path && e.is_dir)
+                        })
+                        .map(|path| {
+                            let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_string();
+                            (path.clone(), name)
+                        })
+                        .collect();
+                    let is_editor = matches!(kind, TileKind::Editor | TileKind::EditorSide);
+                    let hint = if is_editor {
+                        match file_paths.len() {
+                            0 => "Folders can't be opened in the editor".to_string(),
+                            1 => format!("Open {} here", file_paths[0].1),
+                            n => format!("Open {n} files here"),
+                        }
+                    } else if paths.len() == 1 {
+                        "Type this path into the terminal".to_string()
+                    } else {
+                        format!("Type these {} paths into the terminal", paths.len())
+                    };
+                    ctx.data_mut(|d| d.insert_temp(egui::Id::NULL.with("ams_files_drop_hint"), hint));
+                    let ok = !is_editor || !file_paths.is_empty();
+                    let painter = ui.ctx().layer_painter(egui::LayerId::new(
+                        egui::Order::Foreground,
+                        egui::Id::NULL.with("ams_files_drop_layer"),
+                    ));
+                    let col = if ok { theme.accent } else { theme.status_err };
+                    painter.rect_filled(r.shrink(1.0), CornerRadius::same(16), col.gamma_multiply(0.10));
+                    painter.rect_stroke(
+                        r.shrink(1.0),
+                        CornerRadius::same(16),
+                        egui::Stroke::new(2.0, col.gamma_multiply(0.85)),
+                        egui::StrokeKind::Inside,
+                    );
+                    if ok && ctx.input(|i| i.pointer.any_released()) {
+                        egui::DragAndDrop::clear_payload(&ctx);
+                        match kind {
+                            TileKind::Terminal(pid) => {
+                                if let Some(target) = self.tabs[tab_idx].find_session(pid)
+                                    && let Some(ts) = self.manager.get_session(&target)
+                                {
+                                    let text = paths
+                                        .iter()
+                                        .map(|p| shell_quote(p))
+                                        .collect::<Vec<_>>()
+                                        .join(" ");
+                                    let bytes = format!("{text} ").into_bytes();
+                                    self.runtime.spawn(async move {
+                                        let _ = ts.send_bytes(&bytes).await;
+                                    });
+                                    self.tabs[tab_idx].active_pane = pid;
+                                    self.tabs[tab_idx].focused_tile = kind;
+                                    self.editor_focus = false;
+                                    self.sidebar.sftp.has_focus = false;
+                                }
+                            }
+                            _ => {
+                                if let Some(sid) = files_sid {
+                                    let group = u8::from(kind == TileKind::EditorSide);
+                                    self.editor.focus_group_tab(group);
+                                    self.editor.focus_group = group;
+                                    self.tabs[tab_idx].focused_tile = kind;
+                                    self.editor_focus = true;
+                                    for (path, name) in file_paths {
+                                        actions.push(AppAction::SftpOpenPreview {
+                                            session_id: sid.clone(),
+                                            remote_path: path,
+                                            file_name: name,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    ctx.data_mut(|d| d.remove::<String>(egui::Id::NULL.with("ams_files_drop_hint")));
+                }
+
+                if let Some(z) = zoomed {
+                    // Restore pill: says what is hidden and brings the layout back.
+                    let hidden = self.tabs[tab_idx].tiles.leaf_kinds_len().saturating_sub(1);
+                    let text = format!(
+                        "Maximized · {hidden} tile{} hidden  ·  Restore  Ctrl+Shift+M",
+                        if hidden == 1 { "" } else { "s" }
+                    );
+                    let font = egui::FontId::proportional(10.5);
+                    let galley = ui.painter().layout_no_wrap(text, font, theme.fg_primary);
+                    let size = galley.size() + Vec2::new(22.0, 7.0);
+                    // Centred in the tile's header strip, clear of the content.
+                    let header_mid = if matches!(z, TileKind::Terminal(_)) { 17.0 } else { 19.0 };
+                    let pill = Rect::from_center_size(
+                        Pos2::new(tiles_rect.center().x, tiles_rect.top() + header_mid),
+                        size,
+                    );
+                    let resp = ui
+                        .interact(pill, egui::Id::NULL.with("ams_zoom_restore_pill"), egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let painter = ui.ctx().layer_painter(egui::LayerId::new(
+                        egui::Order::Foreground,
+                        egui::Id::NULL.with("ams_zoom_pill_layer"),
+                    ));
+                    let fill = if resp.hovered() {
+                        lerp_color(theme.bg_surface, theme.accent, 0.28)
+                    } else {
+                        lerp_color(theme.bg_surface, theme.accent, 0.14)
+                    };
+                    painter.rect_filled(pill, CornerRadius::same(10), fill);
+                    painter.rect_stroke(
+                        pill,
+                        CornerRadius::same(10),
+                        egui::Stroke::new(1.0, theme.accent.gamma_multiply(0.55)),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.galley(pill.center() - galley.size() * 0.5, galley, theme.fg_primary);
+                    if resp.clicked() {
+                        actions.push(AppAction::ToggleZoomTile(None));
                     }
                 }
 
@@ -6993,6 +7547,14 @@ impl AmsTermApp {
                         other => other.label().to_string(),
                     };
                     self.tile_drag = Some((kind, label));
+                }
+
+                if let Some(id) = self.editor.tear_out.take()
+                    && self.tile_drag.is_none()
+                    && let Some(d) = self.editor.docs.iter().find(|d| d.id == id)
+                {
+                    self.torn_doc = Some(id);
+                    self.tile_drag = Some((TileKind::Terminal(PaneId::MAX), d.name.clone()));
                 }
 
                 if let Some((drag_kind, drag_label)) = self.tile_drag.clone() {
@@ -7079,7 +7641,14 @@ impl AmsTermApp {
                     let released = ctx.input(|i| !i.pointer.any_down());
                     if cancelled || released {
                         self.tile_drag = None;
-                        if !cancelled
+                        let torn = self.torn_doc.take();
+                        if let Some(doc_id) = torn
+                            && !cancelled
+                            && let Some((drop_target, _)) = resolved
+                        {
+                            self.dock_torn_tab(tab_idx, doc_id, drop_target);
+                        } else if torn.is_none()
+                            && !cancelled
                             && let Some((drop_target, _)) = resolved
                         {
                             let def_ratio = match drag_kind {
@@ -7717,7 +8286,12 @@ fn compact_dock_button(
     } else if hovered {
         painter.rect_filled(rect, CornerRadius::same(8), with_alpha(theme.fg_primary, 0.06));
     }
-    let col = if active || hovered { theme.fg_primary } else { theme.fg_muted };
+    // Inactive icons sit between muted and primary so they read on every backdrop.
+    let col = if active || hovered {
+        theme.fg_primary
+    } else {
+        lerp_color(theme.fg_muted, theme.fg_primary, 0.45)
+    };
     atlas.paint_colored(
         painter,
         icon,
@@ -8773,6 +9347,16 @@ fn parse_remote_search_output(
     }
     hits
 }
+
+fn dock_mode_label(mode: ams_core::DockMode) -> &'static str {
+    match mode {
+        ams_core::DockMode::Floating => "Floating",
+        ams_core::DockMode::Top => "Tab bar",
+        ams_core::DockMode::Rail => "Left rail",
+        ams_core::DockMode::Hidden => "Hidden",
+    }
+}
+
 
 #[cfg(test)]
 mod tests {

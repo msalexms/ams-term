@@ -1,12 +1,11 @@
 //! Binary-space-partitioning (BSP) 2D tiling layout engine.
 //!
 //! Treats terminals, the code editor, Sessions and Files as uniform floating island tiles separated
-//! by transparent gaps (`GAP`). Any tile can be dragged and dropped onto Left / Right / Top / Bottom
+//! by transparent gaps (`columns::gap()`). Any tile can be dragged and dropped onto Left / Right / Top / Bottom
 //! or Swap of any other tile or onto the outer workspace edges.
 
 use egui::{Pos2, Rect, Vec2};
 
-use crate::columns::GAP;
 use crate::split_pane::{LayoutPreset, PaneId, SplitDir};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -93,6 +92,14 @@ impl TileNode {
         match self {
             Self::Leaf(k) => k == target,
             Self::Split { first, second, .. } => first.contains(target) || second.contains(target),
+        }
+    }
+
+    /// Number of leaves (tiles of any kind) in the tree.
+    pub fn leaf_kinds_len(&self) -> usize {
+        match self {
+            Self::Leaf(_) => 1,
+            Self::Split { first, second, .. } => first.leaf_kinds_len() + second.leaf_kinds_len(),
         }
     }
 
@@ -683,18 +690,18 @@ pub fn resolve_drop_target(
     let preview = match zone {
         DropZone::Left => Rect::from_min_max(
             r.min,
-            Pos2::new((r.center().x - GAP * 0.5).max(r.left() + 20.0), r.bottom()),
+            Pos2::new((r.center().x - crate::columns::gap() * 0.5).max(r.left() + 20.0), r.bottom()),
         ),
         DropZone::Right => Rect::from_min_max(
-            Pos2::new((r.center().x + GAP * 0.5).min(r.right() - 20.0), r.top()),
+            Pos2::new((r.center().x + crate::columns::gap() * 0.5).min(r.right() - 20.0), r.top()),
             r.max,
         ),
         DropZone::Top => Rect::from_min_max(
             r.min,
-            Pos2::new(r.right(), (r.center().y - GAP * 0.5).max(r.top() + 20.0)),
+            Pos2::new(r.right(), (r.center().y - crate::columns::gap() * 0.5).max(r.top() + 20.0)),
         ),
         DropZone::Bottom => Rect::from_min_max(
-            Pos2::new(r.left(), (r.center().y + GAP * 0.5).min(r.bottom() - 20.0)),
+            Pos2::new(r.left(), (r.center().y + crate::columns::gap() * 0.5).min(r.bottom() - 20.0)),
             r.max,
         ),
         DropZone::Swap => r,
@@ -757,6 +764,7 @@ pub fn spatial_neighbor(
 
 #[cfg(test)]
 mod tests {
+    use crate::columns::GAP;
     use super::*;
 
     fn body() -> Rect {
@@ -959,5 +967,22 @@ mod tests {
         root.dock_at_root(SplitDir::Horizontal, TileKind::Sessions, true, 0.22);
         root.dock_at_root(SplitDir::Horizontal, TileKind::Files, false, 0.78);
         assert_eq!(root.current_terminal_preset(), LayoutPreset::TwoRows);
+    }
+
+    #[test]
+    fn leaf_count_includes_every_tile_kind() {
+        let t = TileNode::Split {
+            dir: SplitDir::Horizontal,
+            ratio: 0.3,
+            first: Box::new(TileNode::Leaf(TileKind::Sessions)),
+            second: Box::new(TileNode::Split {
+                dir: SplitDir::Vertical,
+                ratio: 0.5,
+                first: Box::new(TileNode::Leaf(TileKind::Terminal(1))),
+                second: Box::new(TileNode::Leaf(TileKind::Editor)),
+            }),
+        };
+        assert_eq!(t.leaf_kinds_len(), 3);
+        assert_eq!(TileNode::Leaf(TileKind::Files).leaf_kinds_len(), 1);
     }
 }

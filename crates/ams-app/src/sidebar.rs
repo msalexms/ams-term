@@ -766,20 +766,36 @@ fn render_sessions_tab(
             }
 
             // Favorites
-            let visible_favorites: Vec<&SavedSession> = favorites
-                .iter()
-                .filter(|fav| {
-                    filter.is_empty()
-                        || fav.name.to_lowercase().contains(&filter)
-                        || fav.host.to_lowercase().contains(&filter)
-                })
-                .collect();
+            let matches = |s: &SavedSession| {
+                filter.is_empty()
+                    || format!("{} {} {} {}", s.name, s.host, s.username, s.folder)
+                        .to_lowercase()
+                        .contains(&filter)
+            };
+            let visible_favorites: Vec<&SavedSession> = favorites.iter().filter(|fav| matches(fav)).collect();
             if !visible_favorites.is_empty() {
                 section_title(ui, "Pinned", Some(visible_favorites.len()), theme);
                 for fav in visible_favorites {
                     render_saved_session_row(ui, atlas, fav, &folder_names, theme, actions);
                 }
                 ui.add_space(10.0);
+            }
+
+            // Recent: the last few connections, when the list is long enough to need it.
+            if filter.is_empty() && saved.len() > 6 {
+                let mut recent: Vec<&SavedSession> =
+                    saved.iter().filter(|s| !s.favorite && s.last_used.is_some()).collect();
+                recent.sort_by_key(|s| std::cmp::Reverse(s.last_used));
+                recent.truncate(3);
+                if !recent.is_empty() {
+                    section_title(ui, "Recent", None, theme);
+                    for s in recent {
+                        ui.push_id(("recent", &s.id), |ui| {
+                            render_saved_session_row(ui, atlas, s, &folder_names, theme, actions);
+                        });
+                    }
+                    ui.add_space(10.0);
+                }
             }
 
             // Local shells
@@ -834,10 +850,10 @@ fn render_sessions_tab(
 
             // Saved sessions by folder
             let mut folders: BTreeMap<String, Vec<SavedSession>> = BTreeMap::new();
-            for s in saved {
-                let hay =
-                    format!("{} {} {} {}", s.name, s.host, s.username, s.folder).to_lowercase();
-                if !filter.is_empty() && !hay.contains(&filter) {
+            let saved_count = saved.len();
+            for s in saved.iter().cloned() {
+                // Pinned sessions are listed once, under Pinned.
+                if s.favorite || !matches(&s) {
                     continue;
                 }
                 let folder_name = if s.folder.trim().is_empty() {
@@ -848,7 +864,7 @@ fn render_sessions_tab(
                 folders.entry(folder_name).or_default().push(s);
             }
 
-            if folders.is_empty() {
+            if saved_count == 0 {
                 ui.add_space(2.0);
                 egui::Frame::new()
                     .fill(theme.bg_surface.gamma_multiply(0.55))
@@ -1212,13 +1228,21 @@ fn render_saved_session_row(
         actions.push(AppAction::OpenSessionEditor(Some(item.clone())));
     } else if trash_clicked {
         actions.push(AppAction::RequestDeleteSavedSession(item.id.clone()));
-    } else if response.clicked() || response.double_clicked() {
+    } else if response.double_clicked()
+        || (response.clicked() && ui.input(|i| i.modifiers.command))
+    {
+        // Double-click / Ctrl+click: always a fresh connection.
+        actions.push(AppAction::LaunchSavedNew(item.id.clone()));
+    } else if response.clicked() {
         actions.push(AppAction::LaunchSavedSession(item.id.clone()));
     }
 
+    let response = response.on_hover_text(
+        "Click: connect (or go to it if already open; click again for another connection)\nCtrl+click / double-click: new connection",
+    );
     response.context_menu(|ui| {
         if ui.button("Connect in New Tab").clicked() {
-            actions.push(AppAction::LaunchSavedSession(item.id.clone()));
+            actions.push(AppAction::LaunchSavedNew(item.id.clone()));
             ui.close();
         }
         if ui.button("Open in Horizontal Split").clicked() {
@@ -2845,7 +2869,11 @@ fn render_sftp_tab(
     if let Some(p) = ghost {
         let n = egui::DragAndDrop::payload::<Vec<String>>(ui.ctx()).map(|v| v.len()).unwrap_or(0);
         let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::NULL.with("sftp_drag_ghost")));
-        let galley = painter.layout_no_wrap(format!("Move {n} item(s)"), FontId::proportional(11.5), theme.fg_primary);
+        let label = ui
+            .ctx()
+            .data(|d| d.get_temp::<String>(egui::Id::NULL.with("ams_files_drop_hint")))
+            .unwrap_or_else(|| if n == 1 { "Move 1 item".to_string() } else { format!("Move {n} items") });
+        let galley = painter.layout_no_wrap(label, FontId::proportional(11.5), theme.fg_primary);
         let r = Rect::from_min_size(p + Vec2::new(14.0, 12.0), galley.size() + Vec2::new(14.0, 8.0));
         painter.rect_filled(r, CornerRadius::same(7), theme.bg_surface);
         painter.rect_stroke(r, CornerRadius::same(7), Stroke::new(1.0, neutral(theme)), StrokeKind::Inside);

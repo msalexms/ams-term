@@ -92,7 +92,8 @@ mod tests {
 /// Collects the lines of a file that contain a text, reading it chunk by chunk (a line may be
 /// split across two chunks). Line numbers start at 1.
 pub struct LineFilter {
-    needle: Vec<u8>,
+    /// Alternatives: a line matches if it contains any of them (`ERROR | WARN`).
+    needles: Vec<Vec<u8>>,
     ci: bool,
     carry: Vec<u8>,
     line_no: u64,
@@ -102,15 +103,20 @@ pub struct LineFilter {
 }
 
 impl LineFilter {
-    /// With `ci`, `needle` is matched ASCII-case-insensitively.
+    /// With `ci`, `needle` is matched ASCII-case-insensitively. ` | ` separates
+    /// alternatives (`ERROR | WARN` keeps lines with either).
     pub fn new(needle: &str, ci: bool, cap: usize) -> Self {
-        let n = if ci { needle.to_ascii_lowercase() } else { needle.to_string() };
-        LineFilter { needle: n.into_bytes(), ci, carry: Vec::new(), line_no: 0, cap, hits: Vec::new(), capped: false }
+        let needles = needle
+            .split(" | ")
+            .filter(|p| !p.is_empty())
+            .map(|p| if ci { p.to_ascii_lowercase() } else { p.to_string() }.into_bytes())
+            .collect();
+        LineFilter { needles, ci, carry: Vec::new(), line_no: 0, cap, hits: Vec::new(), capped: false }
     }
 
     fn check(&mut self, line: &[u8]) {
         self.line_no += 1;
-        if self.capped || find_bytes(line, &self.needle, self.ci, true).is_none() {
+        if self.capped || !self.needles.iter().any(|n| find_bytes(line, n, self.ci, true).is_some()) {
             return;
         }
         if self.hits.len() >= self.cap {
@@ -174,6 +180,15 @@ mod line_filter_tests {
         f.finish();
         assert_eq!(f.hits.len(), 1);
         assert!(f.render().contains("        2  ERROR"));
+    }
+
+    #[test]
+    fn alternatives_keep_lines_with_any_level() {
+        let mut f = LineFilter::new("ERROR | WARN", false, 100);
+        f.push(b"[INFO ] a\n[WARN ] b\n[DEBUG] c\n[ERROR] d\n");
+        f.finish();
+        let lines: Vec<u64> = f.hits.iter().map(|(n, _)| *n).collect();
+        assert_eq!(lines, vec![2, 4]);
     }
 
     #[test]

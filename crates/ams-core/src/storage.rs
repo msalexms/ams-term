@@ -549,6 +549,28 @@ pub enum WorkspaceEntry {
     Ssh { saved_id: String },
 }
 
+/// A tab's tiling layout remembered between runs; `Pane` indexes `SavedTab::panes`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum SavedTile {
+    Pane { idx: usize },
+    Sessions,
+    Files,
+    Split {
+        vertical: bool,
+        ratio: f32,
+        first: Box<SavedTile>,
+        second: Box<SavedTile>,
+    },
+}
+
+/// One terminal tab and how its tiles were arranged.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedTab {
+    pub panes: Vec<WorkspaceEntry>,
+    pub layout: SavedTile,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -620,6 +642,11 @@ pub struct AppSettings {
     pub workspace: Vec<WorkspaceEntry>,
     pub workspace_active: usize,
     pub workspace_files: Vec<String>,
+    /// Tabs with their split layout (newer than `workspace`, which stays as a fallback).
+    pub workspace_tabs: Vec<SavedTab>,
+    /// Space between the floating islands and around the workspace, in pixels.
+    pub island_gap: f32,
+    pub workspace_tab_active: usize,
     /// Keyboard shortcut overrides: command id → `Ctrl+Shift+X` (empty = unassigned).
     #[serde(default)]
     pub keybindings: std::collections::BTreeMap<String, String>,
@@ -767,6 +794,9 @@ impl Default for AppSettings {
             workspace: Vec::new(),
             workspace_active: 0,
             workspace_files: Vec::new(),
+            workspace_tabs: Vec::new(),
+            island_gap: 12.0,
+            workspace_tab_active: 0,
             keybindings: Default::default(),
             sftp_bookmarks: Default::default(),
             editor_positions: Default::default(),
@@ -1489,5 +1519,30 @@ mod sessions_file_tests {
         // A bare array is accepted too.
         let arr = serde_json::to_string(&[sample("g", "1.1.1.1")]).unwrap();
         assert_eq!(import_sessions_json(&arr).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn saved_tab_layout_round_trips_and_old_settings_still_load() {
+        let tab = SavedTab {
+            panes: vec![
+                WorkspaceEntry::Local { shell: "pwsh".into() },
+                WorkspaceEntry::Ssh { saved_id: "abc".into() },
+            ],
+            layout: SavedTile::Split {
+                vertical: false,
+                ratio: 0.2,
+                first: Box::new(SavedTile::Sessions),
+                second: Box::new(SavedTile::Split {
+                    vertical: true,
+                    ratio: 0.6,
+                    first: Box::new(SavedTile::Pane { idx: 0 }),
+                    second: Box::new(SavedTile::Pane { idx: 1 }),
+                }),
+            },
+        };
+        let json = serde_json::to_string(&tab).unwrap();
+        assert_eq!(serde_json::from_str::<SavedTab>(&json).unwrap(), tab);
+        let old: AppSettings = serde_json::from_str(r#"{"workspace_active": 1}"#).unwrap();
+        assert!(old.workspace_tabs.is_empty());
     }
 }

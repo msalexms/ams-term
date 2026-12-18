@@ -52,6 +52,8 @@ pub const COMMANDS: &[CommandDef] = &[
     cmd("tile.swap_up", "Swap tile up", "Panes", "Ctrl+Alt+Shift+ArrowUp"),
     cmd("tile.swap_down", "Swap tile down", "Panes", "Ctrl+Alt+Shift+ArrowDown"),
     cmd("broadcast", "Broadcast typing to all panes", "Panes", "Ctrl+Shift+I"),
+    cmd("tile.zoom", "Maximize / restore the focused tile", "Panes", "Ctrl+Shift+M"),
+    cmd("dock.cycle", "Cycle dock position (floating, tab bar, rail, hidden)", "View", "Ctrl+Shift+J"),
     cmd("palette", "Command palette", "View", "Ctrl+K"),
     cmd("sidebar.toggle", "Show / hide sidebar", "Panels", "Ctrl+B"),
     cmd("panel.sessions", "Sessions & hosts", "Panels", "Ctrl+Shift+B"),

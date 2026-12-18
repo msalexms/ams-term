@@ -336,7 +336,7 @@ impl PaneNode {
                 first,
                 second,
             } => {
-                let divider_thickness = crate::columns::GAP;
+                let divider_thickness = crate::columns::gap();
                 *salt += 1;
                 let id = ui.make_persistent_id(("ams_split_div", *salt));
 

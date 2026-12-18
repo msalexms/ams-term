@@ -1971,6 +1971,49 @@ fn build_palette_items(
         rank: 4,
         keywords: "split pane vertically top bottom".to_string(),
     });
+    items.push(PaletteItem {
+        icon: PixelIcon::SplitSingle,
+        label: "Maximize / Restore Tile".to_string(),
+        category: "Layout".to_string(),
+        shortcut: Some("Ctrl+Shift+M"),
+        action: AppAction::ToggleZoomTile(None),
+        rank: 4,
+        keywords: "zoom maximize fullscreen tile pane restore".to_string(),
+    });
+    for (mode, label) in [
+        (ams_core::DockMode::Floating, "Floating"),
+        (ams_core::DockMode::Top, "In tab bar"),
+        (ams_core::DockMode::Rail, "Left rail"),
+        (ams_core::DockMode::Hidden, "Hidden"),
+    ] {
+        items.push(PaletteItem {
+            icon: PixelIcon::SidebarDock,
+            label: format!("Dock: {label}"),
+            category: "View".to_string(),
+            shortcut: None,
+            action: AppAction::SetDockMode(mode),
+            rank: 6,
+            keywords: format!("dock position toolbar rail bar {label}"),
+        });
+    }
+    items.push(PaletteItem {
+        icon: PixelIcon::SidebarDock,
+        label: "Cycle Dock Position".to_string(),
+        category: "View".to_string(),
+        shortcut: Some("Ctrl+Shift+J"),
+        action: AppAction::CycleDockMode,
+        rank: 6,
+        keywords: "dock cycle position toolbar rail".to_string(),
+    });
+    items.push(PaletteItem {
+        icon: PixelIcon::FileCode,
+        label: "Sync Editors by Timestamp".to_string(),
+        category: "Editor".to_string(),
+        shortcut: None,
+        action: AppAction::EditorToggleTimeSync,
+        rank: 6,
+        keywords: "log time sync editors side scroll timestamp".to_string(),
+    });
 
     items.push(PaletteItem {
         icon: PixelIcon::MultiExec,
@@ -2455,6 +2498,38 @@ fn settings_section_body(
 ) {
     match modal.tab {
         SettingsTab::Appearance => {
+            settings_card(ui, Some("Layout"), theme, |ui| {
+                workspace_preview(ui, settings, theme);
+                ui.add_space(8.0);
+                let d = settings_stepper_row(
+                    ui,
+                    "Space between islands",
+                    Some("Gap between the floating panels and around the window edge (4–24 px)."),
+                    &format!("{:.0} px", settings.island_gap),
+                    theme,
+                );
+                if d != 0 {
+                    let v = (settings.island_gap + d as f32 * 2.0).clamp(4.0, 24.0);
+                    manager.update_settings(|s| s.island_gap = v);
+                }
+                card_divider(ui, theme);
+                use ams_core::DockMode;
+                const MODES: [DockMode; 4] =
+                    [DockMode::Floating, DockMode::Top, DockMode::Rail, DockMode::Hidden];
+                let cur = MODES.iter().position(|m| *m == settings.dock_mode).unwrap_or(0);
+                if let Some(i) = settings_choice_row(
+                    ui,
+                    "Dock position",
+                    Some("Floating above the status bar, compact in the tab bar, a rail on the left edge, or hidden (use shortcuts / Ctrl+K). Tab bar and rail modes also slim down the tabs and drop the bottom bar."),
+                    &["Floating", "Tab bar", "Left rail", "Hidden"],
+                    cur,
+                    theme,
+                ) {
+                    let m = MODES[i];
+                    manager.update_settings(|s| s.dock_mode = m);
+                }
+            });
+
             settings_card(ui, Some("Theme"), theme, |ui| {
                 let card_w = ((ui.available_width() - 10.0) * 0.5).floor();
                 let (dark, light) = crate::theme::themes_by_brightness();
@@ -2503,24 +2578,6 @@ fn settings_section_body(
                             }
                         }
                     });
-            });
-
-            settings_card(ui, Some("Dock & tab bar"), theme, |ui| {
-                use ams_core::DockMode;
-                const MODES: [DockMode; 4] =
-                    [DockMode::Floating, DockMode::Top, DockMode::Rail, DockMode::Hidden];
-                let cur = MODES.iter().position(|m| *m == settings.dock_mode).unwrap_or(0);
-                if let Some(i) = settings_choice_row(
-                    ui,
-                    "Dock position",
-                    Some("Floating above the status bar, compact in the tab bar, a rail on the left edge, or hidden (use shortcuts / Ctrl+K). Tab bar and rail modes also slim down the tabs and drop the bottom bar."),
-                    &["Floating", "Tab bar", "Left rail", "Hidden"],
-                    cur,
-                    theme,
-                ) {
-                    let m = MODES[i];
-                    manager.update_settings(|s| s.dock_mode = m);
-                }
             });
 
             settings_card(ui, Some("Files explorer"), theme, |ui| {
@@ -4699,4 +4756,158 @@ mod tests {
             );
         }
     }
+}
+
+/// Miniature of the workspace with the current theme, backdrop, dock position and
+/// island spacing, so Appearance changes can be judged before closing Settings.
+fn workspace_preview(ui: &mut Ui, settings: &ams_core::AppSettings, theme: &AppTheme) {
+    use ams_core::{BackdropStyle, DockMode};
+    let w = ui.available_width().min(520.0);
+    let h = (w * 0.46).round();
+    let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::hover());
+    let outer = Rect::from_center_size(row.center(), Vec2::new(w, h));
+    let p = ui.painter_at(outer);
+    let ctx = ui.ctx().clone();
+    // Same easing as the real workspace, so the preview moves like the app will.
+    let gap_px = ctx.animate_value_with_time(egui::Id::NULL.with("ams_preview_gap"), settings.island_gap, 0.18);
+    let s = w / 1440.0;
+    let gap = (gap_px * s * 1.6).max(1.5);
+    let r = |v: f32| CornerRadius::same((v * s * 1.4).round().clamp(2.0, 255.0) as u8);
+
+    // Backdrop
+    let (top, bottom) = match settings.backdrop_style {
+        BackdropStyle::Solid => (theme.bg_rail, theme.bg_rail),
+        BackdropStyle::Midnight => (Color32::from_rgb(18, 24, 44), Color32::from_rgb(8, 10, 20)),
+        BackdropStyle::Nebula => (Color32::from_rgb(64, 78, 168), Color32::from_rgb(38, 30, 84)),
+        BackdropStyle::Aurora => (Color32::from_rgb(20, 72, 78), Color32::from_rgb(14, 26, 48)),
+        BackdropStyle::Ember => (Color32::from_rgb(92, 40, 26), Color32::from_rgb(30, 14, 18)),
+    };
+    let tint = if settings.frosted_glass { settings.backdrop_opacity.clamp(0.2, 1.0) } else { 1.0 };
+    let desk = Color32::from_rgb(70, 80, 96);
+    let mix = |c: Color32| {
+        let f = |a: u8, b: u8| (a as f32 * tint + b as f32 * (1.0 - tint)).round() as u8;
+        Color32::from_rgb(f(c.r(), desk.r()), f(c.g(), desk.g()), f(c.b(), desk.b()))
+    };
+    // Rounded gradient: a fan over the rounded outline, coloured by height, so the
+    // corners stay inside the frame.
+    {
+        let (top_c, bot_c) = (mix(top), mix(bottom));
+        let lerp_c = |t: f32| {
+            let f = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+            Color32::from_rgb(f(top_c.r(), bot_c.r()), f(top_c.g(), bot_c.g()), f(top_c.b(), bot_c.b()))
+        };
+        let rad = 10.0f32;
+        let mut pts = Vec::new();
+        for (c, a0) in [
+            (Pos2::new(outer.right() - rad, outer.top() + rad), -90.0f32),
+            (Pos2::new(outer.right() - rad, outer.bottom() - rad), 0.0),
+            (Pos2::new(outer.left() + rad, outer.bottom() - rad), 90.0),
+            (Pos2::new(outer.left() + rad, outer.top() + rad), 180.0),
+        ] {
+            for i in 0..=8 {
+                let ang = (a0 + 90.0 * i as f32 / 8.0).to_radians();
+                pts.push(c + Vec2::new(ang.cos(), ang.sin()) * rad);
+            }
+        }
+        let mut mesh = egui::Mesh::default();
+        let col_at = |q: Pos2| lerp_c(((q.y - outer.top()) / outer.height()).clamp(0.0, 1.0));
+        mesh.colored_vertex(outer.center(), col_at(outer.center()));
+        for q in &pts {
+            mesh.colored_vertex(*q, col_at(*q));
+        }
+        let n = pts.len() as u32;
+        for i in 0..n {
+            mesh.add_triangle(0, 1 + i, 1 + (i + 1) % n);
+        }
+        p.add(egui::Shape::mesh(mesh));
+    }
+
+    // Tab strip
+    let dock = settings.dock_mode;
+    let strip_h = if dock == DockMode::Floating { 46.0 } else { 36.0 } * s * 1.25;
+    let tab = Rect::from_min_size(outer.min + Vec2::new(34.0 * s * 1.25, strip_h * 0.2), Vec2::new(110.0 * s * 1.6, strip_h * 0.6));
+    p.rect_filled(tab, r(10.0), theme.bg_surface);
+    p.rect_filled(
+        Rect::from_min_size(tab.left_bottom() + Vec2::new(6.0, -1.5), Vec2::new(tab.width() - 12.0, 1.5)),
+        CornerRadius::ZERO,
+        theme.accent,
+    );
+    p.circle_filled(Pos2::new(outer.left() + 14.0 * s * 1.25, outer.top() + strip_h * 0.5), 4.0, theme.fg_muted);
+
+    // Dock + status bar
+    let status_h = match dock {
+        DockMode::Floating => 58.0 * s * 1.25,
+        DockMode::Top | DockMode::Rail => 30.0 * s * 1.25,
+        DockMode::Hidden => 30.0 * s * 1.25,
+    };
+    let status_h = if dock == DockMode::Top || dock == DockMode::Rail { 0.0 } else { status_h };
+    let rail_w = if dock == DockMode::Rail { 46.0 * s * 1.25 } else { 0.0 };
+    let dot = |pos: Pos2| p.circle_filled(pos, 2.2, theme.fg_muted.gamma_multiply(0.9));
+    match dock {
+        DockMode::Floating => {
+            let pill = Rect::from_center_size(
+                Pos2::new(outer.center().x, outer.bottom() - status_h * 0.5),
+                Vec2::new(w * 0.27, status_h * 0.72),
+            );
+            p.rect_filled(pill, r(18.0), theme.bg_surface.gamma_multiply(0.92));
+            for i in 0..8 {
+                dot(Pos2::new(pill.left() + pill.width() * (i as f32 + 0.5) / 8.0, pill.center().y));
+            }
+        }
+        DockMode::Top => {
+            for i in 0..5 {
+                dot(Pos2::new(outer.right() - 130.0 * s * 1.25 - i as f32 * 9.0, outer.top() + strip_h * 0.5));
+            }
+        }
+        DockMode::Rail => {
+            for i in 0..6 {
+                dot(Pos2::new(outer.left() + rail_w * 0.5, outer.top() + strip_h + 12.0 + i as f32 * 12.0));
+            }
+        }
+        DockMode::Hidden => {}
+    }
+
+    // Islands: sessions | terminal over terminal | editor
+    let body = Rect::from_min_max(
+        Pos2::new(outer.left() + rail_w + gap, outer.top() + strip_h + gap * 0.5),
+        Pos2::new(outer.right() - gap, outer.bottom() - status_h.max(gap)),
+    );
+    let sess_w = body.width() * 0.2;
+    let ed_w = body.width() * 0.34;
+    let sess = Rect::from_min_size(body.min, Vec2::new(sess_w, body.height()));
+    let ed = Rect::from_min_max(Pos2::new(body.right() - ed_w, body.top()), body.max);
+    let mid = Rect::from_min_max(Pos2::new(sess.right() + gap, body.top()), Pos2::new(ed.left() - gap, body.bottom()));
+    let half = (mid.height() - gap) * 0.55;
+    let t1 = Rect::from_min_size(mid.min, Vec2::new(mid.width(), half));
+    let t2 = Rect::from_min_max(Pos2::new(mid.left(), t1.bottom() + gap), mid.max);
+    let island = |rect: Rect, fill: Color32, focused: bool| {
+        p.rect_filled(rect.translate(Vec2::new(0.0, 2.0)), r(16.0), Color32::from_black_alpha(50));
+        p.rect_filled(rect, r(16.0), fill);
+        if focused {
+            p.rect_stroke(rect, r(16.0), Stroke::new(1.0, theme.accent.gamma_multiply(0.55)), StrokeKind::Inside);
+        }
+        // header line + a few text lines
+        let hy = rect.top() + 9.0;
+        p.line_segment(
+            [Pos2::new(rect.left() + 2.0, hy + 4.0), Pos2::new(rect.right() - 2.0, hy + 4.0)],
+            Stroke::new(1.0, theme.border.gamma_multiply(0.6)),
+        );
+        let mut y = hy + 10.0;
+        let mut i = 0;
+        while y < rect.bottom() - 6.0 && i < 9 {
+            let lw = (rect.width() - 14.0) * [0.7, 0.45, 0.85, 0.3, 0.6, 0.5, 0.75, 0.4, 0.65][i];
+            p.rect_filled(
+                Rect::from_min_size(Pos2::new(rect.left() + 7.0, y), Vec2::new(lw.max(4.0), 2.5)),
+                CornerRadius::same(1),
+                theme.fg_muted.gamma_multiply(0.35),
+            );
+            y += 7.0;
+            i += 1;
+        }
+    };
+    island(sess, theme.bg_panel, false);
+    island(t1, theme.bg_terminal, true);
+    island(t2, theme.bg_terminal, false);
+    island(ed, theme.bg_terminal, false);
+    p.rect_stroke(outer, CornerRadius::same(10), Stroke::new(1.0, theme.border), StrokeKind::Inside);
 }

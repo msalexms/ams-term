@@ -95,6 +95,14 @@ pub struct TerminalPaneOpts<'a> {
     pub reconnecting: bool,
     /// Countdown (seconds) until the next automatic SSH reconnect try, if scheduled.
     pub auto_reconnect_in_secs: Option<u64>,
+    /// The tile is mid-animation: keep the PTY size until it settles.
+    pub defer_resize: bool,
+    /// Broadcast is on but this pane was left out of it.
+    pub broadcast_skip: bool,
+    /// The workspace has other tiles, so this one can be maximized.
+    pub can_zoom: bool,
+    /// This pane is currently maximized over the workspace.
+    pub zoomed: bool,
 }
 
 #[derive(Default)]
@@ -143,7 +151,8 @@ pub fn render_terminal_pane(
             Color32::from_white_alpha(if theme.is_dark_ui { 24 } else { 150 }),
         ),
     );
-    let border_color = if opts.multi_exec_active {
+    let broadcasting = opts.multi_exec_active && !opts.broadcast_skip;
+    let border_color = if broadcasting {
         theme.status_warn
     } else if opts.is_focused && opts.is_split {
         // Focus cue for the pane that receives typing. Kept faint: with pale
@@ -152,7 +161,7 @@ pub fn render_terminal_pane(
     } else {
         theme.border
     };
-    let stroke_w = if opts.multi_exec_active { 2.0 } else { 1.0 };
+    let stroke_w = if broadcasting { 2.0 } else { 1.0 };
     painter.rect_stroke(
         rect.shrink(stroke_w * 0.5),
         radius,
@@ -174,33 +183,72 @@ pub fn render_terminal_pane(
         );
 
         let btn_y = header_rect.min.y + (header_h - 20.0) * 0.5;
-        let show_hdr_btns = opts.is_split || ui.rect_contains_pointer(header_rect);
+        let show_hdr_btns = opts.is_split || opts.zoomed || ui.rect_contains_pointer(header_rect);
         let (close_rect, split_v_rect, split_h_rect, controls_left);
-        if show_hdr_btns {
+        let mut zoom_rect = Rect::NOTHING;
+        // At rest the pane controls fold into one `⋯` button; pointing at it (or at
+        // the strip while it is open) shows them all at once, with no delay.
+        let n_btns = 2 + usize::from(opts.can_close) + usize::from(opts.can_zoom || opts.zoomed);
+        let strip = Rect::from_min_max(
+            Pos2::new(header_rect.max.x - 8.0 - n_btns as f32 * 22.0 - 4.0, header_rect.min.y),
+            Pos2::new(header_rect.max.x, header_rect.max.y),
+        );
+        let dots_rect = Rect::from_min_size(Pos2::new(header_rect.max.x - 8.0 - 20.0, btn_y), Vec2::splat(20.0));
+        let open_key = ui.make_persistent_id(("ams_term_hdr_open", opts.pane_id));
+        let was_open = ui.data(|d| d.get_temp::<bool>(open_key).unwrap_or(false));
+        let expanded = show_hdr_btns
+            && ui.rect_contains_pointer(if was_open { strip } else { dots_rect.expand(4.0) });
+        ui.data_mut(|d| d.insert_temp(open_key, expanded));
+        // Unfolds quickly (fan-out from the dots + fade), folds a bit slower.
+        let unfold = {
+            let id = open_key.with("anim");
+            let target = if expanded { 1.0 } else { 0.0 };
+            let t = ui.ctx().animate_value_with_time(id, target, if expanded { 0.11 } else { 0.16 });
+            1.0 - (1.0 - t).powi(3)
+        };
+        let mut btn_rects: Vec<Rect> = Vec::new(); // right to left: close?, split v, split h, zoom?
+        {
             let mut right_edge = header_rect.max.x - 8.0;
-            if opts.can_close {
-                close_rect = Rect::from_min_size(
-                    Pos2::new(right_edge - 20.0, btn_y),
-                    Vec2::splat(20.0),
-                );
-                right_edge = close_rect.min.x - 2.0;
-            } else {
-                close_rect = Rect::NOTHING;
+            for _ in 0..n_btns {
+                btn_rects.push(Rect::from_min_size(Pos2::new(right_edge - 20.0, btn_y), Vec2::splat(20.0)));
+                right_edge -= 22.0;
             }
-            split_v_rect = Rect::from_min_size(
-                Pos2::new(right_edge - 20.0, btn_y),
-                Vec2::splat(20.0),
-            );
-            split_h_rect = Rect::from_min_size(
-                Pos2::new(split_v_rect.min.x - 2.0 - 20.0, btn_y),
-                Vec2::splat(20.0),
-            );
-            controls_left = split_h_rect.min.x - 6.0;
+        }
+        let full_left = btn_rects.last().map(|r| r.min.x).unwrap_or(dots_rect.min.x);
+        let place = |r: Rect| -> Rect {
+            // Each button slides out from the dots' spot.
+            r.translate(Vec2::new((dots_rect.min.x - r.min.x) * (1.0 - unfold), 0.0))
+        };
+        if show_hdr_btns && unfold > 0.01 {
+            let mut it = btn_rects.iter().copied().map(place);
+            close_rect = if opts.can_close { it.next().unwrap_or(Rect::NOTHING) } else { Rect::NOTHING };
+            split_v_rect = it.next().unwrap_or(Rect::NOTHING);
+            split_h_rect = it.next().unwrap_or(Rect::NOTHING);
+            if opts.can_zoom || opts.zoomed {
+                zoom_rect = it.next().unwrap_or(Rect::NOTHING);
+            }
+            controls_left = dots_rect.min.x + (full_left - dots_rect.min.x) * unfold - 6.0;
+        } else if show_hdr_btns {
+            close_rect = Rect::NOTHING;
+            split_v_rect = Rect::NOTHING;
+            split_h_rect = Rect::NOTHING;
+            controls_left = dots_rect.min.x - 6.0;
         } else {
             close_rect = Rect::NOTHING;
             split_v_rect = Rect::NOTHING;
             split_h_rect = Rect::NOTHING;
             controls_left = header_rect.max.x - 16.0;
+        }
+        if show_hdr_btns && unfold < 0.99 {
+            let a = 1.0 - unfold;
+            let dot_col = theme.fg_muted.gamma_multiply(if opts.is_focused { 0.9 } else { 0.6 } * a);
+            for i in -1..=1 {
+                painter.circle_filled(
+                    Pos2::new(dots_rect.center().x + i as f32 * 4.5, dots_rect.center().y),
+                    1.4,
+                    dot_col,
+                );
+            }
         }
 
         let mid_y = header_rect.center().y;
@@ -231,14 +279,21 @@ pub fn render_terminal_pane(
 
         let ai_recent = session.is_ai_active_recently();
         let spark_space = if ai_recent { 4.0 + 12.0 } else { 0.0 };
-        let bcast_galley = opts.multi_exec_active.then(|| {
+        let pill_col = if opts.broadcast_skip { theme.fg_muted } else { theme.status_warn };
+        // Broadcast state: a small icon chip; its label only while the header is pointed at.
+        let bcast_label = ui.rect_contains_pointer(header_rect);
+        let bcast_galley = (opts.multi_exec_active && bcast_label).then(|| {
             ui.painter().layout_no_wrap(
-                "BROADCAST".to_string(),
+                if opts.broadcast_skip { "SKIPPED" } else { "BROADCAST" }.to_string(),
                 FontId::proportional(9.5),
-                theme.status_warn,
+                pill_col,
             )
         });
-        let bcast_w = bcast_galley.as_ref().map(|g| g.size().x + 12.0).unwrap_or(0.0);
+        let bcast_w = match &bcast_galley {
+            Some(g) => g.size().x + 12.0 + 16.0,
+            None if opts.multi_exec_active => 22.0,
+            None => 0.0,
+        };
         let bcast_space = if bcast_w > 0.0 { bcast_w + 6.0 } else { 0.0 };
         let right_limit = (controls_left - bcast_space).max(cursor_x);
         let max_title_w = (right_limit - cursor_x - spark_space).max(0.0);
@@ -273,33 +328,58 @@ pub fn render_terminal_pane(
                 );
             }
         }
-        if let Some(galley) = bcast_galley {
+        if opts.multi_exec_active {
             let pill_rect = Rect::from_min_size(
                 Pos2::new(controls_left - bcast_w, mid_y - 9.0),
                 Vec2::new(bcast_w, 18.0),
             );
-            painter.rect_filled(
-                pill_rect,
-                CornerRadius::same(5),
-                theme.status_warn.gamma_multiply(0.18),
-            );
+            // Click the pill to leave this pane out of (or back into) the broadcast.
+            let pill_resp = ui
+                .interact(
+                    pill_rect,
+                    ui.make_persistent_id(("ams_term_bcast_pill", &session.id)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(if opts.broadcast_skip {
+                    "This pane ignores broadcast typing — click to include it"
+                } else {
+                    "Typing goes to every pane — click to leave this one out"
+                });
+            let hov = if pill_resp.hovered() { 0.28 } else { 0.18 };
+            painter.rect_filled(pill_rect, CornerRadius::same(5), pill_col.gamma_multiply(hov));
             painter.rect_stroke(
                 pill_rect,
                 CornerRadius::same(5),
-                Stroke::new(1.0, theme.status_warn.gamma_multiply(0.75)),
+                Stroke::new(1.0, pill_col.gamma_multiply(0.75)),
                 egui::StrokeKind::Inside,
             );
-            painter.galley(
-                Pos2::new(
-                    pill_rect.center().x - galley.size().x * 0.5,
-                    pill_rect.center().y - galley.size().y * 0.5,
-                ),
-                galley,
-                theme.status_warn,
+            let icon_rect = Rect::from_min_size(
+                Pos2::new(pill_rect.left() + 5.0, pill_rect.center().y - 6.0),
+                Vec2::splat(12.0),
             );
+            atlas.paint_colored(&painter, PixelIcon::MultiExec, icon_rect, pill_col);
+            if opts.broadcast_skip {
+                painter.line_segment(
+                    [icon_rect.left_bottom(), icon_rect.right_top()],
+                    Stroke::new(1.4, pill_col),
+                );
+            }
+            if let Some(galley) = bcast_galley {
+                painter.galley(
+                    Pos2::new(icon_rect.right() + 5.0, pill_rect.center().y - galley.size().y * 0.5),
+                    galley,
+                    pill_col,
+                );
+            }
+            if pill_resp.clicked() {
+                actions.push(AppAction::ToggleBroadcastPane(session.id.clone()));
+            }
         }
 
-        if show_hdr_btns {
+        if show_hdr_btns && unfold > 0.01 {
+            let prev_opacity = ui.opacity();
+            ui.set_opacity(prev_opacity * unfold);
             if opts.can_close {
                 let close_id = ui.make_persistent_id(("ams_term_hdr_close", &session.id));
                 if pane_header_icon_btn(
@@ -308,6 +388,22 @@ pub fn render_terminal_pane(
                 .clicked()
                 {
                     actions.push(AppAction::ClosePane(opts.pane_id));
+                }
+            }
+            if zoom_rect.is_positive() {
+                let zoom_id = ui.make_persistent_id(("ams_term_hdr_zoom", &session.id));
+                if pane_header_icon_btn(
+                    ui,
+                    zoom_id,
+                    zoom_rect,
+                    atlas,
+                    PixelIcon::SplitSingle,
+                    if opts.zoomed { "Restore layout · Ctrl+Shift+M" } else { "Maximize pane · Ctrl+Shift+M" },
+                    theme,
+                )
+                .clicked()
+                {
+                    actions.push(AppAction::ToggleZoomTile(Some(crate::tiling::TileKind::Terminal(opts.pane_id))));
                 }
             }
             let split_v_id = ui.make_persistent_id(("ams_term_hdr_split_v", &session.id));
@@ -326,6 +422,7 @@ pub fn render_terminal_pane(
             {
                 actions.push(AppAction::SplitActivePane(SplitDir::Horizontal));
             }
+            ui.set_opacity(prev_opacity);
         }
 
         // Tile grab handle across the header title area (same grip affordance as Sessions/Files).
@@ -405,7 +502,7 @@ pub fn render_terminal_pane(
     let target_rows = ((inner.height() / cell_h).floor() as usize).clamp(4, 200) as u16;
 
     let cur_dims = session.terminal.dimensions();
-    if (target_cols, target_rows) != cur_dims {
+    if (target_cols, target_rows) != cur_dims && !opts.defer_resize {
         let should_resize = view_state.last_resize_dims != (target_cols, target_rows)
             || view_state
                 .last_resize_at
@@ -2478,6 +2575,10 @@ mod tests {
                         recording: false,
                         reconnecting: false,
                         auto_reconnect_in_secs: None,
+                        defer_resize: false,
+                        broadcast_skip: false,
+                        can_zoom: false,
+                        zoomed: false,
                     },
                     &mut actions,
                 );

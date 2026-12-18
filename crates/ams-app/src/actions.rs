@@ -328,6 +328,8 @@ pub enum AppAction {
     },
     QuickConnectSsh(String),
     LaunchSavedSession(String),
+    /// Always dial a new connection in a new tab, even if one is already open.
+    LaunchSavedNew(String),
     LaunchSavedInSplit {
         saved_id: String,
         dir: SplitDir,
@@ -413,6 +415,16 @@ pub enum AppAction {
     EditorOpenLocal(String),
     EditorSetRule(ams_core::EditorRule),
     EditorToggleSplit,
+    /// Maximize a tile over the workspace (None = the focused one), or restore.
+    ToggleZoomTile(Option<crate::tiling::TileKind>),
+    /// Leave a pane out of broadcast typing, or bring it back.
+    ToggleBroadcastPane(String),
+    SetDockMode(ams_core::DockMode),
+    CycleDockMode,
+    /// Show the same file in the other editor too (a live read-only view).
+    EditorMirrorToOtherGroup(u64),
+    /// Both editors follow each other's cursor by log timestamp.
+    EditorToggleTimeSync,
     /// Move a tab between the main editor and the one opened to the side.
     EditorMoveToOtherGroup(u64),
     /// Jump from an editor file to the terminal of the session it came from.
