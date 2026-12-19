@@ -740,7 +740,7 @@ impl TabWorkspace {
             let raw = sess.display_title();
             return shorten_windows_title(&raw, &sess.base_title());
         }
-        format!("Tab {}", self.id)
+        "Terminal".to_string()
     }
 }
 
@@ -3537,7 +3537,7 @@ impl AmsTermApp {
                         ));
                         self.spawn_ssh_request(req, None, true);
                     } else {
-                        self.set_error_toast("Invalid format — use user@host[:port]");
+                        self.set_error_toast("Type it as user@host or user@host:port");
                     }
                 }
                 AppAction::LaunchSavedSession(saved_id) => {
@@ -3904,10 +3904,10 @@ impl AmsTermApp {
                     if val {
                         self.sidebar.sftp.last_followed_cwd = None;
                         self.sidebar.sftp.last_follow_at = None;
-                        self.set_toast("SFTP following terminal folder");
+                        self.set_toast("Files now follows the terminal's folder");
                     } else {
                         self.sidebar.sftp.pending_follow_path = None;
-                        self.set_toast("SFTP follow paused");
+                        self.set_toast("Files no longer follows the terminal's folder");
                     }
                 }
                 AppAction::SftpSyncToTerminal(sid) => {
@@ -3924,7 +3924,7 @@ impl AmsTermApp {
                             self.sidebar.sftp.pending_follow_path = None;
                             self.trigger_sftp_list_inner(sid, target, false);
                         } else {
-                            self.set_error_toast("Remote home directory unknown yet — wait for SFTP init");
+                            self.set_error_toast("The server's home folder is not known yet — try again in a moment");
                         }
                     }
                 }
@@ -4386,6 +4386,11 @@ impl AmsTermApp {
                 AppAction::PaneToNewTab(pid) => {
                     if !self.tabs.is_empty() {
                         let tab_idx = self.active_tab_idx.min(self.tabs.len() - 1);
+                        // `MAX` (from the palette) means the focused terminal.
+                        let pid = if pid == PaneId::MAX { self.tabs[tab_idx].active_pane } else { pid };
+                        if self.tabs[tab_idx].leaf_count() <= 1 {
+                            self.set_toast("This terminal is already alone in its tab");
+                        }
                         self.pane_to_new_tab(tab_idx, pid);
                     }
                 }
@@ -4411,7 +4416,7 @@ impl AmsTermApp {
                     if !self.tabs.is_empty() && !self.show_home {
                         let idx = self.active_tab_idx.min(self.tabs.len() - 1);
                         self.tabs[idx].tiles.equalize_ratios();
-                        self.set_toast("Equalized tile sizes");
+                        self.set_toast("Tiles resized equally");
                     }
                 }
                 AppAction::ResetTilingLayout => {
@@ -4428,7 +4433,7 @@ impl AmsTermApp {
                             &self.island_w,
                             default_r,
                         );
-                        self.set_toast("Tiling layout reset");
+                        self.set_toast("Layout reset");
                     }
                 }
                 AppAction::ToggleMultiExec => {
@@ -4440,9 +4445,9 @@ impl AmsTermApp {
                 AppAction::ToggleBroadcastPane(sid) => {
                     if !self.broadcast_skip.remove(&sid) {
                         self.broadcast_skip.insert(sid);
-                        self.set_toast("Pane skipped by broadcast — click SKIPPED to include it again");
+                        self.set_toast("This pane no longer gets broadcast typing — click its broadcast icon to include it again");
                     } else {
-                        self.set_toast("Pane receives broadcast input again");
+                        self.set_toast("This pane gets broadcast typing again");
                     }
                 }
                 AppAction::ToggleZoomTile(kind) => {
@@ -5227,6 +5232,11 @@ impl AmsTermApp {
             "tile.zoom" => {
                 actions.push(AppAction::ToggleZoomTile(None));
             }
+            "pane.to_tab" => {
+                if let Some(tab) = self.tabs.get(self.active_tab_idx) {
+                    actions.push(AppAction::PaneToNewTab(tab.active_pane));
+                }
+            }
             "dock.cycle" => {
                 actions.push(AppAction::CycleDockMode);
             }
@@ -5630,7 +5640,25 @@ impl AmsTermApp {
         // 0. Ambient canvas backdrop (painted behind rails & floating islands)
         // ====================================================================
         let has_ambient = settings.backdrop_style != ams_core::BackdropStyle::Solid;
-        if has_ambient {
+        if settings.backdrop_style == ams_core::BackdropStyle::Custom {
+            let cb = &settings.custom_backdrop;
+            let t = ctx.input(|i| i.time);
+            crate::backdrop::paint(
+                &ctx.layer_painter(egui::LayerId::background()),
+                ctx.content_rect(),
+                cb,
+                t,
+                backdrop_alpha,
+            );
+            // Lava-lamp motion: a gentle 15 fps, and only while the window is in front.
+            let (focused, minimized) = ctx.input(|i| {
+                let v = i.viewport();
+                (v.focused.unwrap_or(true), v.minimized.unwrap_or(false))
+            });
+            if cb.motion > 0.001 && focused && !minimized {
+                ctx.request_repaint_after(Duration::from_millis(66));
+            }
+        } else if has_ambient {
             let need_tex = self.backdrop_tex.as_ref().is_none_or(|(st, dark, _)| {
                 *st != settings.backdrop_style || *dark != solid_theme.is_dark_ui
             });
@@ -8389,8 +8417,15 @@ pub(crate) fn shorten_windows_title(raw: &str, base: &str) -> String {
     if lower.ends_with("cmd.exe") {
         return "Command Prompt".to_string();
     }
-    if lower.ends_with("bash.exe") {
+    if lower.ends_with("bash.exe") || lower.starts_with("mingw64:") || lower.starts_with("mingw32:") {
         return "Git Bash".to_string();
+    }
+    // Shells over SSH set the title to `user@host: /current/dir`: the host part names it.
+    if let Some((who, _cwd)) = raw.split_once(':')
+        && who.contains('@')
+        && !who.contains(char::is_whitespace)
+    {
+        return who.to_string();
     }
     if (raw.contains(":\\") || raw.contains('/'))
         && let Some(file_name) = raw.rsplit(['\\', '/']).next()
@@ -8716,7 +8751,7 @@ fn dock_items(
         && button(
             ui,
             PixelIcon::Sftp,
-            &tip("Remote files (SFTP) next to the terminal", "sftp.toggle"),
+            &tip("Files of the server, next to the terminal", "sftp.toggle"),
             st.sftp_visible,
         )
         .clicked()
@@ -9796,6 +9831,16 @@ D 62%
         assert_eq!(t.mem_used_mb, 11718);
         assert_eq!(t.disk_pct, 62);
         assert_eq!(t.uptime_secs, 93780);
+    }
+
+    #[test]
+    fn tab_titles_drop_the_working_directory_and_shell_paths() {
+        assert_eq!(super::shorten_windows_title("dev@devbox: ~", "x"), "dev@devbox");
+        assert_eq!(super::shorten_windows_title("root@db: /var/log/nginx", "x"), "root@db");
+        assert_eq!(super::shorten_windows_title("C:\\Windows\\system32\\cmd.exe", "x"), "Command Prompt");
+        assert_eq!(super::shorten_windows_title("MINGW64:/c/Users/me", "x"), "Git Bash");
+        assert_eq!(super::shorten_windows_title("", "PowerShell"), "PowerShell");
+        assert_eq!(super::shorten_windows_title("vim notes.txt", "x"), "vim notes.txt");
     }
 
     #[test]

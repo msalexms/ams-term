@@ -1623,6 +1623,34 @@ fn dialog_shell(
     close
 }
 
+/// What the Files panel shows when there is no server to browse: an icon, a line saying
+/// why, and the way to get one.
+fn files_empty_state(
+    ui: &mut Ui,
+    atlas: &PixelIconAtlas,
+    theme: &AppTheme,
+    title: &str,
+    sub: &str,
+    actions: &mut Vec<AppAction>,
+) {
+    ui.add_space((ui.available_height() * 0.28).clamp(16.0, 120.0));
+    ui.vertical_centered(|ui| {
+        let (r, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+        atlas.paint_colored(ui.painter(), PixelIcon::Sftp, r, alpha_c(theme.fg_muted, 170));
+        ui.add_space(10.0);
+        ui.label(RichText::new(title).size(13.0).color(theme.fg_primary));
+        ui.add_space(4.0);
+        ui.add(
+            egui::Label::new(RichText::new(sub).size(11.5).color(theme.fg_muted))
+                .wrap_mode(egui::TextWrapMode::Wrap),
+        );
+        ui.add_space(12.0);
+        if tool_button(ui, atlas, Glyph::Plus, Some("New SSH session\u{2026}"), false, BtnKind::Primary, true, "Add a server and connect to it", theme).clicked() {
+            actions.push(AppAction::OpenSessionEditor(None));
+        }
+    });
+}
+
 fn render_sftp_tab(
     ui: &mut Ui,
     atlas: &PixelIconAtlas,
@@ -1633,12 +1661,7 @@ fn render_sftp_tab(
     actions: &mut Vec<AppAction>,
 ) {
     let Some(sid) = active_session_id else {
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new("No active session.\nOpen an SSH session to browse remote files.")
-                .size(12.0)
-                .color(theme.fg_muted),
-        );
+        files_empty_state(ui, atlas, theme, "No session open", "Files shows the folders of the server in the focused SSH tab.", actions);
         return;
     };
 
@@ -1647,16 +1670,12 @@ fn render_sftp_tab(
     };
 
     if !matches!(session.kind, SessionKind::Ssh { .. }) || session.sftp().is_none() {
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new("SFTP Browser activates automatically when an SSH tab is focused.")
-                .size(12.0)
-                .color(theme.fg_muted),
-        );
-        ui.add_space(6.0);
-        if ui.button("New SSH Session...").clicked() {
-            actions.push(AppAction::OpenSessionEditor(None));
-        }
+        let (title, sub) = if matches!(session.kind, SessionKind::Ssh { .. }) {
+            ("Connecting to the server\u{2026}", "Its folders appear here as soon as the connection is ready.")
+        } else {
+            ("This is a local terminal", "Focus a tab connected by SSH to browse that server's files.")
+        };
+        files_empty_state(ui, atlas, theme, title, sub, actions);
         return;
     }
 
@@ -3547,7 +3566,7 @@ fn render_snippets_tab(
     ui.horizontal(|ui| {
         ui.add(
             egui::TextEdit::singleline(&mut state.snippet_filter)
-                .hint_text("Filter macros / commands...")
+                .hint_text("Filter snippets…")
                 .desired_width((ui.available_width() - 32.0).max(90.0)),
         );
         if icon_button(ui, atlas, PixelIcon::NewSession, 15.0, "New Snippet / Macro").clicked() {
@@ -3810,7 +3829,7 @@ fn render_tunnels_tab(
                 ui.colored_label(theme.status_err, RichText::new(err).size(11.0));
             }
             ui.add_space(6.0);
-            if ui.button("Start Tunnel").clicked() {
+            if ui.button("Start tunnel").clicked() {
                 match (
                     state.tunnel_draft.local_port_str.trim().parse::<u16>(),
                     state.tunnel_draft.remote_port_str.trim().parse::<u16>(),

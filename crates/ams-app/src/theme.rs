@@ -1139,7 +1139,7 @@ fn dim_color(c: Color32) -> Color32 {
 /// Generates the built-in ambient backdrop texture painted behind floating islands.
 pub fn generate_backdrop_image(style: ams_core::BackdropStyle, is_dark_ui: bool) -> egui::ColorImage {
     use ams_core::BackdropStyle;
-    if style == BackdropStyle::Solid {
+    if matches!(style, BackdropStyle::Solid | BackdropStyle::Custom) {
         return egui::ColorImage::from_rgba_unmultiplied([2, 2], &[0u8; 16]);
     }
     const W: usize = 320;
@@ -1233,7 +1233,7 @@ pub fn generate_backdrop_image(style: ams_core::BackdropStyle, is_dark_ui: bool)
                         228.0 + g1 * 8.0 - g2 * 14.0,
                     )
                 }
-                (BackdropStyle::Solid, _) => unreachable!(),
+                (BackdropStyle::Solid | BackdropStyle::Custom, _) => unreachable!(),
             };
             // Subtle deterministic 1-LSB dither to prevent smooth dark gradient banding.
             let h = (x as u32)

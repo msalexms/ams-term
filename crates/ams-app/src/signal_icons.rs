@@ -199,39 +199,36 @@ pub fn draw_signal_icon(painter: &Painter, icon: PixelIcon, rect: Rect, tint: Co
             pen.node(19.5, 18.5, 1.5);
         }
         PixelIcon::Sftp => {
-            pen.line(&[(8.0, 19.5), (8.0, 5.0)]);
-            pen.arrow_head((8.0, 4.8), 0.0, -1.0);
-            pen.line(&[(16.0, 4.5), (16.0, 19.0)]);
-            pen.arrow_head((16.0, 19.2), 0.0, 1.0);
+            // A folder with a link trace to a remote node: files of the server.
+            pen.line(&[
+                (3.5, 18.0),
+                (3.5, 5.0),
+                (8.5, 5.0),
+                (10.5, 7.5),
+                (16.5, 7.5),
+                (16.5, 10.0),
+            ]);
+            pen.line(&[(3.5, 18.0), (12.5, 18.0)]);
+            pen.line(&[(3.5, 10.5), (13.0, 10.5)]);
+            pen.line(&[(16.5, 13.0), (16.5, 16.0), (19.0, 16.0)]);
+            pen.node(19.8, 16.0, 1.9);
         }
         PixelIcon::Tunnel => {
-            pen.node(4.5, 12.0, 1.9);
-            pen.node(19.5, 12.0, 1.9);
-            pen.line(&[(6.5, 12.0), (8.5, 12.0)]);
-            pen.line(&[(15.5, 12.0), (17.5, 12.0)]);
-            pen.line(&[(10.0, 7.0), (8.5, 7.0), (8.5, 17.0), (10.0, 17.0)]);
-            pen.line(&[(14.0, 7.0), (15.5, 7.0), (15.5, 17.0), (14.0, 17.0)]);
+            // A tunnel mouth with traffic running through it.
+            pen.line(&[(4.5, 19.5), (4.5, 12.0)]);
+            pen.line(&[(19.5, 19.5), (19.5, 12.0)]);
+            pen.arc(12.0, 12.0, 7.5, 180.0, 360.0);
+            pen.line(&[(2.5, 19.5), (21.5, 19.5)]);
+            pen.node(8.0, 15.5, 1.5);
+            pen.line(&[(10.5, 15.5), (15.5, 15.5)]);
+            pen.arrow_head((16.2, 15.5), 1.0, 0.0);
         }
         PixelIcon::Snippets => {
-            pen.line(&[
-                (9.0, 4.5),
-                (7.0, 4.5),
-                (7.0, 10.0),
-                (4.5, 12.0),
-                (7.0, 14.0),
-                (7.0, 19.5),
-                (9.0, 19.5),
-            ]);
-            pen.line(&[
-                (15.0, 4.5),
-                (17.0, 4.5),
-                (17.0, 10.0),
-                (19.5, 12.0),
-                (17.0, 14.0),
-                (17.0, 19.5),
-                (15.0, 19.5),
-            ]);
-            pen.node(12.0, 12.0, 1.6);
+            // A stack of saved commands: a prompt card in front of another.
+            pen.line(&[(8.0, 4.5), (19.5, 4.5), (19.5, 15.0)]);
+            pen.rrect(4.0, 8.0, 16.0, 20.0, 2.5);
+            pen.line(&[(7.0, 11.8), (9.6, 14.0), (7.0, 16.2)]);
+            pen.node(12.8, 16.2, 1.4);
         }
         PixelIcon::AiRobot => {
             pen.rrect(5.5, 8.0, 18.5, 19.0, 3.0);

@@ -12,6 +12,7 @@ mod sftp_view;
 mod fonts;
 mod home;
 mod keymap;
+mod backdrop;
 mod menu;
 mod modals;
 mod pixel_icons;

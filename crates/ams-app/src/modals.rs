@@ -45,6 +45,161 @@ pub struct SettingsModalState {
     /// Trusted servers shown in the Sessions tab, loaded when it is opened or changed.
     pub known_hosts: Option<Vec<(String, String, String)>>,
     pub update: UpdateUi,
+    /// Text typed in the settings search box.
+    pub search: String,
+}
+
+/// Every setting (and card) by title, so the search box can jump to it:
+/// `(title, card, tab)`. A test checks each title still exists on its page.
+const SETTINGS_INDEX: &[(&str, &str, SettingsTab)] = &[
+    ("Space between islands", "Layout", SettingsTab::Appearance),
+    ("Dim panels without focus", "Layout", SettingsTab::Appearance),
+    ("Dimming strength", "Layout", SettingsTab::Appearance),
+    ("Dock position", "Layout", SettingsTab::Appearance),
+    ("Row density", "Files explorer", SettingsTab::Appearance),
+    ("Explorer font size", "Files explorer", SettingsTab::Appearance),
+    ("Monospace filenames", "Files explorer", SettingsTab::Appearance),
+    ("Ambient backdrop", "Backdrop & frosted glass", SettingsTab::Appearance),
+    ("Frosted glass", "Backdrop & frosted glass", SettingsTab::Appearance),
+    ("Lava-lamp motion", "Backdrop & frosted glass", SettingsTab::Appearance),
+    ("Frost tint", "Backdrop & frosted glass", SettingsTab::Appearance),
+    ("Cursor shape", "Cursor", SettingsTab::Terminal),
+    ("Smooth cursor", "Cursor", SettingsTab::Terminal),
+    ("Font size", "Text & scrollback", SettingsTab::Terminal),
+    ("Scrollback", "Text & scrollback", SettingsTab::Terminal),
+    ("Right-click pastes clipboard", "Mouse & clipboard", SettingsTab::Terminal),
+    ("Copy on selection", "Mouse & clipboard", SettingsTab::Terminal),
+    ("Restore tabs on startup", "Startup & background", SettingsTab::Terminal),
+    ("Tell me when a long command finishes", "Startup & background", SettingsTab::Terminal),
+    ("Reconnect dropped SSH sessions", "Startup & background", SettingsTab::Terminal),
+    ("Files follows the terminal's folder", "Files & server info", SettingsTab::Terminal),
+    ("Live server info", "Files & server info", SettingsTab::Terminal),
+    ("Font size", "Display", SettingsTab::Editor),
+    ("Line numbers", "Display", SettingsTab::Editor),
+    ("Highlight current line", "Display", SettingsTab::Editor),
+    ("Big-file minimap", "Display", SettingsTab::Editor),
+    ("Word wrap by default", "Display", SettingsTab::Editor),
+    ("Indent style", "Indentation & saving (default rule)", SettingsTab::Editor),
+    ("Tab width", "Indentation & saving (default rule)", SettingsTab::Editor),
+    ("Auto-indent on Enter", "Indentation & saving (default rule)", SettingsTab::Editor),
+    ("Trim trailing whitespace", "Indentation & saving (default rule)", SettingsTab::Editor),
+    ("Ensure final newline on save", "Indentation & saving (default rule)", SettingsTab::Editor),
+    ("Restore default rules", "Per-file language rules", SettingsTab::Editor),
+    ("Export saved sessions", "Backup & import", SettingsTab::Sessions),
+    ("Import sessions from file", "Backup & import", SettingsTab::Sessions),
+    ("Import from ~/.ssh/config", "Backup & import", SettingsTab::Sessions),
+    ("Check for updates on startup", "AMS Term", SettingsTab::About),
+    ("Welcome guide", "Help & local data", SettingsTab::About),
+    ("What's new", "Help & local data", SettingsTab::About),
+    ("Backups folder", "Help & local data", SettingsTab::About),
+    ("Settings folder", "Help & local data", SettingsTab::About),
+    ("Enable local agent server", "Local MCP server", SettingsTab::Agents),
+    ("Layout", "Layout", SettingsTab::Appearance),
+    ("Theme", "Theme", SettingsTab::Appearance),
+    ("Icon style", "Icon style", SettingsTab::Appearance),
+    ("Files explorer", "Files explorer", SettingsTab::Appearance),
+    ("Backdrop & frosted glass", "Backdrop & frosted glass", SettingsTab::Appearance),
+    ("Cursor", "Cursor", SettingsTab::Terminal),
+    ("Text & scrollback", "Text & scrollback", SettingsTab::Terminal),
+    ("Mouse & clipboard", "Mouse & clipboard", SettingsTab::Terminal),
+    ("Startup & background", "Startup & background", SettingsTab::Terminal),
+    ("Files & server info", "Files & server info", SettingsTab::Terminal),
+    ("Display", "Display", SettingsTab::Editor),
+    ("Indentation & saving (default rule)", "Indentation & saving (default rule)", SettingsTab::Editor),
+    ("Per-file language rules", "Per-file language rules", SettingsTab::Editor),
+    ("Backup & import", "Backup & import", SettingsTab::Sessions),
+    ("Trusted servers", "Trusted servers", SettingsTab::Sessions),
+    ("AMS Term", "AMS Term", SettingsTab::About),
+    ("Help & local data", "Help & local data", SettingsTab::About),
+    ("Local MCP server", "Local MCP server", SettingsTab::Agents),
+    ("Access control", "Access control", SettingsTab::Agents),
+];
+
+/// Extra words people may search for, mapped to a setting's title.
+const SETTINGS_ALIASES: &[(&str, &str)] = &[
+    ("dim", "Dim panels without focus"),
+    ("focus", "Dim panels without focus"),
+    ("gap", "Space between islands"),
+    ("dock", "Dock position"),
+    ("toolbar", "Dock position"),
+    ("background", "Ambient backdrop"),
+    ("wallpaper", "Ambient backdrop"),
+    ("blur", "Frosted glass"),
+    ("lava", "Lava-lamp motion"),
+    ("animation", "Lava-lamp motion"),
+    ("custom", "Ambient backdrop"),
+    ("colors", "Ambient backdrop"),
+    ("creator", "Ambient backdrop"),
+    ("transparency", "Frost tint"),
+    ("telemetry", "Live server info"),
+    ("cpu", "Live server info"),
+    ("ram", "Live server info"),
+    ("sftp", "Files follows the terminal's folder"),
+    ("paste", "Right-click pastes clipboard"),
+    ("copy", "Copy on selection"),
+    ("history", "Scrollback"),
+    ("zoom", "Font size"),
+    ("mcp", "Enable local agent server"),
+    ("agent", "Enable local agent server"),
+    ("update", "Check for updates on startup"),
+    ("known hosts", "Trusted servers"),
+    ("tabs", "Restore tabs on startup"),
+];
+
+/// Matches of `query` in the settings index (title, card, tab), best first.
+fn settings_search(query: &str) -> Vec<(&'static str, &'static str, SettingsTab)> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut hits: Vec<(i32, (&'static str, &'static str, SettingsTab))> = Vec::new();
+    for &(title, card, tab) in SETTINGS_INDEX {
+        let t = title.to_lowercase();
+        let score = if t.starts_with(&q) {
+            3
+        } else if t.contains(&q) {
+            2
+        } else if card.to_lowercase().contains(&q) || tab.label().to_lowercase().contains(&q) {
+            1
+        } else if SETTINGS_ALIASES.iter().any(|(a, to)| *to == title && (a.starts_with(&q) || q.starts_with(a))) {
+            2
+        } else {
+            continue;
+        };
+        hits.push((score, (title, card, tab)));
+    }
+    hits.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
+    hits.into_iter().map(|(_, h)| h).take(12).collect()
+}
+
+/// The setting the search jumped to: scroll it into view once, then glow for a moment.
+fn settings_focus_glow(ui: &Ui, title: &str, rect: Rect, theme: &AppTheme) {
+    let key = egui::Id::NULL.with("ams_settings_focus");
+    let Some((t, start, scrolled)) = ui.ctx().data(|d| d.get_temp::<(String, f64, bool)>(key)) else {
+        return;
+    };
+    if t != title {
+        return;
+    }
+    // Not during a sizing / discarded pass: positions there are provisional,
+    // and spending the one scroll on them leaves the setting off screen.
+    let real_pass = !ui.is_sizing_pass() && !ui.ctx().will_discard() && ui.clip_rect().is_positive();
+    if !scrolled && real_pass {
+        ui.scroll_to_rect(rect, Some(egui::Align::Center));
+        ui.ctx().data_mut(|d| d.insert_temp(key, (t.clone(), start, true)));
+    }
+    let age = (ui.input(|i| i.time) - start) as f32;
+    if age < 1.8 {
+        let a = (1.0 - age / 1.8).clamp(0.0, 1.0);
+        ui.painter().rect_stroke(
+            rect.expand(2.0),
+            CornerRadius::same(8),
+            Stroke::new(1.5, theme.accent.gamma_multiply(a)),
+            StrokeKind::Inside,
+        );
+        ui.painter().rect_filled(rect.expand(2.0), CornerRadius::same(8), theme.accent.gamma_multiply(0.08 * a));
+        ui.ctx().request_repaint();
+    }
 }
 
 /// What the About tab shows about updates.
@@ -1954,6 +2109,15 @@ fn build_palette_items(
         keywords: "split pane vertically vertical top bottom".to_string(),
     });
     items.push(PaletteItem {
+        icon: PixelIcon::NewSession,
+        label: "Move the terminal to a new tab".to_string(),
+        category: "Layout".to_string(),
+        shortcut: Some("Ctrl+Shift+N"),
+        action: AppAction::PaneToNewTab(crate::split_pane::PaneId::MAX),
+        rank: 4,
+        keywords: "move pane terminal new tab separate detach split out".to_string(),
+    });
+    items.push(PaletteItem {
         icon: PixelIcon::SplitSingle,
         label: "Maximize or restore tile".to_string(),
         category: "Layout".to_string(),
@@ -1964,7 +2128,7 @@ fn build_palette_items(
     });
     for (mode, label) in [
         (ams_core::DockMode::Floating, "Floating"),
-        (ams_core::DockMode::Top, "In tab bar"),
+        (ams_core::DockMode::Top, "Tab bar"),
         (ams_core::DockMode::Rail, "Left rail"),
         (ams_core::DockMode::Hidden, "Hidden"),
     ] {
@@ -2131,6 +2295,10 @@ fn fuzzy_match_score(query_lower: &str, haystack_lower: &str) -> Option<i32> {
     if q_idx < q_chars.len() {
         return None;
     }
+    // Letters scattered all over a long text are a coincidence, not a match.
+    if gaps > q_chars.len() as i32 * 3 + 4 {
+        return None;
+    }
     let start = first_match.unwrap_or(0) as i32;
     Some((320 + boundary_bonus + consecutive * 10 - gaps * 2 - start * 2).clamp(1, 1100))
 }
@@ -2147,7 +2315,10 @@ fn palette_item_score(query_lower: &str, item: &PaletteItem) -> Option<i32> {
         let adjusted = score - 120;
         best = Some(best.map_or(adjusted, |b| b.max(adjusted)));
     }
-    if let Some(score) = fuzzy_match_score(query_lower, &keywords) {
+    // Keywords count only as whole words or parts of one (no scattered letters).
+    if keywords.contains(query_lower)
+        && let Some(score) = fuzzy_match_score(query_lower, &keywords)
+    {
         let adjusted = score - 200;
         best = Some(best.map_or(adjusted, |b| b.max(adjusted)));
     }
@@ -2386,18 +2557,63 @@ pub fn render_settings_modal(
                         .layout(egui::Layout::top_down(egui::Align::Min)),
                 );
                 nav_ui.spacing_mut().item_spacing.y = 4.0;
-                for tab in SettingsTab::ALL {
-                    if settings_nav_item(
-                        &mut nav_ui,
-                        atlas,
-                        tab.icon(),
-                        tab.label(),
-                        modal.tab == tab,
-                        &current_theme,
-                    )
-                    .clicked()
-                    {
-                        modal.tab = tab;
+                // Search: type a word, pick a result, land on that setting.
+                nav_ui.add(
+                    egui::TextEdit::singleline(&mut modal.search)
+                        .hint_text("Search settings…")
+                        .desired_width(f32::INFINITY)
+                        .margin(egui::Margin::symmetric(8, 5)),
+                );
+                nav_ui.add_space(6.0);
+                let hits = settings_search(&modal.search);
+                if !modal.search.trim().is_empty() {
+                    if hits.is_empty() {
+                        nav_ui.label(RichText::new("  Nothing found").size(11.5).color(current_theme.fg_muted));
+                    }
+                    for (title, card, tab) in hits {
+                        let w = nav_ui.available_width();
+                        let (r, resp) = nav_ui.allocate_exact_size(Vec2::new(w, 36.0), Sense::click());
+                        if resp.hovered() {
+                            nav_ui.painter().rect_filled(r, CornerRadius::same(7), current_theme.bg_hover);
+                        }
+                        nav_ui.painter().text(
+                            Pos2::new(r.left() + 10.0, r.top() + 11.0),
+                            Align2::LEFT_CENTER,
+                            title,
+                            FontId::proportional(12.0),
+                            current_theme.fg_primary,
+                        );
+                        let sub = if card == title { tab.label().to_string() } else { format!("{} \u{203a} {card}", tab.label()) };
+                        nav_ui.painter().text(
+                            Pos2::new(r.left() + 10.0, r.top() + 26.0),
+                            Align2::LEFT_CENTER,
+                            sub,
+                            FontId::proportional(10.0),
+                            current_theme.fg_muted,
+                        );
+                        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            modal.tab = tab;
+                            modal.search.clear();
+                            let now = nav_ui.input(|i| i.time);
+                            nav_ui.ctx().data_mut(|d| {
+                                d.insert_temp(egui::Id::NULL.with("ams_settings_focus"), (title.to_string(), now, false))
+                            });
+                        }
+                    }
+                } else {
+                    for tab in SettingsTab::ALL {
+                        if settings_nav_item(
+                            &mut nav_ui,
+                            atlas,
+                            tab.icon(),
+                            tab.label(),
+                            modal.tab == tab,
+                            &current_theme,
+                        )
+                        .clicked()
+                        {
+                            modal.tab = tab;
+                        }
                     }
                 }
                 let (sep, _) = ui.allocate_exact_size(Vec2::new(1.0, body_h), Sense::hover());
@@ -2537,14 +2753,19 @@ fn settings_section_body(
                 const MODES: [DockMode; 4] =
                     [DockMode::Floating, DockMode::Top, DockMode::Rail, DockMode::Hidden];
                 let cur = MODES.iter().position(|m| *m == settings.dock_mode).unwrap_or(0);
-                if let Some(i) = settings_choice_row(
+                let dock_top = ui.cursor().top();
+                settings_row_layout(
                     ui,
                     "Dock position",
-                    Some("Floating above the status bar, compact in the tab bar, a rail on the left edge, or hidden (use shortcuts / Ctrl+K). Tab bar and rail modes also slim down the tabs and drop the bottom bar."),
-                    &["Floating", "Tab bar", "Left rail", "Hidden"],
-                    cur,
+                    Some("Where the panel buttons (Sessions, Files, Editor, Snippets…) live. Tab bar and left rail also drop the bottom bar, so the terminal gets more room; hidden leaves only shortcuts and Ctrl+K."),
+                    0.0,
                     theme,
-                ) {
+                    |_| {},
+                );
+                let picked = dock_layout_picker(ui, &MODES, cur, theme);
+                let dock_rect = Rect::from_x_y_ranges(ui.min_rect().x_range(), dock_top..=ui.cursor().top());
+                settings_focus_glow(ui, "Dock position", dock_rect, theme);
+                if let Some(i) = picked {
                     let m = MODES[i];
                     manager.update_settings(|s| s.dock_mode = m);
                 }
@@ -2645,11 +2866,12 @@ fn settings_section_body(
 
             settings_card(ui, Some("Backdrop & frosted glass"), theme, |ui| {
                 use ams_core::BackdropStyle;
-                const STYLES: [BackdropStyle; 5] = [
+                const STYLES: [BackdropStyle; 6] = [
                     BackdropStyle::Midnight,
                     BackdropStyle::Nebula,
                     BackdropStyle::Aurora,
                     BackdropStyle::Ember,
+                    BackdropStyle::Custom,
                     BackdropStyle::Solid,
                 ];
                 let cur_style = STYLES
@@ -2659,13 +2881,17 @@ fn settings_section_body(
                 if let Some(i) = settings_choice_row(
                     ui,
                     "Ambient backdrop",
-                    Some("Built-in colour atmosphere behind floating tiles. Panels, terminal and editor always stay 100% opaque."),
-                    &["Midnight", "Nebula", "Aurora", "Ember", "Solid"],
+                    Some("Colour atmosphere behind the floating panels — or make your own. Panels, terminal and editor always stay 100% opaque."),
+                    &["Midnight", "Nebula", "Aurora", "Ember", "Custom", "Solid"],
                     cur_style,
                     theme,
                 ) {
                     let chosen = STYLES[i];
                     manager.update_settings(|s| s.backdrop_style = chosen);
+                }
+                if settings.backdrop_style == BackdropStyle::Custom {
+                    card_divider(ui, theme);
+                    custom_backdrop_editor(ui, settings, manager, theme);
                 }
                 card_divider(ui, theme);
                 if let Some(v) = settings_toggle_row(
@@ -2813,11 +3039,11 @@ fn settings_section_body(
                 }
             });
 
-            settings_card(ui, Some("SSH files & telemetry"), theme, |ui| {
+            settings_card(ui, Some("Files & server info"), theme, |ui| {
                 if let Some(v) = settings_toggle_row(
                     ui,
-                    "SFTP follows terminal folder",
-                    Some("Keep the remote file browser synced with the active shell directory."),
+                    "Files follows the terminal's folder",
+                    Some("When you cd in an SSH terminal, the Files panel opens the same folder."),
                     settings.sftp_follow_terminal,
                     theme,
                 ) {
@@ -2826,8 +3052,8 @@ fn settings_section_body(
                 card_divider(ui, theme);
                 if let Some(v) = settings_toggle_row(
                     ui,
-                    "Live SSH server telemetry",
-                    Some("Poll CPU, RAM, Disk and Uptime in the status bar every 5 s (Linux hosts)."),
+                    "Live server info",
+                    Some("Show load, memory and disk of the SSH server every 5 s, in the status bar (or the top bar when the dock is in the tab bar or on the rail). Linux servers."),
                     settings.ssh_telemetry,
                     theme,
                 ) {
@@ -3138,7 +3364,7 @@ fn settings_section_body(
                 settings_row_layout(
                     ui,
                     "Installed version",
-                    Some("Built with Rust & egui for fast native terminal and SFTP workflows."),
+                    Some("Built with Rust & egui for a fast native terminal, editor and file browser."),
                     90.0,
                     theme,
                     |ui| {
@@ -3597,6 +3823,187 @@ fn settings_nav_item(
 }
 
 /// Rounded grouped card for related settings rows.
+/// The backdrop creator: a live preview whose glows you drag around, a colour and size
+/// per glow, the base colour, ready-made looks and the lava-lamp motion.
+fn custom_backdrop_editor(
+    ui: &mut Ui,
+    settings: &ams_core::AppSettings,
+    manager: &Arc<SessionManager>,
+    theme: &AppTheme,
+) {
+    use ams_core::{BackdropBlob, CustomBackdrop};
+    let mut cb = settings.custom_backdrop.clone();
+    let before = cb.clone();
+    let sel_key = egui::Id::NULL.with("ams_backdrop_sel");
+    let mut sel = ui.ctx().data(|d| d.get_temp::<usize>(sel_key)).unwrap_or(0);
+
+    ui.add_space(4.0);
+    ui.label(RichText::new("Backdrop creator").size(12.5).color(theme.fg_primary));
+    ui.label(
+        RichText::new("Drag the circles to place each glow. Pick a look to start from, then make it yours.")
+            .size(11.0)
+            .color(theme.fg_muted),
+    );
+    ui.add_space(8.0);
+
+    // Ready-made looks.
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+        for (name, preset) in CustomBackdrop::presets() {
+            let on = cb.base == preset.base && cb.blobs == preset.blobs;
+            let fill = if on { theme.accent.gamma_multiply(0.2) } else { theme.bg_surface };
+            let resp = ui.add(
+                egui::Button::new(RichText::new(name).size(11.5).color(theme.fg_primary))
+                    .fill(fill)
+                    .stroke(Stroke::new(1.0, if on { theme.accent } else { theme.border }))
+                    .corner_radius(CornerRadius::same(8)),
+            );
+            if resp.clicked() {
+                cb = preset;
+                sel = 0;
+            }
+        }
+        if ui
+            .add(
+                egui::Button::new(RichText::new("Random").size(11.5).color(theme.fg_primary))
+                    .fill(theme.bg_surface)
+                    .stroke(Stroke::new(1.0, theme.border))
+                    .corner_radius(CornerRadius::same(8)),
+            )
+            .on_hover_text("A new combination of colours each click")
+            .clicked()
+        {
+            let seed = (ui.input(|i| i.time) * 1000.0) as u64 ^ 0x9E37_79B9_7F4A_7C15;
+            cb = crate::backdrop::random(seed);
+            sel = 0;
+        }
+    });
+    ui.add_space(10.0);
+
+    // Live preview with draggable handles.
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, (w * 0.42).round()), Sense::hover());
+    let p = ui.painter_at(rect);
+    let t = ui.input(|i| i.time);
+    p.rect_filled(rect, CornerRadius::same(10), Color32::from_rgb(cb.base[0], cb.base[1], cb.base[2]));
+    crate::backdrop::paint_glows(&p.with_clip_rect(rect.shrink(4.0)), rect, &cb, t, 1.0);
+    p.rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, theme.border), StrokeKind::Inside);
+    if cb.motion > 0.001 {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
+    }
+    for i in 0..cb.blobs.len() {
+        let b = cb.blobs[i];
+        let c = rect.min + Vec2::new(b.x * rect.width(), b.y * rect.height());
+        let hr = Rect::from_center_size(c, Vec2::splat(22.0));
+        let resp = ui.interact(hr, egui::Id::NULL.with(("ams_backdrop_handle", i)), Sense::click_and_drag());
+        if resp.dragged() {
+            let d = resp.drag_delta();
+            cb.blobs[i].x = (b.x + d.x / rect.width()).clamp(0.0, 1.0);
+            cb.blobs[i].y = (b.y + d.y / rect.height()).clamp(0.0, 1.0);
+            sel = i;
+        }
+        if resp.clicked() || resp.drag_started() {
+            sel = i;
+        }
+        let col = Color32::from_rgb(b.color[0], b.color[1], b.color[2]);
+        let hot = resp.hovered() || resp.dragged();
+        p.circle_filled(c, if hot { 8.0 } else { 7.0 }, col);
+        p.circle_stroke(c, if hot { 8.0 } else { 7.0 }, Stroke::new(2.0, Color32::WHITE));
+        if sel == i {
+            p.circle_stroke(c, 12.0, Stroke::new(1.5, Color32::from_white_alpha(170)));
+        }
+        if hot {
+            ui.ctx().set_cursor_icon(if resp.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+        }
+    }
+    ui.add_space(10.0);
+
+    // One row per glow: colour, size, remove.
+    let mut remove = None;
+    for i in 0..cb.blobs.len() {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let b = &mut cb.blobs[i];
+            let mut rgb = b.color;
+            if egui::color_picker::color_edit_button_srgb(ui, &mut rgb).changed() {
+                b.color = rgb;
+                sel = i;
+            }
+            let lbl = ui.add(
+                egui::Label::new(
+                    RichText::new(format!("Glow {}", i + 1))
+                        .size(12.0)
+                        .color(if sel == i { theme.fg_primary } else { theme.fg_muted }),
+                )
+                .sense(Sense::click()),
+            );
+            if lbl.clicked() {
+                sel = i;
+            }
+            ui.spacing_mut().slider_width = (ui.available_width() - 90.0).clamp(80.0, 220.0);
+            ui.add(
+                egui::Slider::new(&mut b.size, 0.15..=0.9)
+                    .show_value(false)
+                    .text(RichText::new("size").size(11.0).color(theme.fg_muted)),
+            );
+            if cb.blobs.len() > 1
+                && ui
+                    .add(egui::Button::new(RichText::new("\u{2715}").size(11.0).color(theme.fg_muted)).frame(false))
+                    .on_hover_text("Remove this glow")
+                    .clicked()
+            {
+                remove = Some(i);
+            }
+        });
+    }
+    if let Some(i) = remove {
+        cb.blobs.remove(i);
+        sel = sel.min(cb.blobs.len().saturating_sub(1));
+    }
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let mut base = cb.base;
+        if egui::color_picker::color_edit_button_srgb(ui, &mut base).changed() {
+            cb.base = base;
+        }
+        ui.label(RichText::new("Base colour").size(12.0).color(theme.fg_muted));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if cb.blobs.len() < CustomBackdrop::MAX_BLOBS
+                && ui
+                    .add(
+                        egui::Button::new(RichText::new("+ Add glow").size(11.5).color(theme.fg_primary))
+                            .fill(theme.bg_surface)
+                            .stroke(Stroke::new(1.0, theme.border))
+                            .corner_radius(CornerRadius::same(8)),
+                    )
+                    .clicked()
+            {
+                let n = cb.blobs.len() as f32;
+                let color = cb.blobs.last().map_or([120, 120, 255], |b| [b.color[2], b.color[0], b.color[1]]);
+                cb.blobs.push(BackdropBlob { color, x: (0.3 + n * 0.17) % 0.9, y: (0.7 - n * 0.13).abs(), size: 0.4 });
+                sel = cb.blobs.len() - 1;
+            }
+        });
+    });
+    card_divider(ui, theme);
+    if let Some(v) = settings_slider_row(
+        ui,
+        "Lava-lamp motion",
+        Some("0% keeps it still. Higher makes the glows drift and breathe slowly. It pauses while the window is in the background."),
+        cb.motion,
+        0.0..=1.0,
+        theme,
+    ) {
+        cb.motion = v;
+    }
+
+    ui.ctx().data_mut(|d| d.insert_temp(sel_key, sel));
+    if cb != before {
+        manager.update_settings(|s| s.custom_backdrop = cb);
+    }
+}
+
 fn settings_card(
     ui: &mut Ui,
     title: Option<&str>,
@@ -3604,7 +4011,8 @@ fn settings_card(
     add_contents: impl FnOnce(&mut Ui),
 ) {
     if let Some(t) = title {
-        ui.label(RichText::new(t).size(11.5).strong().color(theme.fg_muted));
+        let r = ui.label(RichText::new(t).size(11.5).strong().color(theme.fg_muted)).rect;
+        settings_focus_glow(ui, t, r, theme);
         ui.add_space(4.0);
     }
     let w = ui.available_width();
@@ -3686,6 +4094,10 @@ fn settings_row_layout<R>(
             ctrl_ui.spacing_mut().item_spacing.x = 0.0;
             control(&mut ctrl_ui)
         });
+    // A header-only row (no control) glows together with what its caller draws below it.
+    if control_w > 0.0 {
+        settings_focus_glow(ui, title, row.response.rect, theme);
+    }
     (row.response.rect, row.inner)
 }
 
@@ -3708,6 +4120,134 @@ fn stepper_seg_btn(ui: &mut Ui, label: &str, theme: &AppTheme) -> Response {
         },
     );
     resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// Four little window drawings, one per dock position, with the dock's spot
+/// lit in the accent colour. Returns the picked index.
+fn dock_layout_picker(
+    ui: &mut Ui,
+    modes: &[ams_core::DockMode],
+    current: usize,
+    theme: &AppTheme,
+) -> Option<usize> {
+    use ams_core::DockMode;
+    let gap = 8.0;
+    let n = modes.len() as f32;
+    let w = ((ui.available_width() - 4.0 - gap * (n - 1.0)) / n).clamp(70.0, 132.0);
+    let h = (w * 0.62).round();
+    let mut picked = None;
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.add_space(2.0);
+        ui.spacing_mut().item_spacing.x = gap;
+        for (i, &mode) in modes.iter().enumerate() {
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h + 20.0), Sense::click());
+            let active = i == current;
+            let hover = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12);
+            let on = ui.ctx().animate_bool_with_time(resp.id.with("on"), active, 0.16);
+            let p = ui.painter();
+            let win = Rect::from_min_size(rect.min, Vec2::new(w, h));
+            let edge = lerp_c(theme.border, theme.accent, on.max(hover * 0.5));
+            p.rect_filled(win, CornerRadius::same(8), theme.bg_rail);
+            p.rect_stroke(win, CornerRadius::same(8), Stroke::new(1.0 + on, edge), StrokeKind::Inside);
+
+            let ink = with_alpha_m(theme.fg_muted, 0.35);
+            let lit = theme.accent;
+            let inner = win.shrink(5.0);
+            let strip = 7.0;
+            let rail_w = if mode == DockMode::Rail { 9.0 } else { 0.0 };
+            let bottom = match mode {
+                DockMode::Floating => 5.0,
+                DockMode::Hidden => 4.0,
+                _ => 0.0,
+            };
+            // Tab strip: a few tab stubs.
+            let tabs = Rect::from_min_size(inner.min + Vec2::new(rail_w, 0.0), Vec2::new(inner.width() - rail_w, strip));
+            for k in 0..3 {
+                let r = Rect::from_min_size(tabs.min + Vec2::new(k as f32 * 15.0, 1.0), Vec2::new(12.0, strip - 2.0));
+                if r.right() < tabs.right() - 18.0 {
+                    p.rect_filled(r, CornerRadius::same(2), if k == 0 { with_alpha_m(theme.fg_muted, 0.6) } else { ink });
+                }
+            }
+            // Workspace: two panes.
+            let body = Rect::from_min_max(
+                Pos2::new(inner.left() + rail_w, tabs.bottom() + 3.0),
+                Pos2::new(inner.right(), inner.bottom() - bottom - if bottom > 0.0 { 2.0 } else { 0.0 }),
+            );
+            let mid = body.left() + body.width() * 0.58;
+            p.rect_filled(Rect::from_min_max(body.min, Pos2::new(mid - 1.5, body.bottom())), CornerRadius::same(3), with_alpha_m(theme.bg_surface, 1.0));
+            p.rect_filled(Rect::from_min_max(Pos2::new(mid + 1.5, body.top()), body.max), CornerRadius::same(3), with_alpha_m(theme.bg_surface, 1.0));
+            for (row, len) in [(0.0, 0.55), (1.0, 0.35), (2.0, 0.45)] {
+                let y = body.top() + 5.0 + row * 5.0;
+                if y < body.bottom() - 3.0 {
+                    let x0 = body.left() + 4.0;
+                    p.line_segment([Pos2::new(x0, y), Pos2::new(x0 + (mid - x0 - 6.0) * len, y)], Stroke::new(1.6, ink));
+                }
+            }
+            let dots = |p: &egui::Painter, c: Pos2, horizontal: bool, count: usize, step: f32, r: f32| {
+                for k in 0..count {
+                    let o = (k as f32 - (count as f32 - 1.0) * 0.5) * step;
+                    let at = if horizontal { c + Vec2::new(o, 0.0) } else { c + Vec2::new(0.0, o) };
+                    p.circle_filled(at, r, lit);
+                }
+            };
+            match mode {
+                DockMode::Floating => {
+                    let bar = Rect::from_min_max(Pos2::new(inner.left(), inner.bottom() - bottom), inner.max);
+                    p.rect_filled(bar, CornerRadius::same(2), ink);
+                    let pill = Rect::from_center_size(Pos2::new(body.center().x, body.bottom() - 6.0), Vec2::new(34.0, 9.0));
+                    p.rect_filled(pill, CornerRadius::same(5), theme.bg_panel);
+                    p.rect_stroke(pill, CornerRadius::same(5), Stroke::new(1.0, lit.gamma_multiply(0.8)), StrokeKind::Inside);
+                    dots(p, pill.center(), true, 4, 6.5, 1.6);
+                }
+                DockMode::Top => {
+                    dots(p, Pos2::new(tabs.right() - 9.0, tabs.center().y), true, 3, 5.0, 1.5);
+                }
+                DockMode::Rail => {
+                    let rail = Rect::from_min_size(inner.min, Vec2::new(rail_w - 2.0, inner.height()));
+                    p.rect_filled(rail, CornerRadius::same(2), with_alpha_m(theme.fg_muted, 0.18));
+                    dots(p, Pos2::new(rail.center().x, rail.top() + 14.0), false, 4, 6.0, 1.6);
+                }
+                DockMode::Hidden => {
+                    let bar = Rect::from_min_max(Pos2::new(inner.left(), inner.bottom() - bottom), inner.max);
+                    p.rect_filled(bar, CornerRadius::same(2), ink);
+                    let chip = Rect::from_center_size(body.center(), Vec2::new(32.0, 12.0));
+                    p.rect_filled(chip, CornerRadius::same(4), theme.bg_panel);
+                    p.rect_stroke(chip, CornerRadius::same(4), Stroke::new(1.0, lit.gamma_multiply(0.8)), StrokeKind::Inside);
+                    p.text(chip.center(), Align2::CENTER_CENTER, "Ctrl+K", FontId::proportional(7.5), theme.fg_primary);
+                }
+            }
+            let label = match mode {
+                DockMode::Floating => "Floating",
+                DockMode::Top => "Tab bar",
+                DockMode::Rail => "Left rail",
+                DockMode::Hidden => "Hidden",
+            };
+            p.text(
+                Pos2::new(rect.center().x, win.bottom() + 11.0),
+                Align2::CENTER_CENTER,
+                label,
+                FontId::proportional(11.5),
+                if active || hover > 0.5 { theme.fg_primary } else { theme.fg_muted },
+            );
+            if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() && !active {
+                picked = Some(i);
+            }
+        }
+    });
+    ui.add_space(4.0);
+    picked
+}
+
+fn lerp_c(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgba_unmultiplied(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()), l(a.a(), b.a()))
+}
+
+fn with_alpha_m(c: Color32, a: f32) -> Color32 {
+    let [r, g, b, _] = c.to_srgba_unmultiplied();
+    Color32::from_rgba_unmultiplied(r, g, b, (255.0 * a.clamp(0.0, 1.0)) as u8)
 }
 
 /// Row with a title and a segmented pill selector. Returns the picked index.
@@ -4499,6 +5039,20 @@ mod tests {
     }
 
     #[test]
+    fn settings_search_index_matches_the_settings_pages() {
+        let src = include_str!("modals.rs");
+        for (title, _, _) in SETTINGS_INDEX {
+            assert!(src.matches(&format!("\"{title}\"")).count() >= 2, "{title} is not on a settings page anymore");
+        }
+        for (_, to) in SETTINGS_ALIASES {
+            assert!(SETTINGS_INDEX.iter().any(|(t, _, _)| t == to), "alias points to unknown {to}");
+        }
+        assert_eq!(settings_search("dim")[0].0, "Dim panels without focus");
+        assert_eq!(settings_search("telemetry")[0].0, "Live server info");
+        assert!(settings_search("zzzz").is_empty());
+    }
+
+    #[test]
     fn palette_builds_required_actions_and_sorts_fuzzy_matches() {
         let manager = SessionManager::new(SessionStore::default(), AppSettings::default());
         let shells = vec![DetectedShell {
@@ -4559,6 +5113,8 @@ mod tests {
         assert!(filtered[1].label.to_lowercase().starts_with("split"));
         assert!(filtered.iter().any(|i| i.label == "Split right"));
         assert!(filtered.iter().any(|i| i.label == "Split down"));
+
+        assert!(!filtered.iter().any(|i| matches!(i.action, AppAction::SwitchIconPack(_))));
 
         let fuzzy = filter_palette_items(&items, "thppr");
         assert!(fuzzy.iter().any(|i| i.label == "Theme: Paper Light"));
@@ -4801,6 +5357,10 @@ fn workspace_preview(ui: &mut Ui, settings: &ams_core::AppSettings, theme: &AppT
         BackdropStyle::Nebula => (Color32::from_rgb(64, 78, 168), Color32::from_rgb(38, 30, 84)),
         BackdropStyle::Aurora => (Color32::from_rgb(20, 72, 78), Color32::from_rgb(14, 26, 48)),
         BackdropStyle::Ember => (Color32::from_rgb(92, 40, 26), Color32::from_rgb(30, 14, 18)),
+        BackdropStyle::Custom => {
+            let [r, g, b] = settings.custom_backdrop.base;
+            (Color32::from_rgb(r, g, b), Color32::from_rgb(r, g, b))
+        }
     };
     let tint = if settings.frosted_glass { settings.backdrop_opacity.clamp(0.2, 1.0) } else { 1.0 };
     let desk = Color32::from_rgb(70, 80, 96);
@@ -4840,6 +5400,13 @@ fn workspace_preview(ui: &mut Ui, settings: &ams_core::AppSettings, theme: &AppT
             mesh.add_triangle(0, 1 + i, 1 + (i + 1) % n);
         }
         p.add(egui::Shape::mesh(mesh));
+        if settings.backdrop_style == BackdropStyle::Custom {
+            let t = ui.input(|i| i.time);
+            crate::backdrop::paint_glows(&p.with_clip_rect(outer.shrink(3.0)), outer, &settings.custom_backdrop, t, tint);
+            if settings.custom_backdrop.motion > 0.001 {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+            }
+        }
     }
 
     // Tab strip

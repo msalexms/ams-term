@@ -495,18 +495,88 @@ pub enum BackdropStyle {
     Aurora,
     Ember,
     Solid,
+    /// Made by the user in Settings: their own colours, placed where they like,
+    /// optionally drifting slowly like a lava lamp.
+    Custom,
+}
+
+/// One coloured glow of a custom backdrop. Position and size are fractions of the window.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BackdropBlob {
+    pub color: [u8; 3],
+    pub x: f32,
+    pub y: f32,
+    pub size: f32,
+}
+
+/// A backdrop of the user's own: a base colour with up to five soft glows on it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomBackdrop {
+    pub base: [u8; 3],
+    pub blobs: Vec<BackdropBlob>,
+    /// 0 = still; up to 1 = the glows drift and breathe like a lava lamp.
+    pub motion: f32,
+}
+
+impl CustomBackdrop {
+    pub const MAX_BLOBS: usize = 5;
+
+    /// Ready-made starting points: name and backdrop.
+    pub fn presets() -> Vec<(&'static str, CustomBackdrop)> {
+        let b = |color: [u8; 3], x: f32, y: f32, size: f32| BackdropBlob { color, x, y, size };
+        vec![
+            ("Aurora", CustomBackdrop {
+                base: [8, 14, 24],
+                blobs: vec![b([40, 210, 160], 0.22, 0.30, 0.55), b([90, 110, 255], 0.75, 0.25, 0.50), b([150, 70, 220], 0.55, 0.85, 0.50)],
+                motion: 0.35,
+            }),
+            ("Sunset", CustomBackdrop {
+                base: [24, 10, 22],
+                blobs: vec![b([255, 120, 60], 0.20, 0.80, 0.55), b([235, 60, 120], 0.70, 0.65, 0.50), b([120, 60, 200], 0.60, 0.15, 0.50)],
+                motion: 0.3,
+            }),
+            ("Ocean", CustomBackdrop {
+                base: [4, 14, 28],
+                blobs: vec![b([20, 120, 220], 0.25, 0.25, 0.60), b([20, 200, 210], 0.80, 0.75, 0.50), b([60, 80, 200], 0.65, 0.20, 0.40)],
+                motion: 0.25,
+            }),
+            ("Lava", CustomBackdrop {
+                base: [20, 6, 6],
+                blobs: vec![
+                    b([255, 80, 20], 0.25, 0.70, 0.45),
+                    b([255, 170, 40], 0.65, 0.35, 0.40),
+                    b([220, 30, 60], 0.80, 0.80, 0.45),
+                    b([255, 110, 30], 0.40, 0.15, 0.35),
+                ],
+                motion: 0.75,
+            }),
+            ("Forest", CustomBackdrop {
+                base: [8, 18, 12],
+                blobs: vec![b([60, 180, 90], 0.25, 0.30, 0.55), b([180, 200, 70], 0.75, 0.70, 0.45), b([30, 120, 110], 0.60, 0.15, 0.45)],
+                motion: 0.2,
+            }),
+        ]
+    }
+}
+
+impl Default for CustomBackdrop {
+    fn default() -> Self {
+        Self::presets().swap_remove(0).1
+    }
 }
 
 /// Where the dock (panel toggles: Sessions, Files, Editor, Snippets…) lives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum DockMode {
-    /// Floating pill above a bottom status bar (the classic look).
-    #[default]
+    /// Floating pill above a bottom status bar (the showy look).
     Floating,
     /// Compact toggles inside the tab bar; no bottom bar.
     Top,
-    /// Vertical rail on the left edge; no bottom bar.
+    /// Vertical rail on the left edge; no bottom bar. The default: what a new
+    /// user expects, and it leaves the terminal its full height.
+    #[default]
     Rail,
     /// No dock; panels via shortcuts and the command palette.
     Hidden,
@@ -616,6 +686,8 @@ pub struct AppSettings {
     /// Built-in ambient canvas behind the floating islands (`midnight` / `nebula` / `aurora` / `ember` / `solid`).
     #[serde(default)]
     pub backdrop_style: BackdropStyle,
+    /// The user's own backdrop, used when `backdrop_style` is `Custom`.
+    pub custom_backdrop: CustomBackdrop,
     /// Opacity of the window backdrop against desktop windows behind it (0.2–1.0; 1.0 blocks desktop).
     #[serde(default = "default_backdrop_opacity")]
     pub backdrop_opacity: f32,
@@ -785,13 +857,14 @@ impl Default for AppSettings {
             sidebar_side: IslandSide::Left,
             ui_opacity: 1.0,
             backdrop_style: BackdropStyle::Midnight,
+            custom_backdrop: CustomBackdrop::default(),
             backdrop_opacity: default_backdrop_opacity(),
             panel_opacity: default_panel_opacity(),
             terminal_opacity: default_terminal_opacity(),
             frosted_glass: true,
             dock_opacity: 1.0,
             dock_pos: None,
-            dock_mode: DockMode::Floating,
+            dock_mode: DockMode::Rail,
             sftp_side: IslandSide::Right,
             files_outer: false,
             layout: Vec::new(),
@@ -1525,6 +1598,20 @@ mod sessions_file_tests {
         // A bare array is accepted too.
         let arr = serde_json::to_string(&[sample("g", "1.1.1.1")]).unwrap();
         assert_eq!(import_sessions_json(&arr).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn custom_backdrop_round_trips_and_defaults_for_old_settings() {
+        let mut s = AppSettings::default();
+        s.backdrop_style = BackdropStyle::Custom;
+        s.custom_backdrop = CustomBackdrop::presets().pop().unwrap().1;
+        let json = serde_json::to_string(&s).unwrap();
+        let back: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.backdrop_style, BackdropStyle::Custom);
+        assert_eq!(back.custom_backdrop, s.custom_backdrop);
+        let old: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.custom_backdrop, CustomBackdrop::default());
+        assert!(CustomBackdrop::presets().iter().all(|(_, p)| p.blobs.len() <= CustomBackdrop::MAX_BLOBS));
     }
 
     #[test]
