@@ -300,6 +300,92 @@ impl SavedSession {
     }
 }
 
+/// Reads a config file written by another version of the app without throwing the user's
+/// choices away. A strict parse is tried first; if a field doesn't fit (a value this version
+/// doesn't know, a changed type), every readable key is kept on top of `base`, list entries one by
+/// one and tables key by key, and only what can't be read falls back. Returns the value and
+/// whether anything was dropped. `None` when the text isn't TOML at all.
+pub fn parse_lenient<T: Serialize + serde::de::DeserializeOwned>(text: &str, base: T) -> Option<(T, bool)> {
+    if let Ok(v) = toml::from_str::<T>(text) {
+        return Some((v, false));
+    }
+    let user: toml::Table = toml::from_str(text).ok()?;
+    let mut merged: toml::Table = toml::from_str(&toml::to_string(&base).ok()?).ok()?;
+    let fits = |t: &toml::Table| toml::Value::Table(t.clone()).try_into::<T>().is_ok();
+    for (key, value) in user {
+        let mut cand = merged.clone();
+        cand.insert(key.clone(), value.clone());
+        if fits(&cand) {
+            merged = cand;
+            continue;
+        }
+        match value {
+            toml::Value::Array(items) => {
+                let mut kept: Vec<toml::Value> = Vec::new();
+                for item in items {
+                    let mut cand = merged.clone();
+                    let mut trial = kept.clone();
+                    trial.push(item);
+                    cand.insert(key.clone(), toml::Value::Array(trial.clone()));
+                    if fits(&cand) {
+                        kept = trial;
+                    }
+                }
+                let mut cand = merged.clone();
+                cand.insert(key, toml::Value::Array(kept));
+                if fits(&cand) {
+                    merged = cand;
+                }
+            }
+            toml::Value::Table(sub) => {
+                for (k, v) in sub {
+                    let mut cand = merged.clone();
+                    let mut inner = match cand.get(&key) {
+                        Some(toml::Value::Table(t)) => t.clone(),
+                        _ => toml::Table::new(),
+                    };
+                    inner.insert(k, v);
+                    cand.insert(key.clone(), toml::Value::Table(inner));
+                    if fits(&cand) {
+                        merged = cand;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    toml::Value::Table(merged).try_into::<T>().ok().map(|v| (v, true))
+}
+
+/// Keeps a copy of a config file this version couldn't fully read (`settings.toml` →
+/// `settings.unreadable-<time>.toml`) before anything is saved over it.
+pub fn preserve_unreadable(path: &Path) {
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("config");
+    let stamp = Utc::now().format("%Y%m%d-%H%M%S");
+    let copy = path.with_file_name(format!("{stem}.unreadable-{stamp}.toml"));
+    let _ = std::fs::copy(path, copy);
+}
+
+/// Loads a config file, keeping what it can (see [`parse_lenient`]).
+pub fn load_lenient<T: Serialize + serde::de::DeserializeOwned>(path: &Path, base: impl Fn() -> T) -> T {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return base();
+    };
+    match parse_lenient(&text, base()) {
+        Some((v, false)) => v,
+        Some((v, true)) => {
+            eprintln!("{}: kept the readable parts; a copy of the original was saved", path.display());
+            preserve_unreadable(path);
+            v
+        }
+        None => {
+            eprintln!("{} is not valid TOML; starting from defaults (original kept)", path.display());
+            preserve_unreadable(path);
+            base()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SessionStore {
     #[serde(default)]
@@ -311,7 +397,10 @@ impl SessionStore {
         let Some(path) = sessions_file_path() else {
             return Self::default();
         };
-        Self::load_from_path(&path).unwrap_or_default()
+        if !path.exists() {
+            return Self::default();
+        }
+        load_lenient(&path, Self::default)
     }
 
     pub fn save_default(&self) -> anyhow::Result<()> {
@@ -900,12 +989,7 @@ impl AppSettings {
         if !path.exists() {
             return Self::default();
         }
-        let parsed = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| toml::from_str::<Self>(&s).ok());
-        let Some(mut settings) = parsed else {
-            return Self::default();
-        };
+        let mut settings: Self = load_lenient(&path, Self::default);
         if settings.appearance_version == 0 {
             if settings.theme == ThemeName::MobaGraphite {
                 settings.theme = ThemeName::CupertinoDark;
@@ -1327,6 +1411,69 @@ impl CredentialVault {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_from_another_version_keep_what_fits() {
+        // A theme this version doesn't know must not cost the font, backdrop or opacity.
+        let text = r#"
+theme = "SomeFutureTheme"
+font_size = 17.0
+backdrop_opacity = 0.4
+frosted_glass = false
+"#;
+        let (s, lossy) = parse_lenient(text, AppSettings::default()).unwrap();
+        assert!(lossy);
+        assert_eq!(s.font_size, 17.0);
+        assert_eq!(s.backdrop_opacity, 0.4);
+        assert!(!s.frosted_glass);
+        assert_eq!(s.theme, AppSettings::default().theme);
+    }
+
+    #[test]
+    fn one_bad_saved_session_does_not_lose_the_others() {
+        let text = r#"
+[[sessions]]
+id = "a"
+name = "good"
+protocol = "ssh"
+host = "10.0.0.5"
+port = 22
+username = "dev"
+created_at = "2026-12-16T21:34:00Z"
+
+[[sessions]]
+id = "b"
+name = "bad"
+protocol = "carrier-pigeon"
+host = "x"
+port = 22
+username = "dev"
+created_at = "2026-12-16T21:34:00Z"
+"#;
+        let (store, lossy) = parse_lenient(text, SessionStore::default()).unwrap();
+        assert!(lossy);
+        assert_eq!(store.sessions.len(), 1);
+        assert_eq!(store.sessions[0].name, "good");
+    }
+
+    #[test]
+    fn readable_files_parse_strictly() {
+        let text = toml::to_string_pretty(&AppSettings::default()).unwrap();
+        let (_, lossy) = parse_lenient(&text, AppSettings::default()).unwrap();
+        assert!(!lossy);
+        assert!(parse_lenient::<AppSettings>("not = [toml", AppSettings::default()).is_none());
+    }
+
+    /// `AMS_CHECK_CONFIG=<config dir> cargo test -p ams-core current_config_reads_without_loss`
+    #[test]
+    fn current_config_reads_without_loss() {
+        let Ok(dir) = std::env::var("AMS_CHECK_CONFIG") else { return };
+        let dir = std::path::Path::new(&dir);
+        let st = std::fs::read_to_string(dir.join("settings.toml")).unwrap();
+        assert!(!parse_lenient(&st, AppSettings::default()).unwrap().1, "settings.toml");
+        let se = std::fs::read_to_string(dir.join("sessions.toml")).unwrap();
+        assert!(!parse_lenient(&se, SessionStore::default()).unwrap().1, "sessions.toml");
+    }
 
     #[test]
     fn workspace_round_trips_through_toml() {

@@ -222,7 +222,11 @@ impl SnippetStore {
         let Some(path) = snippets_file_path() else {
             return Self::default_seeded();
         };
-        Self::load_from_path(&path).unwrap_or_else(|_| Self::default_seeded())
+        if path.exists() {
+            crate::storage::load_lenient(&path, Self::default_seeded)
+        } else {
+            Self::default_seeded()
+        }
     }
 
     pub fn save_default(&self) -> anyhow::Result<()> {
