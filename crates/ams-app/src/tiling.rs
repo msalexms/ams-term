@@ -103,6 +103,23 @@ impl TileNode {
         }
     }
 
+    /// Every tile kind in the tree, in order.
+    pub fn leaves(&self) -> Vec<TileKind> {
+        let mut out = Vec::new();
+        self.collect_leaves(&mut out);
+        out
+    }
+
+    fn collect_leaves(&self, out: &mut Vec<TileKind>) {
+        match self {
+            Self::Leaf(k) => out.push(*k),
+            Self::Split { first, second, .. } => {
+                first.collect_leaves(out);
+                second.collect_leaves(out);
+            }
+        }
+    }
+
     pub fn terminal_pane_ids(&self) -> Vec<PaneId> {
         let mut out = Vec::new();
         self.collect_terminal_ids(&mut out);

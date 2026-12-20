@@ -444,6 +444,9 @@ struct TabWorkspace {
     panels: Option<TabPanels>,
     /// A tile shown alone over the whole workspace (Ctrl+Shift+M); the layout is kept.
     zoomed: Option<TileKind>,
+    /// The layout as it was when the editor was hidden (F6), so showing it again puts the
+    /// editors back where they were (stacked, side by side, sizes) instead of the default.
+    editor_layout: Option<TileNode>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -466,6 +469,7 @@ impl TabWorkspace {
             tiles_rect: None,
             panels: None,
             zoomed: None,
+            editor_layout: None,
         }
     }
 
@@ -695,12 +699,27 @@ impl TabWorkspace {
         }
 
         if show_editor && !self.tiles.contains(&TileKind::Editor) {
-            let r = default_split_ratio.clamp(0.25, 0.75);
-            if !self.tiles.split_terminal_group(SplitDir::Horizontal, TileKind::Editor, false, r) {
-                self.tiles
-                    .dock_at_root(SplitDir::Horizontal, TileKind::Editor, false, r);
+            // Put back the layout from when it was hidden, if nothing else changed since.
+            let is_editor = |k: &TileKind| matches!(k, TileKind::Editor | TileKind::EditorSide);
+            let saved = self.editor_layout.take().filter(|saved| {
+                let mut a: Vec<_> = saved.leaves().into_iter().filter(|k| !is_editor(k)).collect();
+                let mut b = self.tiles.leaves();
+                let key = |k: &TileKind| format!("{k:?}");
+                a.sort_by_key(key);
+                b.sort_by_key(key);
+                a == b
+            });
+            if let Some(saved) = saved {
+                self.tiles = saved;
+            } else {
+                let r = default_split_ratio.clamp(0.25, 0.75);
+                if !self.tiles.split_terminal_group(SplitDir::Horizontal, TileKind::Editor, false, r) {
+                    self.tiles
+                        .dock_at_root(SplitDir::Horizontal, TileKind::Editor, false, r);
+                }
             }
         } else if !show_editor && self.tiles.contains(&TileKind::Editor) {
+            self.editor_layout = Some(self.tiles.clone());
             let _ = self.tiles.remove_tile(&TileKind::Editor);
         }
 
@@ -10123,5 +10142,25 @@ invalid_line_without_number:abc:def
         assert_eq!(file_hits[0].line, None);
         let win_hits = parse_remote_search_output(files_out, "C:\\srv\\", RemoteSearchMode::Files);
         assert_eq!(win_hits[1].rel_path, "app\\site.conf");
+    }
+}
+
+#[cfg(test)]
+mod editor_layout_tests {
+    use super::*;
+
+    #[test]
+    fn hiding_and_showing_the_editor_keeps_its_layout() {
+        let mut tab = TabWorkspace::new(1, 0, None);
+        let w = [260.0, 300.0, 400.0];
+        tab.sync_panels(false, true, true, 2000.0, &w, 0.5);
+        // Second editor stacked under the first, as the user arranged it.
+        assert!(tab.tiles.split_tile(&TileKind::Editor, SplitDir::Vertical, TileKind::EditorSide, false, 0.5));
+        let before = format!("{:?}", tab.tiles);
+        tab.sync_panels(false, true, false, 2000.0, &w, 0.5);
+        let _ = tab.tiles.remove_tile(&TileKind::EditorSide);
+        assert!(!tab.tiles.contains(&TileKind::Editor));
+        tab.sync_panels(false, true, true, 2000.0, &w, 0.5);
+        assert_eq!(format!("{:?}", tab.tiles), before);
     }
 }
