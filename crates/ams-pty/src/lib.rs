@@ -14,6 +14,8 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
+mod wsl_files;
+
 const WSL_LIST_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Session spawner that opens local shells in a Windows ConPTY.
@@ -69,20 +71,33 @@ fn find_system_exe(name: &str) -> Option<PathBuf> {
     candidate.is_file().then_some(candidate)
 }
 
+/// Git Bash. `bash.exe` on the PATH is often Windows' WSL launcher (System32 or WindowsApps),
+/// which would open the default WSL distro instead, so Git's own install comes first.
 fn detect_bash_path() -> Option<PathBuf> {
-    if let Some(found) = find_in_path("bash.exe") {
-        return Some(found);
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    // `git.exe` lives in `<Git>\cmd` or `<Git>\bin`; bash is in `<Git>\bin`.
+    if let Some(git) = find_in_path("git.exe")
+        && let Some(root) = git.parent().and_then(Path::parent)
+    {
+        candidates.push(root.join("bin").join("bash.exe"));
     }
-    for candidate in [
-        r"C:\Program Files\Git\bin\bash.exe",
-        r"C:\Program Files (x86)\Git\bin\bash.exe",
-    ] {
-        let path = PathBuf::from(candidate);
-        if path.is_file() {
-            return Some(path);
+    for var in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+        if let Ok(dir) = std::env::var(var) {
+            candidates.push(Path::new(&dir).join("Git").join("bin").join("bash.exe"));
         }
     }
-    None
+    if let Ok(dir) = std::env::var("LOCALAPPDATA") {
+        candidates.push(Path::new(&dir).join("Programs").join("Git").join("bin").join("bash.exe"));
+    }
+    if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+        return Some(found);
+    }
+    find_in_path("bash.exe").filter(|p| !is_wsl_launcher(p))
+}
+
+fn is_wsl_launcher(path: &Path) -> bool {
+    let p = path.to_string_lossy().to_ascii_lowercase();
+    p.contains("\\system32\\") || p.contains("\\windowsapps\\") || p.contains("\\sysnative\\")
 }
 
 fn find_wsl_path() -> Option<PathBuf> {
@@ -285,10 +300,16 @@ pub struct PtyTransport {
     master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     session: Arc<SessionHandle>,
+    /// The distro's files, for the Files panel (WSL terminals only).
+    files: Option<Arc<dyn ams_core::SftpClient>>,
 }
 
 #[async_trait]
 impl SessionTransport for PtyTransport {
+    fn sftp(&self) -> Option<Arc<dyn ams_core::SftpClient>> {
+        self.files.clone()
+    }
+
     async fn write(&self, data: &[u8]) -> anyhow::Result<()> {
         if data.is_empty() {
             return Ok(());
@@ -754,17 +775,41 @@ pub async fn spawn_local_pty(
             anyhow::anyhow!("failed to spawn PTY reader thread: {err}")
         })?;
 
+    let files = match &session.shell_type {
+        ShellType::Wsl(distro) => {
+            let distro = distro.clone();
+            tokio::task::spawn_blocking(move || wsl_files::WslFiles::new(&distro))
+                .await
+                .ok()
+                .flatten()
+                .map(|f| Arc::new(f) as Arc<dyn ams_core::SftpClient>)
+        }
+        _ => None,
+    };
+
     Ok(Arc::new(PtyTransport {
         writer,
         master,
         child,
         session,
+        files,
     }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wsl_launchers_are_not_git_bash() {
+        assert!(is_wsl_launcher(Path::new(r"C:\Windows\System32\bash.exe")));
+        assert!(is_wsl_launcher(Path::new(r"C:\Users\u\AppData\Local\Microsoft\WindowsApps\bash.exe")));
+        assert!(!is_wsl_launcher(Path::new(r"D:\Tools\Git\bin\bash.exe")));
+        if let Some(found) = detect_bash_path() {
+            assert!(!is_wsl_launcher(&found), "{found:?}");
+            println!("git bash: {found:?}");
+        }
+    }
     use ams_core::{AppSettings, SessionManager, SessionStore};
 
     #[test]

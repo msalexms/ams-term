@@ -5620,9 +5620,7 @@ impl AmsTermApp {
             } else {
                 self.active_session_id()
                     .and_then(|sid| self.manager.get_session(&sid))
-                    .filter(|s| {
-                        matches!(s.kind, ams_core::SessionKind::Ssh { .. }) && s.sftp().is_some()
-                    })
+                    .filter(|s| s.sftp().is_some())
             };
             let dir = ssh_target.as_ref().and_then(|s| {
                 let sftp = &self.sidebar.sftp;

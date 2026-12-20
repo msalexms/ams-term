@@ -1661,7 +1661,7 @@ fn render_sftp_tab(
     actions: &mut Vec<AppAction>,
 ) {
     let Some(sid) = active_session_id else {
-        files_empty_state(ui, atlas, theme, "No session open", "Files shows the folders of the server in the focused SSH tab.", actions);
+        files_empty_state(ui, atlas, theme, "No session open", "Files shows the folders of the focused SSH or WSL tab.", actions);
         return;
     };
 
@@ -1669,11 +1669,12 @@ fn render_sftp_tab(
         return;
     };
 
-    if !matches!(session.kind, SessionKind::Ssh { .. }) || session.sftp().is_none() {
+    // SSH sessions and local WSL terminals both bring their files.
+    if session.sftp().is_none() {
         let (title, sub) = if matches!(session.kind, SessionKind::Ssh { .. }) {
             ("Connecting to the server\u{2026}", "Its folders appear here as soon as the connection is ready.")
         } else {
-            ("This is a local terminal", "Focus a tab connected by SSH to browse that server's files.")
+            ("This is a local terminal", "Focus an SSH or WSL tab to browse its files.")
         };
         files_empty_state(ui, atlas, theme, title, sub, actions);
         return;
@@ -1820,7 +1821,10 @@ fn render_sftp_tab(
     // Toolbar: history and navigation, bookmarks, New, upload, filter, view options.
     let host_key = match &session.kind {
         SessionKind::Ssh { host, port, username, .. } => format!("{username}@{host}:{port}"),
-        _ => String::new(),
+        _ => match &session.shell_type {
+            ams_core::ShellType::Wsl(distro) => format!("wsl:{distro}"),
+            _ => String::new(),
+        },
     };
     ui.add_space(2.0);
     ui.horizontal(|ui| {
