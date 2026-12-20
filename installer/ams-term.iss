@@ -1,7 +1,7 @@
 ; Inno Setup 6 installer script for ams-term
 
 #define MyAppName "ams-term"
-#define MyAppVersion "0.6.2"
+#define MyAppVersion "0.6.3"
 #define MyAppPublisher "AmsTech"
 #define MyAppExeName "ams-term.exe"
 #define MyMcpExeName "ams-term-mcp.exe"
@@ -110,6 +110,21 @@ begin
     Delete(Paths, Length(Paths), 1);
 
   RegWriteStringValue(EnvRootKey, EnvSubKey, 'Path', Paths);
+end;
+
+{ Updating: ask a running ams-term to close the normal way (like its close button), so it
+  saves its settings and open tabs before its files are replaced. Settings, sessions and
+  snippets live in %APPDATA%\amstech\ams-term and are never touched by setup or uninstall. }
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Code: Integer;
+begin
+  Result := '';
+  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' +
+    'Get-Process ams-term -ErrorAction SilentlyContinue | ForEach-Object { ' +
+    '[void]$_.CloseMainWindow(); [void]$_.WaitForExit(10000) }"',
+    '', SW_HIDE, ewWaitUntilTerminated, Code);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

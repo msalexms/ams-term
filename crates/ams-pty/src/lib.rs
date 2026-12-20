@@ -874,7 +874,7 @@ mod tests {
         };
         let (program, args) = resolve_command(&req);
         assert_eq!(program, "wsl.exe");
-        assert_eq!(args, vec!["-d".to_string(), "ubuntu".to_string()]);
+        assert_eq!(args, vec!["-d".to_string(), "Ubuntu".to_string()]);
     }
 
     #[tokio::test]

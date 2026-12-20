@@ -781,6 +781,8 @@ pub struct AmsTermApp {
     /// Saved session a single click just dialled, so the second click of a double-click
     /// doesn't open a duplicate connection.
     last_saved_launch: Option<(String, Instant)>,
+    /// Next periodic workspace save (see `autosave_workspace`); starts late to let tabs restore.
+    workspace_autosave_at: Instant,
     multi_exec: bool,
     /// Tiles glide to their new place when the layout changes shape.
     tile_anim: TileAnim,
@@ -917,6 +919,7 @@ impl AmsTermApp {
             editor_split_ratio: 0.5,
             editor_focus: true,
             last_saved_launch: None,
+            workspace_autosave_at: Instant::now() + Duration::from_secs(8),
             multi_exec: false,
             broadcast_skip: HashSet::new(),
             tile_anim: TileAnim::default(),
@@ -1035,7 +1038,8 @@ impl AmsTermApp {
             let focus = i == settings.workspace_active.min(settings.workspace.len().saturating_sub(1));
             match entry {
                 WorkspaceEntry::Local { shell } => {
-                    self.spawn_local_into(shell, None, None, focus);
+                    let shell = self.saved_shell_hint(shell);
+                    self.spawn_local_into(&shell, None, None, focus);
                     any = true;
                 }
                 WorkspaceEntry::Ssh { saved_id } => {
@@ -1058,19 +1062,30 @@ impl AmsTermApp {
         any
     }
 
+    /// A saved local shell, as a hint `spawn_local_into` understands. Versions up to 0.6.2 saved a
+    /// WSL terminal as the bare distro name (`Ubuntu-24.04`), which reopened as PowerShell.
+    fn saved_shell_hint(&self, saved: &str) -> String {
+        let s = saved.trim();
+        let known = ["cmd", "pwsh", "bash", "powershell", "wsl"];
+        if known.iter().any(|k| s.eq_ignore_ascii_case(k)) || s.to_ascii_lowercase().starts_with("wsl:") {
+            return s.to_string();
+        }
+        match self.shells.iter().find_map(|d| match &d.shell_type {
+            ShellType::Wsl(name) if name.eq_ignore_ascii_case(s) => Some(name.clone()),
+            _ => None,
+        }) {
+            Some(name) => format!("wsl:{name}"),
+            None => s.to_string(),
+        }
+    }
+
     /// What to reopen for a live session, if it can be reopened at all.
     fn workspace_entry_for(&self, sid: &SessionId) -> Option<ams_core::WorkspaceEntry> {
         use ams_core::WorkspaceEntry;
         let sess = self.manager.get_session(sid)?;
         Some(match &sess.kind {
             ams_core::SessionKind::Local { shell, .. } => WorkspaceEntry::Local {
-                shell: match shell {
-                    ShellType::Cmd => "cmd".to_string(),
-                    ShellType::Pwsh => "pwsh".to_string(),
-                    ShellType::Bash => "bash".to_string(),
-                    ShellType::Wsl(d) => d.clone(),
-                    _ => "powershell".to_string(),
-                },
+                shell: shell.hint(),
             },
             ams_core::SessionKind::Ssh { saved_id: Some(id), .. } => WorkspaceEntry::Ssh { saved_id: id.clone() },
             _ => return None,
@@ -1171,7 +1186,10 @@ impl AmsTermApp {
             let Some(pid) = pid else { continue };
             let target = Some((tab_id, pid));
             match entry {
-                WorkspaceEntry::Local { shell } => self.spawn_local_into(shell, None, target, focus && pid == first_pid),
+                WorkspaceEntry::Local { shell } => {
+                    let shell = self.saved_shell_hint(shell);
+                    self.spawn_local_into(&shell, None, target, focus && pid == first_pid)
+                }
                 WorkspaceEntry::Ssh { saved_id } => self.launch_saved(saved_id, target),
             }
         }
@@ -1190,13 +1208,7 @@ impl AmsTermApp {
                 let Some(sess) = self.manager.get_session(&sid) else { continue };
                 let entry = match &sess.kind {
                     ams_core::SessionKind::Local { shell, .. } => WorkspaceEntry::Local {
-                        shell: match shell {
-                            ShellType::Cmd => "cmd".to_string(),
-                            ShellType::Pwsh => "pwsh".to_string(),
-                            ShellType::Bash => "bash".to_string(),
-                            ShellType::Wsl(d) => d.clone(),
-                            _ => "powershell".to_string(),
-                        },
+                        shell: shell.hint(),
                     },
                     ams_core::SessionKind::Ssh { saved_id: Some(id), .. } => {
                         WorkspaceEntry::Ssh { saved_id: id.clone() }
@@ -1226,6 +1238,15 @@ impl AmsTermApp {
                 tabs.push(t);
             }
         }
+        let cur = self.manager.settings();
+        if cur.workspace == entries
+            && cur.workspace_active == active
+            && cur.workspace_files == files
+            && cur.workspace_tabs == tabs
+            && cur.workspace_tab_active == tab_active
+        {
+            return;
+        }
         self.manager.update_settings(|s| {
             s.workspace = entries;
             s.workspace_active = active;
@@ -1233,6 +1254,20 @@ impl AmsTermApp {
             s.workspace_tabs = tabs;
             s.workspace_tab_active = tab_active;
         });
+    }
+
+    /// Saves the open tabs a couple of seconds after they change, not only on a clean exit, so an
+    /// update, a shutdown or a crash still reopens them. Waits while tabs are being restored or
+    /// terminals are starting, so a half-open workspace never replaces the saved one.
+    fn autosave_workspace(&mut self) {
+        if self.workspace_autosave_at.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.workspace_autosave_at = Instant::now();
+        let starting = self.tabs.iter().any(|t| t.pane_sessions.values().any(|s| s.is_none()));
+        if !starting {
+            self.save_workspace();
+        }
     }
 
     /// Marks the visible tab as seen and returns ids of other tabs that printed something since.
@@ -1390,14 +1425,8 @@ impl AmsTermApp {
         let Some(sess) = self.manager.get_session(sid) else { return false };
         match &sess.kind {
             ams_core::SessionKind::Local { shell, .. } => {
-                let hint = match shell {
-                    ShellType::Cmd => "cmd",
-                    ShellType::Pwsh => "pwsh",
-                    ShellType::Bash => "bash",
-                    ShellType::Wsl(d) => d.as_str(),
-                    _ => "powershell",
-                };
-                self.spawn_local_into(hint, None, target_pane, true);
+                let hint = shell.hint();
+                self.spawn_local_into(&hint, None, target_pane, true);
             }
             ams_core::SessionKind::Ssh { host, port, username, saved_id } => {
                 let req = OpenSshRequest {
@@ -4618,14 +4647,8 @@ impl AmsTermApp {
                             }
                             ams_core::SessionKind::Local { shell, .. } => {
                                 self.reconnecting.insert(old_sid.clone());
-                                let hint = match shell {
-                                    ShellType::Cmd => "cmd",
-                                    ShellType::Pwsh => "pwsh",
-                                    ShellType::Bash => "bash",
-                                    ShellType::Wsl(d) => d.as_str(),
-                                    _ => "powershell",
-                                };
-                                self.spawn_local_inner(hint, None, target, true, Some(old_sid));
+                                let hint = shell.hint();
+                                self.spawn_local_inner(&hint, None, target, true, Some(old_sid));
                             }
                         }
                     }
@@ -5602,6 +5625,7 @@ impl AmsTermApp {
             self.toast = None;
         }
 
+        self.autosave_workspace();
         let mut actions = Vec::new();
         self.handle_global_shortcuts(&ctx, &mut actions);
 

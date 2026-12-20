@@ -28,11 +28,11 @@ impl GuideState {
 
 /// Highlights of the current version, shown once after an update.
 pub const WHATS_NEW: &[(&str, &str)] = &[
-    ("Remote files, much more complete", "Select several files (Ctrl/Shift-click or drag a box), right-click for actions, drag to move, cut/copy/paste, sort, hidden files, bookmarks, back/forward, permissions, properties and 'open with default app' (saved changes upload back)."),
-    ("Folders", "Download, upload, copy, move and delete whole folders."),
-    ("Editor for logs", "Reopens files where you left them, reloads when a file changes, jumps to the next ERROR / WARN, goes to a time (e.g. 06:55) and can filter the whole file into a tab."),
-    ("Terminal", "Ctrl+click a path in the output to open it, a notice when a long command finishes in the background, automatic reconnect, and recording a session to a file (right-click)."),
-    ("Sessions", "Colour labels (e.g. red for production), 'Move to folder', a trusted-servers list, automatic daily backups and update checks (Settings → About)."),
+    ("New look", "The tab bar is now the window's title bar, with its own minimize, maximize and close buttons. New 3D icon. The home button sits where the logo was."),
+    ("WSL files", "A WSL tab shows its distro's files in the Files panel (F8): browse, open, edit, upload and download, with no SSH server needed."),
+    ("Your settings are kept", "Appearance, backdrop, sessions, snippets and open tabs survive updates. Tabs are saved as you go, and a settings file from another version keeps everything it can."),
+    ("Editor", "F6 hides and shows the editor without losing your place in the file. A followed log no longer takes the keyboard from the terminal you are typing in."),
+    ("Fixes", "Git Bash opens Git's bash. Splitting an SSH or WSL terminal opens another one on the same host or distro. Double-clicking a saved session connects once. Ctrl+K lists tabs by their real name."),
 ];
 
 struct Page {

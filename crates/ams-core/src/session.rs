@@ -43,6 +43,19 @@ impl ShellType {
         }
     }
 
+    /// The hint that [`Self::from_shell_hint`] turns back into this shell (for saving and
+    /// reopening a terminal of the same kind).
+    pub fn hint(&self) -> String {
+        match self {
+            Self::Cmd => "cmd".to_string(),
+            Self::Pwsh => "pwsh".to_string(),
+            Self::Bash => "bash".to_string(),
+            Self::Wsl(d) if d.is_empty() || d.eq_ignore_ascii_case("default") => "wsl".to_string(),
+            Self::Wsl(d) => format!("wsl:{d}"),
+            Self::PowerShell | Self::PosixSsh => "powershell".to_string(),
+        }
+    }
+
     pub fn from_shell_hint(hint: Option<&str>) -> Self {
         let Some(h) = hint else {
             return Self::PowerShell;
@@ -54,8 +67,9 @@ impl ShellType {
             Self::Pwsh
         } else if lower == "bash" || lower.contains("git") {
             Self::Bash
-        } else if let Some(rest) = lower.strip_prefix("wsl:") {
-            Self::Wsl(rest.trim().to_string())
+        } else if lower.starts_with("wsl:") {
+            // Keep the distro name as written (`Ubuntu-24.04`, not `ubuntu-24.04`).
+            Self::Wsl(h.trim()[4..].trim().to_string())
         } else if lower == "wsl" {
             Self::Wsl("default".to_string())
         } else {
@@ -1501,6 +1515,13 @@ pub fn strip_ansi_clean(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_hints_round_trip() {
+        for sh in [ShellType::Cmd, ShellType::Pwsh, ShellType::Bash, ShellType::PowerShell, ShellType::Wsl("Ubuntu-24.04".into())] {
+            assert_eq!(ShellType::from_shell_hint(Some(&sh.hint())), sh);
+        }
+    }
 
     #[test]
     fn encodes_special_keys_and_ctrl_combos() {
