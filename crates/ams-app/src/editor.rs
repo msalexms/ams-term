@@ -194,6 +194,8 @@ pub struct EditorDoc {
     pub pending_scroll_y: Option<f32>,
     /// Scroll offset seen last frame, remembered when the file is closed.
     pub last_scroll_y: f32,
+    /// Frame this document was last drawn, to notice it coming back on screen (F6, tab switch).
+    last_drawn_frame: u64,
     /// Miniature of the loaded text for the big map: (content hash, rows, per-row width/flag).
     mini: Option<(u64, usize, Vec<(f32, u8)>)>,
     /// Quick Look image preview payload (when non-`None`, renders image viewer instead of text).
@@ -871,6 +873,7 @@ impl EditorState {
             want_focus: true,
             pending_scroll_y: None,
             last_scroll_y: 0.0,
+            last_drawn_frame: 0,
             mini: None,
             image: None,
             csv_table_mode: false,
@@ -952,6 +955,7 @@ impl EditorState {
             want_focus: false,
             pending_scroll_y: None,
             last_scroll_y: 0.0,
+            last_drawn_frame: 0,
             mini: None,
             image: Some(ImagePreview {
                 texture: None,
@@ -3133,8 +3137,18 @@ pub fn render_editor(
             let mut scroll = egui::ScrollArea::vertical()
                 .id_salt(("ams_editor_scroll", doc.id))
                 .auto_shrink([false, false]);
+            // Back on screen after being hidden: its content isn't measured yet on this frame, so
+            // the old offset would be clamped to the top. Put it back now and again next frame, and
+            // hold any jump to the cursor until the content has a size.
+            let frame = ctx.cumulative_frame_nr();
+            let returning = doc.last_drawn_frame + 1 < frame;
+            doc.last_drawn_frame = frame;
             if let Some(y) = doc.pending_scroll_y.take() {
                 scroll = scroll.vertical_scroll_offset(y);
+            } else if returning {
+                scroll = scroll.vertical_scroll_offset(doc.last_scroll_y);
+                doc.pending_scroll_y = Some(doc.last_scroll_y);
+                ctx.request_repaint();
             }
             let scroll_out = scroll.show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -3327,7 +3341,7 @@ pub fn render_editor(
                         }
                     }
 
-                    if doc.scroll_to_sel {
+                    if doc.scroll_to_sel && !returning {
                         doc.scroll_to_sel = false;
                         if let Some(range) = out.cursor_range {
                             let r = galley.pos_from_cursor(range.primary).translate(galley_pos.to_vec2());
@@ -3336,7 +3350,12 @@ pub fn render_editor(
                     }
                 });
             });
-            doc.last_scroll_y = scroll_out.state.clamped_offset().y;
+            if !returning {
+                doc.last_scroll_y = scroll_out.state.clamped_offset().y;
+            } else if doc.scroll_to_sel {
+                // The pending jump to the cursor (e.g. a followed log that grew) wins next frame.
+                doc.pending_scroll_y = None;
+            }
             // Big files: keep scrolling past the edge of the window to load the next/previous one.
             if let Some(total) = doc.tail_of {
                 let off = scroll_out.state.clamped_offset().y;

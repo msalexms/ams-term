@@ -7199,6 +7199,59 @@ impl AmsTermApp {
                     }
                     let settings_snapshot = self.manager.settings();
                     let keys = !modal_open && !self.command_palette.open;
+                    // Sessions (left) and Files (right) stay beside the full-width editor, so
+                    // F8 / the dock buttons work here as they do with the terminals.
+                    let mut tiles_rect = tiles_rect;
+                    let gap = crate::columns::gap();
+                    let max_side = (tiles_rect.width() * 0.3).max(200.0);
+                    let active_sid = self.active_session_id();
+                    let mut side_islands: Vec<(bool, Rect)> = Vec::new();
+                    if self.sidebar_visible && tiles_rect.width() > 700.0 {
+                        let w = self.island_w[0].clamp(200.0, max_side);
+                        side_islands.push((true, Rect::from_min_size(tiles_rect.min, Vec2::new(w, tiles_rect.height()))));
+                        tiles_rect.min.x += w + gap;
+                    }
+                    if self.sftp_visible && tiles_rect.width() > 600.0 {
+                        let w = self.island_w[1].clamp(220.0, max_side);
+                        side_islands.push((false, Rect::from_min_max(Pos2::new(tiles_rect.right() - w, tiles_rect.top()), tiles_rect.max)));
+                        tiles_rect.max.x -= w + gap;
+                    }
+                    for (sessions, rect) in side_islands {
+                        if ui.input(|i| i.pointer.primary_pressed() && i.pointer.interact_pos().is_some_and(|p| rect.contains(p))) {
+                            self.editor_focus = false;
+                        }
+                        let frame = island_frame(&theme);
+                        let m = frame.total_margin().sum();
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                            frame.show(ui, |ui| {
+                                ui.set_width((rect.width() - m.x).max(0.0));
+                                ui.set_height((rect.height() - m.y).max(0.0));
+                                if sessions {
+                                    render_sidebar_drawer(
+                                        ui,
+                                        &self.atlas,
+                                        &mut self.sidebar,
+                                        &self.manager,
+                                        &self.shells,
+                                        active_sid.as_deref(),
+                                        self.agent_port,
+                                        &theme,
+                                        &mut actions,
+                                    );
+                                } else {
+                                    render_sftp_island(
+                                        ui,
+                                        &self.atlas,
+                                        &mut self.sidebar,
+                                        &self.manager,
+                                        active_sid.as_deref(),
+                                        &theme,
+                                        &mut actions,
+                                    );
+                                }
+                            });
+                        });
+                    }
                     // Full width: with a side editor open, both groups share the width.
                     let mut groups = vec![(0u8, tiles_rect)];
                     if self.editor.has_side() {
