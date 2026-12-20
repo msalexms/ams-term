@@ -36,7 +36,7 @@ try {
     & $Iscc (Join-Path $Root "installer\ams-term.iss")
     if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
 
-    $OutExe = Join-Path $DistDir "ams-term-setup-0.5.12-x64.exe"
+    $OutExe = Join-Path $DistDir "ams-term-setup-0.6.0-x64.exe"
     if (Test-Path $OutExe) {
         $SizeMB = [math]::Round((Get-Item $OutExe).Length / 1MB, 2)
         Write-Host "==> Built installer: $OutExe ($SizeMB MB)"
