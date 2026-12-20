@@ -414,6 +414,10 @@ impl PixelIconAtlas {
     /// Paints an icon in `tint`. Crisp vector packs take the colour as is; pixel-art packs keep
     /// their own palette but are washed with a hint of it so categories still read apart.
     pub fn paint_tinted(&self, painter: &egui::Painter, icon: PixelIcon, rect: Rect, tint: Color32) {
+        if icon == PixelIcon::Logo {
+            crate::signal_icons::draw_app_logo(painter, rect);
+            return;
+        }
         if is_vector_pack(self.active_pack) {
             draw_vector_icon(self.active_pack, painter, icon, rect, tint);
         } else {
@@ -425,6 +429,10 @@ impl PixelIconAtlas {
     /// Paints an icon in an explicit semantic color when the active pack supports
     /// tinting (Cupertino SF). Legacy pixel-art packs keep their original palette.
     pub fn paint_colored(&self, painter: &egui::Painter, icon: PixelIcon, rect: Rect, color: Color32) {
+        if icon == PixelIcon::Logo {
+            crate::signal_icons::draw_app_logo(painter, rect);
+            return;
+        }
         if is_vector_pack(self.active_pack) {
             draw_vector_icon(self.active_pack, painter, icon, rect, color);
         } else {
@@ -440,11 +448,12 @@ impl PixelIconAtlas {
         icon: PixelIcon,
         rect: Rect,
     ) {
+        if icon == PixelIcon::Logo {
+            crate::signal_icons::draw_app_logo(painter, rect);
+            return;
+        }
         if pack == IconPack::Signal {
-            let tint = match icon {
-                PixelIcon::Logo => Color32::from_rgb(0xFF, 0x6B, 0x2C),
-                _ => Color32::from_rgb(0xDD, 0xDE, 0xE2),
-            };
+            let tint = Color32::from_rgb(0xDD, 0xDE, 0xE2);
             draw_signal_icon(painter, icon, rect, tint);
             return;
         }
@@ -487,6 +496,10 @@ impl PixelIconAtlas {
     /// Uses the `16x16` sprite sheet when painted at `<= 18px` and the `32x32`
     /// sprite sheet for ribbon and larger sizes.
     pub fn paint(&self, painter: &egui::Painter, icon: PixelIcon, rect: Rect, tint: Color32) {
+        if icon == PixelIcon::Logo {
+            crate::signal_icons::draw_app_logo(painter, rect);
+            return;
+        }
         if is_vector_pack(self.active_pack) {
             let color = if tint == Color32::WHITE {
                 self.vector_tint
@@ -861,27 +874,7 @@ fn draw_cupertino_icon(painter: &egui::Painter, icon: PixelIcon, rect: Rect, tin
     };
 
     match icon {
-        PixelIcon::Logo => {
-            fill_rrect(1.5, 1.5, 21.0, 21.0, 6.0, Color32::from_rgb(0x18, 0x7A, 0xF2));
-            let rr = Rect::from_min_max(p(1.5, 1.5), p(22.5, 22.5));
-            painter.rect_stroke(
-                rr,
-                CornerRadius::same(radius_px(6.0)),
-                Stroke::new(1.0, Color32::from_white_alpha(60)),
-                StrokeKind::Inside,
-            );
-            // Subtle top gloss
-            let gloss = Rect::from_min_max(p(3.2, 2.4), p(20.8, 10.5));
-            painter.rect_filled(
-                gloss,
-                CornerRadius::same(radius_px(4.0)),
-                Color32::from_white_alpha(18),
-            );
-            let st = Stroke::new((s * 0.09).clamp(1.5, 2.4), Color32::WHITE);
-            painter.line_segment([p(6.8, 8.6), p(10.8, 12.0)], st);
-            painter.line_segment([p(10.8, 12.0), p(6.8, 15.4)], st);
-            painter.line_segment([p(13.2, 15.6), p(17.2, 15.6)], st);
-        }
+        PixelIcon::Logo => crate::signal_icons::draw_app_logo(painter, rect),
         PixelIcon::ShellPowerShell => {
             fill_rrect(2.0, 2.5, 20.0, 19.0, 5.0, Color32::from_rgb(0x1F, 0x6F, 0xE5));
             prompt_glyph(Color32::WHITE);

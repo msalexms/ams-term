@@ -71,6 +71,10 @@ pub fn set_frosted_backdrop(on: bool, is_dark: bool) -> bool {
             4,
         );
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        // The window is frameless (custom title bar); ask Windows 11 for its rounded corners
+        // anyway (DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2).
+        let round: i32 = 2;
+        let _ = DwmSetWindowAttribute(hwnd, 33, &round as *const i32 as *const _, 4);
         let hr = DwmSetWindowAttribute(
             hwnd,
             DWMWA_SYSTEMBACKDROP_TYPE as u32,

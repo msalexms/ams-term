@@ -778,6 +778,9 @@ pub struct AmsTermApp {
     editor_split_ratio: f32,
     /// In split view: keyboard input goes to the editor (true) or the terminal (false).
     editor_focus: bool,
+    /// Saved session a single click just dialled, so the second click of a double-click
+    /// doesn't open a duplicate connection.
+    last_saved_launch: Option<(String, Instant)>,
     multi_exec: bool,
     /// Tiles glide to their new place when the layout changes shape.
     tile_anim: TileAnim,
@@ -913,6 +916,7 @@ impl AmsTermApp {
             editor_split: true,
             editor_split_ratio: 0.5,
             editor_focus: true,
+            last_saved_launch: None,
             multi_exec: false,
             broadcast_skip: HashSet::new(),
             tile_anim: TileAnim::default(),
@@ -1378,6 +1382,45 @@ impl AmsTermApp {
                 c.request_repaint();
             }
         });
+    }
+
+    /// Opens a new terminal of the same kind as session `sid` (same shell, or same SSH host
+    /// and profile), in `target_pane` or in a new tab. Returns false if `sid` is unknown.
+    fn open_session_like(&self, sid: &SessionId, target_pane: Option<(u64, PaneId)>) -> bool {
+        let Some(sess) = self.manager.get_session(sid) else { return false };
+        match &sess.kind {
+            ams_core::SessionKind::Local { shell, .. } => {
+                let hint = match shell {
+                    ShellType::Cmd => "cmd",
+                    ShellType::Pwsh => "pwsh",
+                    ShellType::Bash => "bash",
+                    ShellType::Wsl(d) => d.as_str(),
+                    _ => "powershell",
+                };
+                self.spawn_local_into(hint, None, target_pane, true);
+            }
+            ams_core::SessionKind::Ssh { host, port, username, saved_id } => {
+                let req = OpenSshRequest {
+                    saved_id: saved_id.clone(),
+                    host: Some(host.clone()),
+                    port: Some(*port),
+                    username: Some(username.clone()),
+                    password: None,
+                    key_path: None,
+                    passphrase: None,
+                    auth_method: None,
+                    cols: None,
+                    rows: None,
+                    title: None,
+                    strict_host_key: None,
+                    jump_host: None,
+                    jump_resolved: None,
+                    agent_forwarding: false,
+                };
+                self.spawn_ssh_request(req, target_pane, true);
+            }
+        }
+        true
     }
 
     fn spawn_ssh_request(
@@ -3559,12 +3602,19 @@ impl AmsTermApp {
                         _ => {
                             self.launch_saved(&saved_id, None);
                             self.reveal_terminal();
+                            self.last_saved_launch = Some((saved_id, Instant::now()));
                         }
                     }
                 }
                 AppAction::LaunchSavedNew(saved_id) => {
-                    self.launch_saved(&saved_id, None);
-                    self.reveal_terminal();
+                    // A double-click's first click already dialled this session: don't open a twin.
+                    let just_dialled = self.last_saved_launch.take().is_some_and(|(id, at)| {
+                        id == saved_id && at.elapsed() < std::time::Duration::from_millis(700)
+                    });
+                    if !just_dialled {
+                        self.launch_saved(&saved_id, None);
+                        self.reveal_terminal();
+                    }
                 }
                 AppAction::LaunchSavedInSplit { saved_id, dir } => {
                     if self.tabs.is_empty() || self.show_home {
@@ -4374,12 +4424,12 @@ impl AmsTermApp {
                             tab.active_pane = new_pane;
                             tab.focused_tile = TileKind::Terminal(new_pane);
                             self.editor_focus = false;
-                            self.spawn_local_into(
-                                "powershell",
-                                None,
-                                Some((tab_id, new_pane)),
-                                true,
-                            );
+                            // Same kind of terminal as the one being split: SSH stays on its host.
+                            let source = tab.find_session(target_pane);
+                            let opened = source.is_some_and(|sid| self.open_session_like(&sid, Some((tab_id, new_pane))));
+                            if !opened {
+                                self.spawn_local_into("powershell", None, Some((tab_id, new_pane)), true);
+                            }
                         }
                     }
                 }
@@ -4587,47 +4637,8 @@ impl AmsTermApp {
                     self.manager.update_settings(|s| s.dock_pos = pos);
                 }
                 AppAction::DuplicateTab(idx) => {
-                    if let Some(tab) = self.tabs.get(idx)
-                        && let Some(sid) = tab.active_session_id()
-                        && let Some(sess) = self.manager.get_session(&sid)
-                    {
-                        match &sess.kind {
-                            ams_core::SessionKind::Local { shell, .. } => {
-                                let hint = match shell {
-                                    ShellType::Cmd => "cmd",
-                                    ShellType::Pwsh => "pwsh",
-                                    ShellType::Bash => "bash",
-                                    ShellType::Wsl(d) => d.as_str(),
-                                    _ => "powershell",
-                                };
-                                self.spawn_local_into(hint, None, None, true);
-                            }
-                            ams_core::SessionKind::Ssh {
-                                host,
-                                port,
-                                username,
-                                saved_id,
-                            } => {
-                                let req = OpenSshRequest {
-                                    saved_id: saved_id.clone(),
-                                    host: Some(host.clone()),
-                                    port: Some(*port),
-                                    username: Some(username.clone()),
-                                    password: None,
-                                    key_path: None,
-                                    passphrase: None,
-                                    auth_method: None,
-                                    cols: None,
-                                    rows: None,
-                                    title: None,
-                                    strict_host_key: None,
-                                    jump_host: None,
-                                    jump_resolved: None,
-                                    agent_forwarding: false,
-                                };
-                                self.spawn_ssh_request(req, None, true);
-                            }
-                        }
+                    if let Some(sid) = self.tabs.get(idx).and_then(|t| t.active_session_id()) {
+                        self.open_session_like(&sid, None);
                     }
                 }
                 AppAction::CloseOtherTabs(keep_idx) => {
@@ -5728,6 +5739,10 @@ impl AmsTermApp {
             None
         };
 
+        // The window has no native frame: the top ribbon is the title bar, so we provide the
+        // resize borders ourselves (thin hit zones along every edge while not maximized).
+        handle_window_resize_edges(ui.ctx());
+
         egui::Panel::top("ams_top_ribbon")
             .show_separator_line(false)
             .exact_size(tab_strip_h)
@@ -5738,17 +5753,28 @@ impl AmsTermApp {
             )
             .show(ui, |ui| {
                 let bar_rect = ui.max_rect();
-                // Brand mark.
-                self.atlas.paint_colored(
-                    ui.painter(),
-                    PixelIcon::Logo,
-                    Rect::from_center_size(
-                        Pos2::new(bar_rect.left() + 15.0, bar_rect.center().y),
-                        Vec2::splat(22.0),
-                    ),
-                    theme.accent,
+                // Title-bar behaviour on the empty parts of the ribbon: drag to move the window,
+                // double-click to maximize / restore. Registered first so every widget drawn
+                // afterwards (tabs, buttons) takes precedence over it.
+                let caption = ui.interact(
+                    ui.clip_rect(),
+                    egui::Id::unique("ams_titlebar_caption"),
+                    egui::Sense::click_and_drag(),
                 );
-
+                if caption.double_clicked() {
+                    let maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                } else if caption.drag_started_by(egui::PointerButton::Primary) {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                // Window controls (minimize / maximize / close), flush with the window's edge.
+                let win_btn_w = 46.0;
+                let win_w = win_btn_w * 3.0;
+                window_controls(ui, &theme, bar_rect.right() + 10.0 - win_w, win_btn_w);
+                let bar_rect = Rect::from_min_max(
+                    bar_rect.min,
+                    Pos2::new(bar_rect.right() - win_w + 4.0, bar_rect.bottom()),
+                );
                 // Right cluster: layout menu + command trigger.
                 let wide = bar_rect.width() > 760.0;
                 let cmd_w = if wide { 232.0 } else { 36.0 };
@@ -5954,8 +5980,15 @@ impl AmsTermApp {
                 }
 
                 // Tabs live in the bar itself.
+                // With the left rail, the Home pill sits exactly above the rail's column
+                // (46 px wide, flush with the window edge; the bar has a 10 px inner margin).
+                let home_left = if dock_mode == ams_core::DockMode::Rail {
+                    bar_rect.left() - 10.0 + 23.0 - 18.0
+                } else {
+                    bar_rect.left()
+                };
                 let tab_strip_rect = Rect::from_min_max(
-                    Pos2::new(bar_rect.left() + 38.0, bar_rect.top()),
+                    Pos2::new(home_left, bar_rect.top()),
                     Pos2::new(bar_rect.right() - right_w - 12.0, bar_rect.bottom()),
                 );
                 {
@@ -5969,7 +6002,7 @@ impl AmsTermApp {
                     let home_w = 36.0;
                     let home_rect = Rect::from_min_size(
                         Pos2::new(
-                            (tab_strip_rect.left() + 10.0).round(),
+                            tab_strip_rect.left().round(),
                             (tab_strip_rect.center().y - pill_h * 0.5).round(),
                         ),
                         Vec2::new(home_w, pill_h),
@@ -8383,6 +8416,7 @@ impl AmsTermApp {
 
 impl eframe::App for AmsTermApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        cap_window_size(ui.ctx());
         self.render_ui(ui);
     }
 
@@ -9635,6 +9669,128 @@ fn dock_mode_label(mode: ams_core::DockMode) -> &'static str {
 }
 
 
+
+/// Width of the invisible resize border around the frameless window, in points.
+/// Keeps the window inside the GPU's largest surface (8192 px a side). Without a cap, a resize
+/// or restore that reports a bogus size (seen as 32728 px tall after restoring a frameless
+/// window that was moved while minimized) makes wgpu reject the surface and abort the app.
+fn cap_window_size(ctx: &egui::Context) {
+    const MAX_SURFACE_PX: f32 = 8192.0;
+    let ppp = ctx.pixels_per_point();
+    let id = egui::Id::unique("ams_window_size_cap_ppp");
+    if ctx.data(|d| d.get_temp::<f32>(id)) != Some(ppp) {
+        ctx.data_mut(|d| d.insert_temp(id, ppp));
+        let side = (MAX_SURFACE_PX / ppp).floor();
+        ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(egui::vec2(side, side)));
+    }
+}
+
+const RESIZE_BORDER: f32 = 5.0;
+
+/// Gives the frameless window its resize borders: shows the matching cursor near an edge or
+/// corner and hands the drag to the OS. Does nothing while maximized or fullscreen.
+fn handle_window_resize_edges(ctx: &egui::Context) {
+    use egui::{CursorIcon, ResizeDirection as D};
+    let (maximized, fullscreen) =
+        ctx.input(|i| (i.viewport().maximized.unwrap_or(false), i.viewport().fullscreen.unwrap_or(false)));
+    if maximized || fullscreen {
+        return;
+    }
+    let screen = ctx.content_rect();
+    let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+        return;
+    };
+    let b = RESIZE_BORDER;
+    let (l, r) = (pos.x - screen.left() < b, screen.right() - pos.x < b);
+    let (t, btm) = (pos.y - screen.top() < b, screen.bottom() - pos.y < b);
+    let dir = match (l, r, t, btm) {
+        (true, _, true, _) => D::NorthWest,
+        (_, true, true, _) => D::NorthEast,
+        (true, _, _, true) => D::SouthWest,
+        (_, true, _, true) => D::SouthEast,
+        (true, _, _, _) => D::West,
+        (_, true, _, _) => D::East,
+        (_, _, true, _) => D::North,
+        (_, _, _, true) => D::South,
+        _ => return,
+    };
+    let icon = match dir {
+        D::NorthWest | D::SouthEast => CursorIcon::ResizeNwSe,
+        D::NorthEast | D::SouthWest => CursorIcon::ResizeNeSw,
+        D::West | D::East => CursorIcon::ResizeHorizontal,
+        D::North | D::South => CursorIcon::ResizeVertical,
+    };
+    ctx.set_cursor_icon(icon);
+    if ctx.input(|i| i.pointer.primary_pressed()) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+    }
+}
+
+/// Minimize / maximize-restore / close buttons drawn into the top ribbon, which doubles as
+/// the window's title bar. `left` is where the first button starts; each is `w` wide and
+/// spans the ribbon's full height.
+fn window_controls(ui: &mut egui::Ui, theme: &AppTheme, left: f32, w: f32) {
+    let ctx = ui.ctx().clone();
+    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+    let clip = ui.clip_rect();
+    let (top, bottom) = (clip.top(), clip.bottom());
+    let painter = ui.ctx().layer_painter(ui.layer_id());
+    let glyph = Stroke::new(1.0, theme.fg_primary);
+    for (i, kind) in ["min", "max", "close"].into_iter().enumerate() {
+        let rect = Rect::from_min_max(
+            Pos2::new(left + i as f32 * w, top),
+            Pos2::new(left + (i + 1) as f32 * w, bottom),
+        );
+        let resp = ui.interact(rect, egui::Id::unique(("ams_window_ctl", kind)), egui::Sense::click());
+        let hovered = resp.hovered();
+        if hovered {
+            let fill = if kind == "close" {
+                Color32::from_rgb(0xC4, 0x2B, 0x1C)
+            } else {
+                with_alpha(theme.fg_primary, 0.09)
+            };
+            painter.rect_filled(rect, CornerRadius::ZERO, fill);
+        }
+        let stroke = if hovered && kind == "close" { Stroke::new(1.0, Color32::WHITE) } else { glyph };
+        let c = rect.center();
+        let h = 5.0;
+        match kind {
+            "min" => {
+                painter.line_segment([Pos2::new(c.x - h, c.y), Pos2::new(c.x + h, c.y)], stroke);
+            }
+            "max" if maximized => {
+                let back = Rect::from_min_max(Pos2::new(c.x - h + 2.0, c.y - h), Pos2::new(c.x + h, c.y + h - 2.0));
+                let front = Rect::from_min_max(Pos2::new(c.x - h, c.y - h + 2.0), Pos2::new(c.x + h - 2.0, c.y + h));
+                painter.line_segment([back.left_top(), back.right_top()], stroke);
+                painter.line_segment([back.right_top(), back.right_bottom()], stroke);
+                painter.rect_filled(front, CornerRadius::same(1), theme.bg_ribbon);
+                painter.rect_stroke(front, CornerRadius::same(1), stroke, egui::StrokeKind::Middle);
+            }
+            "max" => {
+                let sq = Rect::from_center_size(c, Vec2::splat(h * 2.0));
+                painter.rect_stroke(sq, CornerRadius::same(1), stroke, egui::StrokeKind::Middle);
+            }
+            _ => {
+                painter.line_segment([Pos2::new(c.x - h, c.y - h), Pos2::new(c.x + h, c.y + h)], stroke);
+                painter.line_segment([Pos2::new(c.x - h, c.y + h), Pos2::new(c.x + h, c.y - h)], stroke);
+            }
+        }
+        if resp.clicked() {
+            match kind {
+                "min" => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+                "max" => ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized)),
+                _ => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            }
+        }
+        resp.on_hover_text(match kind {
+            "min" => "Minimize",
+            "max" if maximized => "Restore",
+            "max" => "Maximize",
+            _ => "Close",
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -9835,7 +9991,7 @@ D 62%
 
     #[test]
     fn tab_titles_drop_the_working_directory_and_shell_paths() {
-        assert_eq!(super::shorten_windows_title("dev@devbox: ~", "x"), "dev@devbox");
+        assert_eq!(super::shorten_windows_title("dev@WS-0042: ~", "x"), "dev@WS-0042");
         assert_eq!(super::shorten_windows_title("root@db: /var/log/nginx", "x"), "root@db");
         assert_eq!(super::shorten_windows_title("C:\\Windows\\system32\\cmd.exe", "x"), "Command Prompt");
         assert_eq!(super::shorten_windows_title("MINGW64:/c/Users/me", "x"), "Git Bash");

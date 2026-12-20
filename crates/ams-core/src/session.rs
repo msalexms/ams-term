@@ -258,6 +258,8 @@ pub struct SessionHandle {
     status: RwLock<SessionStatus>,
     pub terminal: Arc<TerminalState>,
     output_ring: Mutex<OutputRing>,
+    /// Hides an agent command's sentinel wrapper from the painted terminal (SSH only).
+    echo_filter: Mutex<Option<crate::echo_filter::EchoFilter>>,
     output_notify: Arc<Notify>,
     transport: RwLock<Option<Arc<dyn SessionTransport>>>,
     last_ai_activity: RwLock<Option<Instant>>,
@@ -285,6 +287,7 @@ impl SessionHandle {
             status: RwLock::new(SessionStatus::Connecting),
             terminal,
             output_ring: Mutex::new(OutputRing::default()),
+            echo_filter: Mutex::new(None),
             output_notify: Arc::new(Notify::new()),
             transport: RwLock::new(None),
             last_ai_activity: RwLock::new(None),
@@ -336,7 +339,20 @@ impl SessionHandle {
             let mut ring = self.output_ring.lock();
             ring.push(bytes);
         }
-        self.terminal.feed_bytes(bytes);
+        let mut filter = self.echo_filter.lock();
+        if let Some(f) = filter.as_mut() {
+            let (shown, done) = f.feed(bytes);
+            if done {
+                *filter = None;
+            }
+            drop(filter);
+            if !shown.is_empty() {
+                self.terminal.feed_bytes(&shown);
+            }
+        } else {
+            drop(filter);
+            self.terminal.feed_bytes(bytes);
+        }
         self.output_notify.notify_waiters();
     }
 
@@ -462,6 +478,36 @@ impl SessionHandle {
         let reserve = start_marker.len() + end_prefix.len() + 512;
 
         let wrapped = build_wrapped_command(&self.shell_type, command, &token);
+        if self.shell_type == ShellType::PosixSsh {
+            self.release_echo_filter();
+            *self.echo_filter.lock() = Some(crate::echo_filter::EchoFilter::new(command, &token));
+        }
+        let result = self.run_wrapped(command, &wrapped, started, start_seq, &start_marker, &end_prefix, reserve, timeout_ms, max_bytes).await;
+        // Whatever the filter still holds (timeout, error) is shown as it came.
+        self.release_echo_filter();
+        result
+    }
+
+    fn release_echo_filter(&self) {
+        let held = self.echo_filter.lock().take().map(|f| f.finish());
+        if let Some(bytes) = held.filter(|b| !b.is_empty()) {
+            self.terminal.feed_bytes(&bytes);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_wrapped(
+        &self,
+        command: &str,
+        wrapped: &str,
+        started: Instant,
+        start_seq: u64,
+        start_marker: &str,
+        end_prefix: &str,
+        reserve: usize,
+        timeout_ms: u64,
+        max_bytes: usize,
+    ) -> anyhow::Result<CommandResult> {
         self.send_bytes(wrapped.as_bytes()).await?;
 
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms.max(200));
@@ -475,11 +521,11 @@ impl SessionHandle {
             cursor_seq = slice.next_seq;
             if !slice.text.is_empty() {
                 collected.push_str(&slice.text);
-                if bound_collected(&mut collected, max_bytes, &start_marker, reserve) {
+                if bound_collected(&mut collected, max_bytes, start_marker, reserve) {
                     truncated = true;
                 }
                 if let Some((output, exit_code)) =
-                    extract_marked_output(&collected, &start_marker, &end_prefix)
+                    extract_marked_output(&collected, start_marker, end_prefix)
                 {
                     let (final_out, out_truncated) = truncate_utf8_bytes(output, max_bytes);
                     return Ok(CommandResult {
@@ -512,11 +558,11 @@ impl SessionHandle {
         let tail_slice = self.read_output_since(cursor_seq, 256 * 1024, true);
         cursor_seq = tail_slice.next_seq;
         collected.push_str(&tail_slice.text);
-        if bound_collected(&mut collected, max_bytes, &start_marker, reserve) {
+        if bound_collected(&mut collected, max_bytes, start_marker, reserve) {
             truncated = true;
         }
 
-        let (output, exit_code) = extract_marked_output(&collected, &start_marker, &end_prefix)
+        let (output, exit_code) = extract_marked_output(&collected, start_marker, end_prefix)
             .unwrap_or_else(|| (collected.trim().to_string(), None));
         let (final_out, out_truncated) = truncate_utf8_bytes(output, max_bytes);
 
@@ -628,7 +674,7 @@ pub fn build_wrapped_command(shell: &ShellType, command: &str, token: &str) -> S
         }
         ShellType::Wsl(_) | ShellType::Bash | ShellType::PosixSsh => {
             format!(
-                "printf '\\n__AMS_S_%s__\\n' '{token}'; {cmd}; printf '\\n__AMS_E_%s__:%d\\n' '{token}' $?\n"
+                " printf '\\n__AMS_S_%s__\\n' '{token}'; {cmd}; printf '\\n__AMS_E_%s__:%d\\n' '{token}' $?\n"
             )
         }
     }

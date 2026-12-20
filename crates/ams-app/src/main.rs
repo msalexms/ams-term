@@ -212,6 +212,8 @@ fn main() -> eframe::Result<()> {
             .with_inner_size([1360.0, 860.0])
             .with_min_inner_size([900.0, 600.0])
             .with_transparent(true)
+            // No native frame: the top ribbon is the title bar (see `window_controls`).
+            .with_decorations(false)
             .with_icon(icon_data),
         wgpu_options: wgpu_options(),
         ..Default::default()

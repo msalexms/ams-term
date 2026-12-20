@@ -3083,7 +3083,11 @@ pub fn render_editor(
             let mut st = TextEditState::load(&ctx, te_id).unwrap_or_default();
             st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(ca), CCursor::new(cb))));
             st.store(&ctx, te_id);
-            doc.want_focus = !(ed.find.open || ed.find.goto_open) || doc.want_focus;
+            // Moving the cursor programmatically (follow/live reloads, time sync) must not
+            // pull the keyboard away from a terminal: only keep focus the editor already had.
+            // Callers that want focus (goto line, open at offset, undo) set `want_focus` themselves.
+            let had_focus = ctx.memory(|m| m.has_focus(te_id));
+            doc.want_focus = (had_focus && !(ed.find.open || ed.find.goto_open)) || doc.want_focus;
             doc.scroll_to_sel = true;
         }
 

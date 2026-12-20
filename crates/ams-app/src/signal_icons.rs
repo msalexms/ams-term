@@ -61,12 +61,6 @@ impl Pen<'_> {
             .rect_stroke(rect, cr, self.stroke, StrokeKind::Middle);
     }
 
-    fn rrect_fill(&self, x0: f32, y0: f32, x1: f32, y1: f32, r: f32, fill: Color32) {
-        let rect = Rect::from_min_max(self.p(x0, y0), self.p(x1, y1));
-        let cr = CornerRadius::same((r * self.k).round().clamp(0.0, 20.0) as u8);
-        self.painter.rect_filled(rect, cr, fill);
-    }
-
     /// The signature node: a solid dot.
     fn node(&self, x: f32, y: f32, r: f32) {
         self.painter
@@ -129,6 +123,50 @@ impl Pen<'_> {
     }
 }
 
+/// The ams-term app mark: the real app icon (`assets/icon-256.png`). It is resampled on the
+/// CPU (Lanczos plus a light sharpen) to the exact device-pixel size it is drawn at and then
+/// painted 1:1 on the pixel grid, so it stays crisp at toolbar sizes. Every icon pack uses it.
+pub fn draw_app_logo(painter: &Painter, rect: Rect) {
+    const PNG: &[u8] = include_bytes!("../../../assets/icon-256.png");
+    let ctx = painter.ctx();
+    let ppp = ctx.pixels_per_point();
+    let px = (rect.width().min(rect.height()) * ppp).round().clamp(8.0, 512.0) as u32;
+    let id = egui::Id::unique(("ams_app_logo_texture", px));
+    let tex = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)).or_else(|| {
+        let src = image::load_from_memory(PNG).ok()?.to_rgba8();
+        let mut img = image::imageops::resize(&src, px, px, image::imageops::FilterType::Lanczos3);
+        if px <= 48 {
+            img = image::imageops::unsharpen(&img, 0.6, 2);
+        }
+        let color = egui::ColorImage::from_rgba_unmultiplied(
+            [px as usize, px as usize],
+            img.as_raw(),
+        );
+        let handle = ctx.load_texture(
+            format!("ams_app_logo_{px}"),
+            color,
+            egui::TextureOptions::LINEAR,
+        );
+        ctx.data_mut(|d| d.insert_temp(id, handle.clone()));
+        Some(handle)
+    });
+    if let Some(tex) = tex {
+        // Snap to whole device pixels so the texture maps 1:1 onto the screen.
+        let side = px as f32 / ppp;
+        let c = rect.center();
+        let min = Pos2::new(
+            ((c.x - side * 0.5) * ppp).round() / ppp,
+            ((c.y - side * 0.5) * ppp).round() / ppp,
+        );
+        painter.image(
+            tex.id(),
+            Rect::from_min_size(min, egui::Vec2::splat(side)),
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    }
+}
+
 pub fn draw_signal_icon(painter: &Painter, icon: PixelIcon, rect: Rect, tint: Color32) {
     let s = rect.width().min(rect.height()).max(4.0);
     let w = (s * 0.088).clamp(1.15, 2.3);
@@ -143,17 +181,7 @@ pub fn draw_signal_icon(painter: &Painter, icon: PixelIcon, rect: Rect, tint: Co
 
     match icon {
         // ---------------------------------------------------------- brand
-        PixelIcon::Logo => {
-            // Solid signal tile with a prompt chevron ending in a cursor block.
-            pen.rrect_fill(2.0, 2.0, 22.0, 22.0, 6.0, tint);
-            let ink = Color32::from_rgb(0x12, 0x12, 0x14);
-            let st = Stroke::new((s * 0.105).clamp(1.4, 2.8), ink);
-            let a = pen.p(7.2, 8.2);
-            let b = pen.p(11.8, 12.0);
-            let c = pen.p(7.2, 15.8);
-            painter.add(Shape::line(vec![a, b, c], st));
-            painter.line_segment([pen.p(13.4, 16.4), pen.p(17.6, 16.4)], st);
-        }
+        PixelIcon::Logo => draw_app_logo(painter, rect),
 
         // ------------------------------------------------------- app chrome
         PixelIcon::NewSession => {

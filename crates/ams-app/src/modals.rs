@@ -2042,9 +2042,14 @@ fn build_palette_items(
     }
 
     for sess in manager.list_sessions() {
+        // Same clean name the tab shows (not `C:\...\powershell.exe` or the working directory).
+        let title = manager
+            .get_session(&sess.id)
+            .map(|h| crate::app::shorten_windows_title(&h.display_title(), &h.base_title()))
+            .unwrap_or_else(|| sess.title.clone());
         items.push(PaletteItem {
             icon: icon_for_shell_type(&sess.shell_type),
-            label: format!("Go to tab {}", sess.title),
+            label: format!("Go to tab {title}"),
             category: "Tab".to_string(),
             shortcut: None,
             action: AppAction::FocusSession(sess.id.clone()),
