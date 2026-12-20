@@ -26,6 +26,9 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 ChangesEnvironment=yes
 WizardStyle=modern
+WizardImageFile=wizard-banner.bmp,wizard-banner-200.bmp
+WizardSmallImageFile=wizard-small.bmp,wizard-small-200.bmp
+WizardImageStretch=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"

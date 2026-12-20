@@ -3,3 +3,8 @@
 *.tmp
 .DS_Store
 Thumbs.db
+*.log
+*.blend1
+.vscode/
+.idea/
+.claude/settings.local.json

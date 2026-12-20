@@ -1,101 +1,205 @@
-<img src="assets/icon.svg" width="64" height="64" alt="ams-term logo">
+<p align="center">
+  <img src="assets/icon-256.png" width="128" height="128" alt="ams-term icon">
+</p>
 
-# ams-term
+<h1 align="center">ams-term</h1>
 
-**Ultra-fast, GPU-accelerated minimalist terminal, SSH/SFTP manager, and native AI-agent workspace built in pure Rust.**
+<p align="center">
+  <b>A fast, native terminal for Windows with an SSH/SFTP manager and an AI-agent workspace, written in Rust.</b><br>
+  Local shells, SSH, remote files, a code editor, and MCP control for coding agents, all in one window.
+</p>
 
-Designed as a blazing-fast, low-memory, zero-bloat alternative to MobaXterm with first-class **MCP (Model Context Protocol)** and HTTP/WebSocket control for AI coding agents (**Claude Code**, **OpenCode**, **Cursor**, etc.).
+<p align="center">
+  <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11-0b0c0e">
+  <img alt="Language" src="https://img.shields.io/badge/rust-2024-0b0c0e?logo=rust">
+  <img alt="License" src="https://img.shields.io/badge/license-MIT-0b0c0e">
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/workspace.png" alt="ams-term workspace: four SSH terminals tiled in rows and columns next to two editors, one following a live log" width="960">
+</p>
+
+ams-term is a lightweight alternative to MobaXterm. It is GPU-rendered with `egui`/`wgpu`, starts instantly and uses no CPU while idle. It includes a built-in **MCP (Model Context Protocol)** server, so agents such as **Claude Code**, **OpenCode** and **Cursor** can open sessions, run commands, read the screen and move files, while you watch and set what they are allowed to do.
+
+---
+
+## A tour
+
+### Tiling workspace
+Put terminals and editors side by side, in rows and columns, as many as you need. Drag a tab
+onto another to join them, drag a pane's header to move it, maximize one tile, or type into
+every terminal at once with **broadcast**. Layouts are kept between restarts.
+
+### SSH with a file browser that follows you
+Every SSH session comes with a remote **Files** panel that runs over the same connection and
+follows the terminal's current folder. Multi-select, drag and drop, upload and download whole
+folders, change permissions, and open any file in the built-in editor.
+
+<img src="docs/screenshots/ssh-sftp.png" alt="SSH terminal next to the remote Files panel" width="900">
+
+### A real editor, for remote files too
+Syntax highlighting, two editors side by side, and saving straight back to the server.
+
+<img src="docs/screenshots/editor.png" alt="Python file from the server open in the editor next to the terminal" width="900">
+
+### Log tailing in the editor
+Open a log and turn on **Live**: the file follows as the server writes to it, with levels and
+timestamps highlighted. Filter it down to errors and warnings in a new read-only tab that keeps
+the original line numbers, jump to the next `ERROR` / `WARN`, or go to a time.
+
+<img src="docs/screenshots/log-live.png" alt="A log file following live writes, with INFO, WARN and ERROR highlighted" width="900">
+
+<img src="docs/screenshots/log-filter.png" alt="The same log filtered to errors and warnings, keeping the original line numbers" width="900">
+
+### Built for AI agents
+ams-term runs an **MCP server**, so Claude Code, Cursor, OpenCode and other agents can list your
+sessions, run commands, read the screen and read or write remote files. The **AI Hub** shows
+every call as it happens and lets you switch the agents between full access, read only and
+paused.
+
+<img src="docs/screenshots/ai-hub.png" alt="AI Hub listing recent agent calls (run_command, read_screen, sftp_list, sftp_read) beside the terminals they ran in" width="900">
 
 ---
 
 ## Features
 
-- **Pure Native Rust + GPU Rendering (`eframe` / `wgpu`)**: Dirty-row `Galley` text caching, coalesced background rects, zero-idle-CPU event-driven wakeups, and instant Windows startup.
-- **Refined, Cupertino-Inspired Interface**:
-  - Default **Cupertino Dark** palette with layered graphite surfaces, hairlines, generous spacing and a crisp SF-blue accent — plus **13 more curated themes** and **7 icon styles** including the new vector **Cupertino SF** set
-  - Single-row command bar with a centered command field, layout menu, live MCP indicator, and quiet utility actions
-  - **Welcome launcher** with quick SSH connect, one-click local shells, pinned sessions, AI agent setup and shortcuts
-  - Collapsible sidebar (`Ctrl+B`) with **Sessions**, **SFTP**, **Snippets**, **Tunnels**, and **AI Hub**; polished tabs, search overlay, settings sheet, and session/snippet editors
-  - Tabbed workspace + recursive horizontal/vertical **Split Panes** (`Ctrl+Shift+D`, `Ctrl+Shift+E`)
-  - **MultiExec Broadcast** mode to type into all panes simultaneously
-  - **Command Palette** (`Ctrl+K`) and **Scrollback Search** (`Ctrl+F`)
-- **Native Windows ConPTY (`portable-pty`) + Auto Shell Discovery**:
-  - Auto-detects **Windows PowerShell**, **PowerShell 7 (`pwsh`)**, **Command Prompt (`cmd`)**, **Git Bash**, and installed **WSL** distributions.
-- **Pure-Rust Async SSH & Multiplexed SFTP (`russh` + `russh-sftp`)**:
-  - Password, keyboard-interactive, and SSH key authentication (with auto-discovery of `~/.ssh/id_*`)
-  - TOFU host-key verification (`known_hosts.toml`) and Windows Credential Manager (`keyring`) password vault
-  - `~/.ssh/config` one-click host importer
-  - Live SFTP file browser & text editor multiplexed over the same SSH connection
-- **AI-Native MCP & REST/WebSocket Engine**:
-  - Built-in MCP Streamable HTTP endpoint (`POST http://127.0.0.1:7878/mcp`) + dedicated `ams-term-mcp.exe` stdio bridge
-  - 19 agent tools (`list_sessions`, `open_local_session`, `open_ssh_session`, `run_command`, `read_screen`, `read_output_since`, `send_input`, `send_keys`, `wait_for_output`, `resize_session`, `sftp_*`, etc.)
-  - Shell-aware non-echoing sentinel command wrapper with exact exit codes and ANSI-stripped incremental output ring
-  - Real-time **AI Hub** permission guard (`Full Access` | `Read Only` | `Paused`), optional Bearer token, and live activity feed + glowing `AI` tab badge
+### Terminal
+- **Native Windows ConPTY** with automatic shell discovery: Windows PowerShell, PowerShell 7, Command Prompt, Git Bash and every installed **WSL** distribution.
+- Built on `alacritty_terminal`, rendered on the GPU:
+  - cached row layout;
+  - coalesced background draws;
+  - event-driven repaint, so no CPU is used while idle.
+- **Tiling workspace:**
+  - split right and down;
+  - move focus or swap tiles with the keyboard;
+  - maximize a tile;
+  - **broadcast** typing to every pane;
+  - move a pane to its own tab;
+  - join tabs and tear them out;
+  - layouts are kept between restarts.
+- **Scrollback search** (`Ctrl+F`), clickable paths (Ctrl+click), session recording to a file, and a notice when a long command finishes in the background.
+
+### SSH & SFTP
+- Pure-Rust async SSH (`russh`) supporting password, keyboard-interactive, key-file and agent authentication.
+- Trust-on-first-use host key verification, passwords stored in the **Windows Credential Manager**, and a one-click `~/.ssh/config` import.
+- Sessions can be organized with folders, colour labels, pins and fuzzy search. Dropped connections reconnect automatically, and daily backups are made.
+- **Remote file browser** over the same connection:
+  - multi-select, drag and drop, cut/copy/paste;
+  - whole-folder upload and download;
+  - permissions and owner/group;
+  - bookmarks;
+  - "open with default app", which uploads your saved changes back.
+- **SSH tunnels** and **snippets/macros** panels.
+
+### Editor
+- A built-in code editor with syntax highlighting from `syntect` and bat's language set. Two editors can sit side by side.
+- Log-file mode:
+  - follows the file while it grows;
+  - jumps to the next `ERROR`/`WARN`;
+  - goes to a timestamp;
+  - bookmarks lines;
+  - filters by level.
+
+### AI agents (MCP)
+- An **MCP Streamable HTTP** endpoint at `http://127.0.0.1:7878/mcp`, plus an `ams-term-mcp.exe` stdio bridge and CLI.
+- **19 tools**, including:
+  - `list_sessions`, `open_local_session`, `open_ssh_session`;
+  - `run_command`, `read_screen`, `read_output_since`;
+  - `send_input`, `send_keys`, `wait_for_output`;
+  - `sftp_list/read/write/upload/download/mkdir/delete`.
+- `run_command` wraps each command in a shell-aware sentinel. That gives exact exit codes and clean, ANSI-stripped output. On SSH sessions the wrapper is hidden from the terminal you watch: you see the plain command and its output.
+- The **AI Hub** panel has:
+  - a live permission guard (`Full`, `Read only`, `Paused`);
+  - an optional Bearer token;
+  - copy-ready client configs;
+  - an activity feed of agent calls.
+
+### Look & feel
+- **21 themes** and **8 icon styles**.
+- A frameless window whose tab bar is the title bar.
+- Ambient backdrops, including your own: pick the colours and where they glow, and optionally let them drift slowly.
+- A dock you can place floating, in the tab bar, on a left rail, or hide.
+- Every shortcut can be rebound, and settings are searchable.
 
 ---
 
-## Keyboard Shortcuts
+## Install
+
+Download the latest `ams-term-setup-<version>-x64.exe` from the [Releases](https://github.com/msalexms/ams-term/releases) page and run it. The installer adds `ams-term.exe` (the app) and `ams-term-mcp.exe` (the MCP bridge).
+
+### Build from source
+
+You need a recent stable Rust toolchain (edition 2024) on Windows.
+
+```powershell
+git clone https://github.com/msalexms/ams-term.git
+cd ams-term
+cargo build --release --workspace     # target\release\ams-term.exe
+cargo test --workspace
+.\installer\build-installer.ps1       # optional: builds dist\ams-term-setup-*.exe (Inno Setup 6)
+```
+
+---
+
+## Keyboard shortcuts
+
+All of them can be rebound in **Settings → Shortcuts**.
 
 | Shortcut | Action |
 |---|---|
-| `Ctrl+T` | New Local PowerShell Tab |
-| `Ctrl+W` | Close Active Tab / Pane |
-| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / Previous Tab |
-| `Ctrl+Shift+D` | Split Pane Horizontally |
-| `Ctrl+Shift+E` | Split Pane Vertically |
-| `Ctrl+B` | Toggle Left Sidebar |
-| `Ctrl+K` | Open Command Palette |
-| `Ctrl+F` | Search Terminal Scrollback |
-| `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy Selection / Paste |
-| `Shift+PageUp` / `Shift+PageDown` | Scroll History |
-| `Ctrl++` / `Ctrl+-` | Increase / Decrease Font Size |
+| `Ctrl+K` | Command palette |
+| `Ctrl+T` / `Ctrl+W` | New PowerShell tab / close terminal |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
+| `Ctrl+Shift+D` / `Ctrl+Shift+E` | Split pane right / down |
+| `Ctrl+Alt+Arrows` | Focus the tile in that direction |
+| `Ctrl+Alt+Shift+Arrows` | Swap tiles |
+| `Ctrl+Shift+M` | Maximize / restore the focused tile |
+| `Ctrl+Shift+N` | Move the terminal to a new tab |
+| `Ctrl+Shift+I` | Broadcast typing to all panes |
+| `Ctrl+Shift+R` | Reconnect SSH session |
+| `Ctrl+B` | Show / hide the sidebar |
+| `Ctrl+Shift+B` / `S` / `U` / `A` | Sessions / Snippets / Tunnels / AI Hub panel |
+| `Ctrl+F` | Find in terminal |
+| `Ctrl+O` | Open a local file in the editor |
+| `Ctrl+,` | Settings |
 
 ---
 
-## Connecting AI Agents (MCP)
+## Connecting AI agents (MCP)
 
-Launch `ams-term.exe` first. It starts the local MCP server on `http://127.0.0.1:7878/mcp` (or next free port, discovered automatically by `ams-term-mcp.exe` via `%LOCALAPPDATA%\amstech\ams-term\data\runtime.json`).
+Start `ams-term.exe` first. It serves MCP on `http://127.0.0.1:7878/mcp`. If that port is busy it uses the next free one, which `ams-term-mcp.exe` finds through `%LOCALAPPDATA%\amstech\ams-term\data\runtime.json`. The **AI Hub** panel has copy-ready configs for each client.
 
-### Claude Code / Cursor (HTTP MCP)
-
-```json
-{
-  "mcpServers": {
-    "ams-term": {
-      "type": "http",
-      "url": "http://127.0.0.1:7878/mcp"
-    }
-  }
-}
-```
-
-### Stdio MCP Bridge (`ams-term-mcp.exe`)
+**Claude Code / Cursor (HTTP)**
 
 ```json
 {
   "mcpServers": {
-    "ams-term": {
-      "command": "ams-term-mcp"
-    }
+    "ams-term": { "type": "http", "url": "http://127.0.0.1:7878/mcp" }
   }
 }
 ```
 
-### OpenCode
+**Any client over stdio** (`ams-term-mcp.exe` must be on `PATH`):
+
+```json
+{
+  "mcpServers": {
+    "ams-term": { "command": "ams-term-mcp" }
+  }
+}
+```
+
+**OpenCode**
 
 ```json
 {
   "mcp": {
-    "ams-term": {
-      "type": "remote",
-      "url": "http://127.0.0.1:7878/mcp",
-      "enabled": true
-    }
+    "ams-term": { "type": "remote", "url": "http://127.0.0.1:7878/mcp", "enabled": true }
   }
 }
 ```
 
-### CLI Usage (`ams-term-mcp`)
+**CLI**
 
 ```powershell
 ams-term-mcp status
@@ -105,10 +209,21 @@ ams-term-mcp exec <session_id> "uname -a"
 
 ---
 
-## Building from Source
+## Project layout
 
-```powershell
-cargo test --workspace
-cargo build --release --workspace
-.\installer\build-installer.ps1
-```
+| Crate | Purpose |
+|---|---|
+| `crates/ams-app` | The desktop app (egui/wgpu UI, terminal widget, editor, panels) |
+| `crates/ams-core` | Settings, sessions, storage and shared types |
+| `crates/ams-pty` | Local shells over Windows ConPTY |
+| `crates/ams-ssh` | SSH and SFTP client (`russh`) |
+| `crates/ams-agent` | MCP / HTTP / WebSocket agent server and tools |
+| `crates/ams-mcp` | `ams-term-mcp.exe`, the stdio bridge and CLI |
+
+`assets/icon-source/` contains the master app icon and the Blender scene that renders it.
+
+---
+
+## License
+
+[MIT](LICENSE). The bundled OpenMono font is under the SIL Open Font License; see [`assets/fonts/OpenMono-OFL.txt`](assets/fonts/OpenMono-OFL.txt).
