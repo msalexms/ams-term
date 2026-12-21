@@ -202,6 +202,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ams-repo-checks"
+version = "0.6.4"
+
+[[package]]
 name = "ams-ssh"
 version = "0.6.4"
 dependencies = [

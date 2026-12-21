@@ -7,6 +7,7 @@ members = [
     "crates/ams-agent",
     "crates/ams-mcp",
     "crates/ams-app",
+    "crates/ams-repo-checks",
 ]
 
 [workspace.package]

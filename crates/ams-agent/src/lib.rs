@@ -2022,6 +2022,18 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
+    /// The README states how many MCP tools there are; adding or removing one must update it.
+    #[test]
+    fn readme_tool_count_matches_catalog() {
+        let readme = include_str!("../../../README.md");
+        let count = tool_definitions().len();
+        assert!(
+            readme.contains(&format!("**{count} tools**")),
+            "README.md must say **{count} tools** (the MCP catalog in tool_definitions() has {count}). \
+             Update the count and the tool list under \"AI agents (MCP)\"."
+        );
+    }
+
     // -- Mock transport / spawner / SFTP ------------------------------------
 
     struct MockSftp {

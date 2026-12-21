@@ -1,0 +1,9 @@
+[package]
+name = "ams-repo-checks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Tests only: checks the agent docs and the version numbers that must agree across files."
+
+[dependencies]
