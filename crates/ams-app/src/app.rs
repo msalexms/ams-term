@@ -461,6 +461,15 @@ struct TabPanels {
     editor: bool,
 }
 
+/// What a restored SSH terminal does once connected: go back to its folder, reopen its files.
+struct SshRestore {
+    saved_id: String,
+    cwd: Option<String>,
+    files: Vec<String>,
+    started: Instant,
+    connected_at: Option<Instant>,
+}
+
 impl TabWorkspace {
     fn new(id: u64, pane_id: PaneId, session_id: Option<SessionId>) -> Self {
         let mut pane_sessions = HashMap::new();
@@ -883,6 +892,16 @@ pub struct AmsTermApp {
     last_saved_launch: Option<(String, Instant)>,
     /// Next periodic workspace save (see `autosave_workspace`); starts late to let tabs restore.
     workspace_autosave_at: Instant,
+    /// Last folder each terminal reported, kept while a program hides its prompt.
+    term_cwds: HashMap<SessionId, String>,
+    /// Restored SSH panes waiting for their session, then for the connection.
+    ssh_restore_panes: HashMap<(u64, PaneId), SshRestore>,
+    ssh_restores: HashMap<SessionId, SshRestore>,
+    /// Restored files still loading, as `(session id, path)`, since when; they keep the editor
+    /// as it was. One that never loads (deleted meanwhile) is forgotten after a minute.
+    restoring_files: HashMap<(String, String), Instant>,
+    /// The editor tab that was in front when the app closed.
+    restore_active_file: Option<ams_core::SavedFile>,
     multi_exec: bool,
     /// Tiles glide to their new place when the layout changes shape.
     tile_anim: TileAnim,
@@ -1020,6 +1039,11 @@ impl AmsTermApp {
             editor_focus: true,
             last_saved_launch: None,
             workspace_autosave_at: Instant::now() + Duration::from_secs(8),
+            term_cwds: HashMap::new(),
+            ssh_restore_panes: HashMap::new(),
+            ssh_restores: HashMap::new(),
+            restoring_files: HashMap::new(),
+            restore_active_file: None,
             multi_exec: false,
             broadcast_skip: HashSet::new(),
             tile_anim: TileAnim::default(),
@@ -1069,9 +1093,13 @@ impl AmsTermApp {
         if app.bench.is_none() {
             app.start_housekeeping(&settings);
         }
-        let restored = app.restore_workspace(&settings);
-        if !restored {
-            app.spawn_local_into("powershell", None, None, true);
+        // Nothing to reopen (first run, or every tab was closed): the home screen, no terminal.
+        if !app.restore_workspace(&settings) {
+            if app.bench.is_some() {
+                app.spawn_local_into("powershell", None, None, true);
+            } else {
+                app.show_home = true;
+            }
         }
         // `ams-term --edit <file>` opens a file straight in the editor.
         let args: Vec<String> = std::env::args().collect();
@@ -1137,12 +1165,12 @@ impl AmsTermApp {
         for (i, entry) in settings.workspace.iter().enumerate().filter(|_| settings.workspace_tabs.is_empty()) {
             let focus = i == settings.workspace_active.min(settings.workspace.len().saturating_sub(1));
             match entry {
-                WorkspaceEntry::Local { shell } => {
+                WorkspaceEntry::Local { shell, cwd } => {
                     let shell = self.saved_shell_hint(shell);
-                    self.spawn_local_into(&shell, None, None, focus);
+                    self.spawn_local_inner(&shell, None, None, focus, None, cwd.clone());
                     any = true;
                 }
-                WorkspaceEntry::Ssh { saved_id } => {
+                WorkspaceEntry::Ssh { saved_id, .. } => {
                     if self.manager.get_saved_session(saved_id).is_some() {
                         self.launch_saved(saved_id, None);
                         any = true;
@@ -1150,16 +1178,24 @@ impl AmsTermApp {
                 }
             }
         }
+        // Files load in the background and leave the editor shown or hidden as each tab had it.
+        self.restore_active_file = settings.workspace_active_file.clone();
         for f in &settings.workspace_files {
             if std::path::Path::new(f).is_file() {
+                self.restoring_files.insert((String::new(), f.clone()), Instant::now());
                 self.open_local_path(f);
             }
         }
-        if !self.editor.docs.is_empty() {
-            // Files come back in the background; the terminal stays the landing view.
-            self.editor.visible = false;
+        // Remote files wait for the first restored terminal on their server.
+        for f in &settings.workspace_remote_files {
+            let pane = self.ssh_restore_panes.iter_mut().filter(|(_, r)| r.saved_id == f.saved_id).min_by_key(|(k, _)| **k);
+            if let Some((_, r)) = pane
+                && !r.files.contains(&f.path)
+            {
+                r.files.push(f.path.clone());
+            }
         }
-        any
+        any || !self.restoring_files.is_empty()
     }
 
     /// A saved local shell, as a hint `spawn_local_into` understands. Versions up to 0.6.2 saved a
@@ -1183,13 +1219,161 @@ impl AmsTermApp {
     fn workspace_entry_for(&self, sid: &SessionId) -> Option<ams_core::WorkspaceEntry> {
         use ams_core::WorkspaceEntry;
         let sess = self.manager.get_session(sid)?;
+        let cwd = self.term_cwds.get(sid).cloned();
         Some(match &sess.kind {
-            ams_core::SessionKind::Local { shell, .. } => WorkspaceEntry::Local {
-                shell: shell.hint(),
-            },
-            ams_core::SessionKind::Ssh { saved_id: Some(id), .. } => WorkspaceEntry::Ssh { saved_id: id.clone() },
+            ams_core::SessionKind::Local { shell, .. } => WorkspaceEntry::Local { shell: shell.hint(), cwd },
+            ams_core::SessionKind::Ssh { saved_id: Some(id), .. } => WorkspaceEntry::Ssh { saved_id: id.clone(), cwd },
             _ => return None,
         })
+    }
+
+    /// Updates the folder each terminal is in, for saving. A terminal running a program shows
+    /// no prompt, so its last known folder stays.
+    fn refresh_term_cwds(&mut self) {
+        let ids = self.manager.session_ids();
+        self.term_cwds.retain(|sid, _| ids.contains(sid));
+        let home = std::env::var("USERPROFILE").ok();
+        for sid in ids {
+            let Some(sess) = self.manager.get_session(&sid) else { continue };
+            // Until the prompt shows, a restored terminal is where it was asked to start.
+            let pending = match &sess.kind {
+                ams_core::SessionKind::Local { cwd, .. } => cwd.clone(),
+                ams_core::SessionKind::Ssh { .. } => self.ssh_restores.get(&sid).and_then(|r| r.cwd.clone()),
+            };
+            if self.ssh_restores.contains_key(&sid) {
+                if let Some(c) = pending {
+                    self.term_cwds.insert(sid, c);
+                }
+                continue;
+            }
+            let Some(raw) = sess.detected_cwd() else {
+                if let Some(c) = pending {
+                    self.term_cwds.entry(sid).or_insert(c);
+                }
+                continue;
+            };
+            let cwd = match &sess.kind {
+                ams_core::SessionKind::Local { shell, .. } => local_restore_cwd(shell, &raw, home.as_deref()),
+                ams_core::SessionKind::Ssh { .. } => ssh_cd_line(&raw).map(|_| raw.trim().to_string()),
+            };
+            match cwd {
+                Some(c) => self.term_cwds.insert(sid, c),
+                None => self.term_cwds.remove(&sid),
+            };
+        }
+    }
+
+    /// How an editor file is saved so it can reopen: local files by path (also those opened
+    /// through a Windows terminal's Files panel), remote ones by saved session.
+    fn saved_file_of(&self, d: &crate::editor::EditorDoc) -> Option<ams_core::SavedFile> {
+        if d.path.contains("://") {
+            return None;
+        }
+        let local = |path: String| Some(ams_core::SavedFile { saved_id: String::new(), path });
+        if d.session_id.is_empty() {
+            return local(d.path.clone());
+        }
+        let sess = self.manager.get_session(&d.session_id)?;
+        match &sess.kind {
+            ams_core::SessionKind::Local { shell, .. } if !matches!(shell, ShellType::Wsl(_)) => {
+                windows_local_path(&d.path).and_then(local)
+            }
+            ams_core::SessionKind::Ssh { saved_id: Some(id), .. } => {
+                Some(ams_core::SavedFile { saved_id: id.clone(), path: d.path.clone() })
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the doc of `(session id, path)` is the saved file `f`.
+    fn is_saved_file(&self, f: &ams_core::SavedFile, sid: &str, path: &str) -> bool {
+        if f.saved_id.is_empty() {
+            return sid.is_empty() && f.path == path;
+        }
+        f.path == path
+            && self.manager.get_session(&sid.to_string()).is_some_and(
+                |s| matches!(&s.kind, ams_core::SessionKind::Ssh { saved_id: Some(id), .. } if *id == f.saved_id),
+            )
+    }
+
+    /// Before a file loads into the editor: if it is being restored, what to put back after.
+    fn begin_file_open(&mut self, sid: &str, path: &str) -> Option<(bool, usize, bool)> {
+        let before = self
+            .restoring_files
+            .remove(&(sid.to_string(), path.to_string()))
+            .map(|_| (self.editor.visible, self.editor.active, self.editor.docs.is_empty()));
+        if before.is_none() {
+            // A file the user opened is the front one now.
+            self.restore_active_file = None;
+        }
+        before
+    }
+
+    /// A restored file doesn't show the editor or take the front tab from the file that was
+    /// in front when the app closed.
+    fn end_file_open(&mut self, before: Option<(bool, usize, bool)>, sid: &str, path: &str) {
+        let Some((visible, active, was_empty)) = before else { return };
+        if !self.tabs.is_empty() {
+            self.editor.visible = visible;
+        }
+        let Some(idx) = self.editor.docs.iter().position(|d| d.session_id == sid && d.path == path) else { return };
+        self.editor.docs[idx].want_focus = false;
+        let wanted = self.restore_active_file.as_ref().is_some_and(|f| self.is_saved_file(f, sid, path));
+        if wanted {
+            self.editor.active = idx;
+            self.restore_active_file = None;
+        } else if !was_empty {
+            self.editor.active = active.min(self.editor.docs.len() - 1);
+        }
+    }
+
+    /// Sends restored SSH terminals back to their folder and reopens their files once connected.
+    fn run_ssh_restores(&mut self, actions: &mut Vec<AppAction>) {
+        // A terminal that never came (the host needs details first) restores nothing.
+        self.ssh_restore_panes.retain(|_, r| r.started.elapsed() < Duration::from_secs(300));
+        if self.ssh_restores.is_empty() {
+            return;
+        }
+        let ids: Vec<SessionId> = self.ssh_restores.keys().cloned().collect();
+        for sid in ids {
+            let sess = self.manager.get_session(&sid);
+            let status = sess.as_ref().map(|s| s.status());
+            let Some(r) = self.ssh_restores.get_mut(&sid) else { continue };
+            let gave_up = match &status {
+                None | Some(ams_core::SessionStatus::Exited(_) | ams_core::SessionStatus::Error(_)) => true,
+                Some(ams_core::SessionStatus::Connected) => false,
+                // Waiting on a password or a slow host.
+                Some(_) => r.started.elapsed() > Duration::from_secs(300),
+            };
+            if gave_up {
+                self.ssh_restores.remove(&sid);
+                continue;
+            }
+            let (Some(sess), Some(ams_core::SessionStatus::Connected)) = (sess, status) else { continue };
+            let since = *r.connected_at.get_or_insert_with(Instant::now);
+            for path in std::mem::take(&mut r.files) {
+                self.restoring_files.insert((sid.clone(), path.clone()), Instant::now());
+                let file_name = path.rsplit('/').next().unwrap_or(&path).to_string();
+                actions.push(AppAction::SftpOpenPreview { session_id: sid.clone(), remote_path: path, file_name });
+            }
+            // Wait for the prompt (or a moment, for prompts that don't show the folder).
+            let here = sess.detected_cwd();
+            if here.is_none() && since.elapsed() < Duration::from_secs(3) {
+                continue;
+            }
+            let r = self.ssh_restores.remove(&sid).expect("restore present");
+            if let Some(cwd) = r.cwd
+                && here.as_deref().map(str::trim) != Some(cwd.as_str())
+                && let Some(line) = ssh_cd_line(&cwd)
+            {
+                self.runtime.spawn(async move {
+                    let _ = sess.send_input(&line).await;
+                });
+            }
+        }
+        if let Some(c) = &self.egui_ctx {
+            c.request_repaint_after(Duration::from_millis(250));
+        }
     }
 
     /// A tab's layout for saving: panes that can't be reopened and editor tiles drop out.
@@ -1279,7 +1463,7 @@ impl AmsTermApp {
             .panes
             .iter()
             .map(|e| match e {
-                WorkspaceEntry::Ssh { saved_id } if self.manager.get_saved_session(saved_id).is_none() => None,
+                WorkspaceEntry::Ssh { saved_id, .. } if self.manager.get_saved_session(saved_id).is_none() => None,
                 _ => Some(self.alloc_pane_id()),
             })
             .collect();
@@ -1292,10 +1476,9 @@ impl AmsTermApp {
             tab.pane_sessions.insert(*pid, None);
         }
         tab.tiles = tiles;
-        // Hide again what was hidden, in the same order, so each panel keeps its place. The
-        // editor starts hidden too: files reopen in the background (see `restore_workspace`).
-        let kinds = saved.hidden.iter().filter_map(tile_kind_of).chain([TileKind::Editor, TileKind::EditorSide]);
-        for kind in kinds {
+        // Hide again what was hidden, in the same order, so each panel keeps its place. An
+        // editor that was on screen stays, and shows once its files load.
+        for kind in saved.hidden.iter().filter_map(tile_kind_of) {
             if tab.tiles.contains(&kind) {
                 tab.hide_tile(kind);
             }
@@ -1304,7 +1487,7 @@ impl AmsTermApp {
         tab.panels = Some(TabPanels {
             sessions: has(TileKind::Sessions),
             files: has(TileKind::Files),
-            editor: false,
+            editor: has(TileKind::Editor),
         });
         self.tabs.push(tab);
         if focus {
@@ -1314,11 +1497,17 @@ impl AmsTermApp {
             let Some(pid) = pid else { continue };
             let target = Some((tab_id, pid));
             match entry {
-                WorkspaceEntry::Local { shell } => {
+                WorkspaceEntry::Local { shell, cwd } => {
                     let shell = self.saved_shell_hint(shell);
-                    self.spawn_local_into(&shell, None, target, focus && pid == first_pid)
+                    self.spawn_local_inner(&shell, None, target, focus && pid == first_pid, None, cwd.clone())
                 }
-                WorkspaceEntry::Ssh { saved_id } => self.launch_saved(saved_id, target),
+                WorkspaceEntry::Ssh { saved_id, cwd } => {
+                    self.ssh_restore_panes.insert(
+                        (tab_id, pid),
+                        SshRestore { saved_id: saved_id.clone(), cwd: cwd.clone(), files: Vec::new(), started: Instant::now(), connected_at: None },
+                    );
+                    self.launch_saved(saved_id, target)
+                }
             }
         }
         true
@@ -1333,29 +1522,58 @@ impl AmsTermApp {
             let mut sids = Vec::new();
             tab.collect_session_ids(&mut sids);
             for sid in sids {
-                let Some(sess) = self.manager.get_session(&sid) else { continue };
-                let entry = match &sess.kind {
-                    ams_core::SessionKind::Local { shell, .. } => WorkspaceEntry::Local {
-                        shell: shell.hint(),
-                    },
-                    ams_core::SessionKind::Ssh { saved_id: Some(id), .. } => {
-                        WorkspaceEntry::Ssh { saved_id: id.clone() }
-                    }
-                    _ => continue,
-                };
+                let Some(entry) = self.workspace_entry_for(&sid) else { continue };
                 if ti == self.active_tab_idx {
                     active = entries.len();
                 }
                 entries.push(entry);
             }
         }
-        let files: Vec<String> = self
-            .editor
-            .docs
-            .iter()
-            .filter(|d| d.session_id.is_empty() && !d.path.contains("://"))
-            .map(|d| d.path.clone())
-            .collect();
+        let (mut files, mut remote_files, mut active_file) = (Vec::new(), Vec::new(), None);
+        for (i, d) in self.editor.docs.iter().enumerate() {
+            let Some(f) = self.saved_file_of(d) else { continue };
+            if i == self.editor.active {
+                active_file = Some(f.clone());
+            }
+            if !f.saved_id.is_empty() {
+                if !remote_files.contains(&f) {
+                    remote_files.push(f);
+                }
+            } else if !files.contains(&f.path) {
+                files.push(f.path);
+            }
+        }
+        // Files still being restored stay on the list.
+        for ((sid, path), _) in self.restoring_files.iter().filter(|(_, at)| at.elapsed() < Duration::from_secs(60)) {
+            let saved_id = match self.manager.get_session(sid).map(|s| s.kind.clone()) {
+                _ if sid.is_empty() => String::new(),
+                Some(ams_core::SessionKind::Ssh { saved_id: Some(id), .. }) => id,
+                _ => continue,
+            };
+            let f = ams_core::SavedFile { saved_id, path: path.clone() };
+            if f.saved_id.is_empty() {
+                if !files.contains(&f.path) {
+                    files.push(f.path);
+                }
+            } else if !remote_files.contains(&f) {
+                remote_files.push(f);
+            }
+        }
+        for r in self.ssh_restores.values().chain(self.ssh_restore_panes.values()) {
+            for path in &r.files {
+                let f = ams_core::SavedFile { saved_id: r.saved_id.clone(), path: path.clone() };
+                if !remote_files.contains(&f) {
+                    remote_files.push(f);
+                }
+            }
+        }
+        // The front file is still on its way: it stays the front one.
+        if let Some(f) = &self.restore_active_file
+            && !self.editor.docs.iter().any(|d| self.is_saved_file(f, &d.session_id, &d.path))
+            && (files.contains(&f.path) && f.saved_id.is_empty() || remote_files.contains(f))
+        {
+            active_file = Some(f.clone());
+        }
         let mut tabs = Vec::new();
         let mut tab_active = 0usize;
         for (ti, tab) in self.tabs.iter().enumerate() {
@@ -1370,6 +1588,8 @@ impl AmsTermApp {
         if cur.workspace == entries
             && cur.workspace_active == active
             && cur.workspace_files == files
+            && cur.workspace_remote_files == remote_files
+            && cur.workspace_active_file == active_file
             && cur.workspace_tabs == tabs
             && cur.workspace_tab_active == tab_active
         {
@@ -1379,6 +1599,8 @@ impl AmsTermApp {
             s.workspace = entries;
             s.workspace_active = active;
             s.workspace_files = files;
+            s.workspace_remote_files = remote_files;
+            s.workspace_active_file = active_file;
             s.workspace_tabs = tabs;
             s.workspace_tab_active = tab_active;
         });
@@ -1394,6 +1616,8 @@ impl AmsTermApp {
         self.workspace_autosave_at = Instant::now();
         let starting = self.tabs.iter().any(|t| t.pane_sessions.values().any(|s| s.is_none()));
         if !starting {
+            self.restoring_files.retain(|_, at| at.elapsed() < Duration::from_secs(60));
+            self.refresh_term_cwds();
             self.save_workspace();
         }
     }
@@ -1501,9 +1725,10 @@ impl AmsTermApp {
         target_pane: Option<(u64, PaneId)>,
         focus: bool,
     ) {
-        self.spawn_local_inner(shell, title, target_pane, focus, None);
+        self.spawn_local_inner(shell, title, target_pane, focus, None, None);
     }
 
+    /// `cwd`: the folder to start in (a Windows path, or a Linux one for WSL).
     fn spawn_local_inner(
         &self,
         shell: &str,
@@ -1511,6 +1736,7 @@ impl AmsTermApp {
         target_pane: Option<(u64, PaneId)>,
         focus: bool,
         reconnect_of: Option<SessionId>,
+        cwd: Option<String>,
     ) {
         let manager = self.manager.clone();
         let tx = self.bg_tx.clone();
@@ -1518,6 +1744,7 @@ impl AmsTermApp {
         let req = OpenLocalRequest {
             shell: Some(shell.to_string()),
             title,
+            cwd,
             ..Default::default()
         };
         self.runtime.spawn(async move {
@@ -1668,6 +1895,9 @@ impl AmsTermApp {
         focus: bool,
     ) {
         let sid = session.id.clone();
+        if let Some(r) = target_pane.and_then(|t| self.ssh_restore_panes.remove(&t)) {
+            self.ssh_restores.insert(sid.clone(), r);
+        }
 
         // Check if this session is already attached to any tab/pane (avoids duplicate tabs when
         // both sync_external_sessions and BgMessage::SessionOpened observe the same session).
@@ -1860,6 +2090,7 @@ impl AmsTermApp {
                     self.sidebar.sftp.loading = false;
                     let origin = self.session_origin(&session_id);
                     let (sid, path) = (session_id.clone(), remote_path.clone());
+                    let restoring = self.begin_file_open(&sid, &path);
                     let before = self.editor.docs.len();
                     if let Some(note) = self.editor.open_remote(
                         session_id,
@@ -1891,6 +2122,7 @@ impl AmsTermApp {
                             self.restore_position(id);
                         }
                     }
+                    self.end_file_open(restoring, &sid, &path);
                 }
                 BgMessage::EditorLocalLoaded {
                     path,
@@ -1899,7 +2131,11 @@ impl AmsTermApp {
                     stamp,
                     goto_line,
                 } => {
-                    self.show_home = false;
+                    let restoring = self.begin_file_open("", &path);
+                    // A file restored beside tabs opens behind the home screen if that is up.
+                    if restoring.is_none() || self.tabs.is_empty() {
+                        self.show_home = false;
+                    }
                     let before = self.editor.docs.len();
                     let path_cmp = path.clone();
                     if let Some(note) = self.editor.open_remote(
@@ -1925,6 +2161,7 @@ impl AmsTermApp {
                             self.restore_position(id);
                         }
                     }
+                    self.end_file_open(restoring, "", &path_cmp);
                     if let Some(c) = self.egui_ctx.clone() {
                         c.request_repaint();
                     }
@@ -1939,7 +2176,11 @@ impl AmsTermApp {
                     height,
                 } => {
                     self.sidebar.sftp.loading = false;
-                    self.show_home = false;
+                    let restoring = self.begin_file_open(&session_id, &path);
+                    if restoring.is_none() || self.tabs.is_empty() {
+                        self.show_home = false;
+                    }
+                    let (sid, path_cmp) = (session_id.clone(), path.clone());
                     let origin = if session_id.is_empty() {
                         ("This PC".to_string(), String::new())
                     } else {
@@ -1955,6 +2196,7 @@ impl AmsTermApp {
                         width,
                         height,
                     );
+                    self.end_file_open(restoring, &sid, &path_cmp);
                     if let Some(c) = self.egui_ctx.clone() {
                         c.request_repaint();
                     }
@@ -2135,6 +2377,7 @@ impl AmsTermApp {
         }
         let tab = self.tabs.remove(tab_idx);
         self.tab_custom_titles.remove(&tab.id);
+        self.ssh_restore_panes.retain(|(tid, _), _| *tid != tab.id);
         if self
             .renaming_tab
             .as_ref()
@@ -3815,8 +4058,10 @@ impl AmsTermApp {
                 AppAction::MoveSessionToFolder { id, folder } => {
                     if let Some(mut s) = self.manager.get_saved_session(&id) {
                         s.folder = folder.trim().to_string();
+                        let to = if s.folder.is_empty() { "Saved sessions".to_string() } else { s.folder.clone() };
+                        let msg = format!("{} moved to {to}", s.name);
                         let _ = self.manager.upsert_saved_session(s);
-                        self.set_toast("Session moved");
+                        self.set_toast(msg);
                     }
                 }
                 AppAction::ToggleFavorite(id) => {
@@ -4838,7 +5083,8 @@ impl AmsTermApp {
                             ams_core::SessionKind::Local { shell, .. } => {
                                 self.reconnecting.insert(old_sid.clone());
                                 let hint = shell.hint();
-                                self.spawn_local_inner(&hint, None, target, true, Some(old_sid));
+                                let cwd = self.term_cwds.get(&old_sid).cloned();
+                                self.spawn_local_inner(&hint, None, target, true, Some(old_sid), cwd);
                             }
                         }
                     }
@@ -5817,6 +6063,7 @@ impl AmsTermApp {
 
         self.autosave_workspace();
         let mut actions = Vec::new();
+        self.run_ssh_restores(&mut actions);
         self.handle_global_shortcuts(&ctx, &mut actions);
 
         // Files dropped onto the window open in the built-in editor.
@@ -7341,7 +7588,9 @@ impl AmsTermApp {
                     screen.max,
                 ));
 
-                if self.show_home || self.tabs.is_empty() {
+                // With no tabs, open files still show: the editor takes the whole width.
+                let no_tabs = self.tabs.is_empty();
+                if self.show_home || (no_tabs && !self.editor.is_active()) {
                     self.editor.can_split = false;
                     self.editor.split = false;
                     let (content_rect, _) =
@@ -7389,15 +7638,15 @@ impl AmsTermApp {
                 }
 
                 // Active workspace tab: unified 2D BSP tiling mode (or Monocle F7 full-width editor).
-                self.editor.can_split = true;
-                if std::mem::take(&mut self.editor.grab) && self.tile_drag.is_none() {
+                self.editor.can_split = !no_tabs;
+                if std::mem::take(&mut self.editor.grab) && self.tile_drag.is_none() && !no_tabs {
                     self.editor_split = true;
                     self.tile_drag =
                         Some((TileKind::Editor, TileKind::Editor.label().to_string()));
                 }
-                self.editor.split = self.editor_split;
+                self.editor.split = self.editor_split && !no_tabs;
                 let editor_shown = self.editor.is_active();
-                let split_mode = editor_shown && self.editor_split;
+                let split_mode = editor_shown && self.editor_split && !no_tabs;
                 let tiles_rect = Rect::from_min_max(
                     Pos2::new(body.left() + crate::columns::edge(), body.top()),
                     Pos2::new(body.right() - crate::columns::edge(), body.bottom()),
@@ -8700,6 +8949,7 @@ impl eframe::App for AmsTermApp {
     }
 
     fn on_exit(&mut self) {
+        self.refresh_term_cwds();
         self.save_workspace();
         self.manager.flush_settings();
         if let Some(cb) = self.on_exit_cb.take() {
@@ -9892,6 +10142,52 @@ fn terminal_path_arg(path: &str, shell: &ShellType) -> String {
     }
 }
 
+/// Where a restored local terminal starts, from the folder it last reported: a Windows folder
+/// for Windows shells (`C:\src`, also Git Bash's `/c/src`), a Linux path for WSL. `None` for
+/// the home folder or a path that can't be told.
+fn local_restore_cwd(shell: &ShellType, raw: &str, home: Option<&str>) -> Option<String> {
+    let raw = raw.trim();
+    let b = raw.as_bytes();
+    let path = match shell {
+        ShellType::Wsl(_) => return (raw.starts_with('/') || raw.starts_with("~/")).then(|| raw.to_string()),
+        ShellType::PosixSsh => return None,
+        _ if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' => raw.to_string(),
+        _ if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' => raw[1..].to_string(),
+        _ if b.len() >= 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && (b.len() == 2 || b[2] == b'/') => {
+            format!("{}:{}", raw[1..2].to_ascii_uppercase(), &raw[2..])
+        }
+        _ => match (raw.strip_prefix("~/"), home) {
+            (Some(rest), Some(home)) if !rest.is_empty() => format!("{home}/{rest}"),
+            _ => return None,
+        },
+    };
+    let mut p = path.replace('/', "\\");
+    if p.len() == 2 {
+        p.push('\\');
+    }
+    Some(p)
+}
+
+/// What to type into a restored SSH terminal to get back to `cwd`: `None` for the home folder
+/// or a path that isn't POSIX. The leading space keeps it out of the shell history.
+fn ssh_cd_line(cwd: &str) -> Option<String> {
+    let cwd = cwd.trim();
+    let target = match cwd.strip_prefix("~/") {
+        Some("") => return None,
+        Some(rest) => format!("~/{}", shell_quote(rest)),
+        None if cwd.starts_with('/') => shell_quote(cwd),
+        None => return None,
+    };
+    Some(format!(" cd {target}\r"))
+}
+
+/// A Windows terminal's Files path (`/C:/src/a.rs`) as a Windows path.
+fn windows_local_path(path: &str) -> Option<String> {
+    let b = path.as_bytes();
+    (b.len() > 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' && b[3] == b'/')
+        .then(|| path[1..].replace('/', "\\"))
+}
+
 fn shell_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
@@ -10513,5 +10809,30 @@ mod editor_layout_tests {
         assert_eq!(format!("{:?}", restored.tiles), on_screen);
         restored.sync_panels(true, true, true, 2000.0, &w, 0.5);
         assert_eq!(format!("{:?}", restored.tiles), everything);
+    }
+
+    #[test]
+    fn restored_terminals_start_in_the_folder_they_were_in() {
+        let home = Some(r"C:\Users\me");
+        let ps = ShellType::PowerShell;
+        assert_eq!(local_restore_cwd(&ps, r"C:\Users\me\src", home).as_deref(), Some(r"C:\Users\me\src"));
+        assert_eq!(local_restore_cwd(&ps, "D:", home).as_deref(), Some(r"D:\"));
+        assert_eq!(local_restore_cwd(&ShellType::Bash, "/c/Users/me/src", home).as_deref(), Some(r"C:\Users\me\src"));
+        assert_eq!(local_restore_cwd(&ShellType::Bash, "/d", home).as_deref(), Some(r"D:\"));
+        assert_eq!(local_restore_cwd(&ShellType::Bash, "~/src", home).as_deref(), Some(r"C:\Users\me\src"));
+        assert_eq!(local_restore_cwd(&ShellType::Bash, "/usr/bin", home), None, "Git's own folders have no Windows path here");
+        assert_eq!(local_restore_cwd(&ShellType::Cmd, "/C:/src", home).as_deref(), Some(r"C:\src"));
+        let wsl = ShellType::Wsl("Ubuntu".into());
+        assert_eq!(local_restore_cwd(&wsl, "~/src", home).as_deref(), Some("~/src"));
+        assert_eq!(local_restore_cwd(&wsl, "/mnt/c/x", home).as_deref(), Some("/mnt/c/x"));
+        assert_eq!(local_restore_cwd(&wsl, "~", home), None, "home is where WSL starts anyway");
+
+        assert_eq!(ssh_cd_line("/var/log").as_deref(), Some(" cd '/var/log'\r"));
+        assert_eq!(ssh_cd_line("~/my app").as_deref(), Some(" cd ~/'my app'\r"));
+        assert_eq!(ssh_cd_line("~"), None);
+        assert_eq!(ssh_cd_line(r"C:\Users"), None);
+
+        assert_eq!(windows_local_path("/C:/src/a.rs").as_deref(), Some(r"C:\src\a.rs"));
+        assert_eq!(windows_local_path("/home/me/a.rs"), None);
     }
 }

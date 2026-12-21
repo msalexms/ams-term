@@ -67,6 +67,7 @@ paused.
 - **Native Windows ConPTY** with automatic shell discovery: Windows PowerShell, PowerShell 7, Command Prompt, Git Bash and every installed **WSL** distribution.
 - **Files for local terminals too:** PowerShell, Command Prompt and Git Bash tabs browse the Windows drives in the Files panel (`/C:/Users/me`, with `/` listing the drives), and WSL tabs browse their distro. The panel follows the folder shown in the prompt.
 - **Panels stay where you put them:** hiding Sessions, Files or the editor and showing them again puts them back in the same place and size, per tab, whatever else you toggled or moved meanwhile.
+- **Pick up where you left off:** closing with tabs open reopens them next time, each terminal in the folder it was in (SSH terminals go back to theirs once connected), with the files that were open in the editor and the one in front. With nothing open, the app starts on the home screen.
 - Built on `alacritty_terminal`, rendered on the GPU:
   - cached row layout;
   - coalesced background draws;
@@ -90,7 +91,7 @@ paused.
 - **X11 forwarding:** start a Windows X server such as VcXsrv with local TCP access and access control enabled. In the SSH profile, enable **Forward X11 applications** and reconnect. The SSH server needs `X11Forwarding yes` and `xauth`. Run a graphical program such as `xclock` on the remote host; SSH sets its `DISPLAY` automatically.
   - Only enable this for trusted hosts: remote applications can interact with the local X display. This opens individual windows, not a remote desktop.
   - The local display defaults to `:0` (127.0.0.1:6000). For a different display, set `DISPLAY` before starting ams-term, e.g. `localhost:1.0`. For cookie authentication, use `XAUTHORITY` or `%USERPROFILE%\.Xauthority`. Keep the X server inaccessible from the network.
-- Sessions can be organized with folders, colour labels, pins and fuzzy search. Click a folder to fold it down to its name (it stays folded after a restart); its **+** adds a new session to that folder. Dropped connections reconnect automatically, and daily backups are made.
+- Sessions can be organized with folders, colour labels, pins and fuzzy search. Click a folder to fold it down to its name (it stays folded after a restart); its **+** adds a new session to that folder. Drag a session onto another folder to move it there. Dropped connections reconnect automatically, and daily backups are made.
 - **Remote file browser** over the same connection:
   - drag the divider down to 190 logical pixels; the toolbar wraps and the file list prioritizes names;
   - multi-select, drag and drop, cut/copy/paste;

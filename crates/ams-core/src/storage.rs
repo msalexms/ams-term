@@ -704,12 +704,30 @@ pub enum CursorStyle {
     Underline,
 }
 
-/// One terminal tab remembered between runs.
+/// One terminal tab remembered between runs. `cwd` is the folder it was in, as the terminal
+/// reported it; versions up to 0.6.4 ignore it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum WorkspaceEntry {
-    Local { shell: String },
-    Ssh { saved_id: String },
+    Local {
+        shell: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+    },
+    Ssh {
+        saved_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+    },
+}
+
+/// A file open in the editor when the app closed: a local path when `saved_id` is empty,
+/// otherwise a remote path on that saved SSH session.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SavedFile {
+    #[serde(default)]
+    pub saved_id: String,
+    pub path: String,
 }
 
 /// A tab's tiling layout remembered between runs; `Pane` indexes `SavedTab::panes`.
@@ -822,6 +840,10 @@ pub struct AppSettings {
     pub workspace: Vec<WorkspaceEntry>,
     pub workspace_active: usize,
     pub workspace_files: Vec<String>,
+    /// Remote files open when the app closed; they reopen once their SSH terminal connects.
+    pub workspace_remote_files: Vec<SavedFile>,
+    /// The editor tab that was in front.
+    pub workspace_active_file: Option<SavedFile>,
     /// Tabs with their split layout (newer than `workspace`, which stays as a fallback).
     pub workspace_tabs: Vec<SavedTab>,
     /// Space between the floating islands and around the workspace, in pixels.
@@ -981,6 +1003,8 @@ impl Default for AppSettings {
             workspace: Vec::new(),
             workspace_active: 0,
             workspace_files: Vec::new(),
+            workspace_remote_files: Vec::new(),
+            workspace_active_file: None,
             workspace_tabs: Vec::new(),
             island_gap: 12.0,
             dim_unfocused: true,
@@ -1480,8 +1504,8 @@ created_at = "2026-12-16T21:34:00Z"
     fn workspace_round_trips_through_toml() {
         let mut s = AppSettings::default();
         s.workspace = vec![
-            WorkspaceEntry::Local { shell: "pwsh".into() },
-            WorkspaceEntry::Ssh { saved_id: "abc".into() },
+            WorkspaceEntry::Local { shell: "pwsh".into(), cwd: None },
+            WorkspaceEntry::Ssh { saved_id: "abc".into(), cwd: None },
         ];
         s.workspace_active = 1;
         s.workspace_files = vec!["C:/a.txt".into()];
@@ -1782,8 +1806,8 @@ mod sessions_file_tests {
     fn saved_tab_layout_round_trips_and_old_settings_still_load() {
         let tab = SavedTab {
             panes: vec![
-                WorkspaceEntry::Local { shell: "pwsh".into() },
-                WorkspaceEntry::Ssh { saved_id: "abc".into() },
+                WorkspaceEntry::Local { shell: "pwsh".into(), cwd: Some(r"C:\src".into()) },
+                WorkspaceEntry::Ssh { saved_id: "abc".into(), cwd: None },
             ],
             layout: SavedTile::Split {
                 vertical: false,
@@ -1823,5 +1847,49 @@ mod sessions_file_tests {
         assert!(parsed.workspace_tabs[0].panels.is_none() && parsed.workspace_tabs[0].hidden.is_empty());
         let old: AppSettings = serde_json::from_str(r#"{"workspace_active": 1}"#).unwrap();
         assert!(old.workspace_tabs.is_empty());
+    }
+
+    #[test]
+    fn terminal_folders_and_open_files_load_in_every_version() {
+        let mut settings = AppSettings::default();
+        settings.workspace_tabs = vec![SavedTab {
+            panes: vec![
+                WorkspaceEntry::Local { shell: "wsl:Ubuntu".into(), cwd: Some("~/src".into()) },
+                WorkspaceEntry::Ssh { saved_id: "abc".into(), cwd: Some("/var/log".into()) },
+            ],
+            layout: SavedTile::Pane { idx: 0 },
+            panels: None,
+            hidden: Vec::new(),
+        }];
+        settings.workspace_remote_files = vec![SavedFile { saved_id: "abc".into(), path: "/etc/hosts".into() }];
+        settings.workspace_active_file = Some(SavedFile { saved_id: String::new(), path: r"C:\a.txt".into() });
+        let text = toml::to_string_pretty(&settings).unwrap();
+        let back: AppSettings = toml::from_str(&text).unwrap();
+        assert_eq!(back.workspace_tabs, settings.workspace_tabs);
+        assert_eq!(back.workspace_remote_files, settings.workspace_remote_files);
+        assert_eq!(back.workspace_active_file, settings.workspace_active_file);
+
+        // Version 0.6.4's shape of a tab entry still reads what this version writes.
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "lowercase")]
+        #[allow(dead_code)]
+        enum OldEntry {
+            Local { shell: String },
+            Ssh { saved_id: String },
+        }
+        #[derive(Deserialize)]
+        struct OldTab {
+            panes: Vec<OldEntry>,
+        }
+        #[derive(Deserialize)]
+        struct Old {
+            workspace_tabs: Vec<OldTab>,
+        }
+        let old: Old = toml::from_str(&text).unwrap();
+        assert_eq!(old.workspace_tabs[0].panes.len(), 2);
+        // And what it wrote loads here, without folders.
+        let parsed: AppSettings = toml::from_str("workspace = [{ kind = \"local\", shell = \"pwsh\" }]").unwrap();
+        assert_eq!(parsed.workspace, vec![WorkspaceEntry::Local { shell: "pwsh".into(), cwd: None }]);
+        assert!(parsed.workspace_remote_files.is_empty() && parsed.workspace_active_file.is_none());
     }
 }

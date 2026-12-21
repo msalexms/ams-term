@@ -252,6 +252,17 @@ fn with_default_args(defaults: Vec<String>, extra: &[String]) -> Vec<String> {
     args
 }
 
+/// The cwd of a WSL request when it is a Linux path rather than a Windows folder.
+fn wsl_cwd(req: &OpenLocalRequest) -> Option<&str> {
+    if req.command.as_deref().is_some_and(|c| !c.trim().is_empty()) {
+        return None;
+    }
+    if !matches!(ShellType::from_shell_hint(req.shell.as_deref()), ShellType::Wsl(_)) {
+        return None;
+    }
+    req.cwd.as_deref().map(str::trim).filter(|c| c.starts_with('/') || c.starts_with('~'))
+}
+
 fn resolve_command(req: &OpenLocalRequest) -> (String, Vec<String>) {
     if let Some(command) = req
         .command
@@ -287,6 +298,11 @@ fn resolve_command(req: &OpenLocalRequest) -> (String, Vec<String>) {
             if !distro.is_empty() && !distro.eq_ignore_ascii_case("default") {
                 args.push("-d".to_string());
                 args.push(distro);
+            }
+            // A Linux folder (`~/src`, `/var/log`): WSL starts there, or in `/` if it is gone.
+            if let Some(cwd) = wsl_cwd(req) {
+                args.push("--cd".to_string());
+                args.push(cwd.to_string());
             }
             args.extend(req.args.iter().cloned());
             ("wsl.exe".to_string(), args)
@@ -627,7 +643,7 @@ pub async fn spawn_local_pty(
         .cwd
         .as_deref()
         .map(str::trim)
-        .filter(|cwd| !cwd.is_empty())
+        .filter(|cwd| !cwd.is_empty() && wsl_cwd(req).is_none())
     {
         let path = Path::new(cwd);
         if path.exists() {
@@ -881,6 +897,18 @@ mod tests {
         let (program, args) = resolve_command(&req);
         assert_eq!(program, "wsl.exe");
         assert_eq!(args, vec!["-d".to_string(), "Ubuntu".to_string()]);
+
+        // A restored WSL tab starts in its Linux folder; a Windows folder stays the process cwd.
+        let req = OpenLocalRequest {
+            shell: Some("wsl:Ubuntu".to_string()),
+            cwd: Some("~/src".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(resolve_command(&req).1, ["-d", "Ubuntu", "--cd", "~/src"]);
+        let req = OpenLocalRequest { cwd: Some(r"C:\src".to_string()), ..req };
+        assert_eq!(resolve_command(&req).1, ["-d", "Ubuntu"]);
+        let req = OpenLocalRequest { shell: Some("powershell".to_string()), cwd: Some("/tmp".to_string()), ..req };
+        assert!(wsl_cwd(&req).is_none());
     }
 
     #[tokio::test]

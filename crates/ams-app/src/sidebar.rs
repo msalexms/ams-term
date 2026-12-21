@@ -306,10 +306,10 @@ fn section_title(ui: &mut Ui, title: &str, count: Option<usize>, theme: &AppThem
 }
 
 /// A group of saved sessions: click to fold or unfold it, `+` adds a session to it.
-/// Returns (toggle clicked, add clicked).
+/// Returns (toggle clicked, add clicked, the header, a drop target for dragged sessions).
 /// `can_fold` is false while searching, when every group shows its matches.
 #[allow(clippy::too_many_arguments)]
-fn folder_header(ui: &mut Ui, atlas: &PixelIconAtlas, title: &str, count: usize, open: bool, can_fold: bool, add_tip: &str, theme: &AppTheme) -> (bool, bool) {
+fn folder_header(ui: &mut Ui, atlas: &PixelIconAtlas, title: &str, count: usize, open: bool, can_fold: bool, add_tip: &str, theme: &AppTheme) -> (bool, bool, egui::Response) {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), if can_fold { Sense::click() } else { Sense::hover() });
     let plus_rect = Rect::from_center_size(Pos2::new(rect.right() - 13.0, rect.center().y), Vec2::splat(22.0));
     let plus = ui
@@ -356,7 +356,7 @@ fn folder_header(ui: &mut Ui, atlas: &PixelIconAtlas, title: &str, count: usize,
     let st = Stroke::new(1.6, if plus.hovered() { theme.fg_primary } else { ink });
     painter.line_segment([c + Vec2::new(-4.5, 0.0), c + Vec2::new(4.5, 0.0)], st);
     painter.line_segment([c + Vec2::new(0.0, -4.5), c + Vec2::new(0.0, 4.5)], st);
-    (resp.clicked(), plus.clicked())
+    (resp.clicked(), plus.clicked(), resp)
 }
 
 fn paint_compact_trigger(
@@ -827,7 +827,7 @@ fn render_sessions_tab(
             if !visible_favorites.is_empty() {
                 section_title(ui, "Pinned", Some(visible_favorites.len()), theme);
                 for fav in visible_favorites {
-                    render_saved_session_row(ui, atlas, fav, &folder_names, theme, actions);
+                    render_saved_session_row(ui, atlas, fav, &folder_names, None, theme, actions);
                 }
                 ui.add_space(10.0);
             }
@@ -842,7 +842,7 @@ fn render_sessions_tab(
                     section_title(ui, "Recent", None, theme);
                     for s in recent {
                         ui.push_id(("recent", &s.id), |ui| {
-                            render_saved_session_row(ui, atlas, s, &folder_names, theme, actions);
+                            render_saved_session_row(ui, atlas, s, &folder_names, None, theme, actions);
                         });
                     }
                     ui.add_space(10.0);
@@ -940,7 +940,8 @@ fn render_sessions_tab(
                     let open = !filter.is_empty() || !collapsed.contains(&folder);
                     let can_fold = filter.is_empty();
                     let add_tip = if folder.is_empty() { "New saved session".to_string() } else { format!("New session in {label}") };
-                    let (toggle, add) = ui.push_id(("folder", &folder), |ui| folder_header(ui, atlas, &label, items.len(), open, can_fold, &add_tip, theme)).inner;
+                    let (toggle, add, header) = ui.push_id(("folder", &folder), |ui| folder_header(ui, atlas, &label, items.len(), open, can_fold, &add_tip, theme)).inner;
+                    session_drop_target(ui, &header, &folder, theme, actions);
                     if toggle && filter.is_empty() {
                         actions.push(AppAction::ToggleSessionFolder(folder.clone()));
                     }
@@ -949,13 +950,51 @@ fn render_sessions_tab(
                     }
                     if open {
                         for item in items {
-                            render_saved_session_row(ui, atlas, &item, &folder_names, theme, actions);
+                            render_saved_session_row(ui, atlas, &item, &folder_names, Some(&folder), theme, actions);
                         }
                     }
                     ui.add_space(if open { 8.0 } else { 2.0 });
                 }
             }
+            paint_session_drag(ui, theme);
         });
+}
+
+/// A saved session being dragged onto another folder.
+struct SessionDrag {
+    id: String,
+    name: String,
+    folder: String,
+}
+
+/// Dropping a dragged session on `target` (a folder's header or one of its sessions) moves it
+/// into `folder`.
+fn session_drop_target(ui: &Ui, target: &egui::Response, folder: &str, theme: &AppTheme, actions: &mut Vec<AppAction>) {
+    // Taking a payload clears it whatever its type: leave the Files panel's drags alone.
+    if !egui::DragAndDrop::has_payload_of_type::<SessionDrag>(ui.ctx()) {
+        return;
+    }
+    if target.dnd_hover_payload::<SessionDrag>().is_some_and(|p| p.folder != folder) {
+        ui.painter().rect_stroke(target.rect, CornerRadius::same(7), Stroke::new(1.5, theme.accent), StrokeKind::Inside);
+    }
+    if let Some(p) = target.dnd_release_payload::<SessionDrag>()
+        && p.folder != folder
+    {
+        actions.push(AppAction::MoveSessionToFolder { id: p.id.clone(), folder: folder.to_string() });
+    }
+}
+
+/// The name of the session being dragged, beside the pointer.
+fn paint_session_drag(ui: &Ui, theme: &AppTheme) {
+    let Some(p) = egui::DragAndDrop::payload::<SessionDrag>(ui.ctx()) else { return };
+    let Some(pos) = ui.ctx().pointer_latest_pos() else { return };
+    ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::NULL.with("session_drag_ghost")));
+    let galley = painter.layout_no_wrap(p.name.clone(), FontId::proportional(12.0), theme.fg_primary);
+    let rect = Rect::from_min_size(pos + Vec2::new(14.0, 10.0), galley.size() + Vec2::new(16.0, 10.0));
+    painter.rect_filled(rect, CornerRadius::same(7), theme.bg_surface);
+    painter.rect_stroke(rect, CornerRadius::same(7), Stroke::new(1.0, theme.accent), StrokeKind::Inside);
+    painter.galley(rect.min + Vec2::new(8.0, 5.0), galley, theme.fg_primary);
 }
 
 fn render_active_session_row(
@@ -1110,11 +1149,13 @@ pub fn session_color_name(c: u8) -> &'static str {
     }
 }
 
+/// `drop_folder`: the folder group the row is listed in, which a session dropped on it joins.
 fn render_saved_session_row(
     ui: &mut Ui,
     atlas: &PixelIconAtlas,
     item: &SavedSession,
     folders: &[String],
+    drop_folder: Option<&str>,
     theme: &AppTheme,
     actions: &mut Vec<AppAction>,
 ) {
@@ -1131,9 +1172,15 @@ fn render_saved_session_row(
 
     let (rect, response) = ui.allocate_exact_size(
         Vec2::new(ui.available_width(), TREE_ROW_HEIGHT),
-        Sense::click(),
+        Sense::click_and_drag(),
     );
     let row_id = response.id;
+    if response.drag_started_by(egui::PointerButton::Primary) {
+        response.dnd_set_drag_payload(SessionDrag { id: item.id.clone(), name: item.name.clone(), folder: item.folder.trim().to_string() });
+    }
+    if let Some(folder) = drop_folder {
+        session_drop_target(ui, &response, folder, theme, actions);
+    }
     let response = response
         .on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text(hover.as_str());
