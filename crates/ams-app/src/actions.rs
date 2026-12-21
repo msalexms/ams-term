@@ -392,6 +392,10 @@ pub enum AppAction {
     /// Save even though the file changed on disk/server since we read it.
     EditorSaveForce(u64),
     EditorReload(u64),
+    /// Reads the file again in `encoding` (`reopen`), or saves it in `encoding`.
+    EditorEncoding { doc_id: u64, encoding: crate::text_encoding::TextEncoding, reopen: bool },
+    /// Shows the file's bytes in place of its text.
+    EditorShowHex(u64),
     /// Move the visible window of a huge file.
     EditorWindow(u64, WindowMove),
     /// Look for text in the whole of a huge file (not just the loaded window) and jump to it.

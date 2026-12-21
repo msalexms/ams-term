@@ -109,6 +109,12 @@ paused.
   - goes to a timestamp;
   - bookmarks lines;
   - filters by level.
+- Text in any encoding: UTF-8 and UTF-16 (with or without BOM) and the common Windows and ISO code pages. The encoding is detected on open; the status bar can reopen or save the file in another one. A character the encoding can't hold stops the save instead of being replaced.
+- Other files open in the same tabs, local or remote:
+  - PDFs, page by page with zoom (rendered by Windows);
+  - video and audio (mp4, mkv, webm, mov, mp3, flac, wav…) through Windows' Media Foundation, with play, seek, volume and loop; remote media is downloaded to a temporary copy first;
+  - images: png, jpg, gif, bmp, webp, ico, tiff;
+  - binary files as a hex view with offset, hex and ASCII columns, selection, Ctrl+C as hex and "Go to offset". Any text file can be shown as bytes too.
 
 ### AI agents (MCP)
 - An **MCP Streamable HTTP** endpoint at `http://127.0.0.1:7878/mcp`, plus an `ams-term-mcp.exe` stdio bridge and CLI.

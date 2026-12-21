@@ -33,6 +33,36 @@ use crate::terminal_widget::{TerminalPaneOpts, TerminalViewState, render_termina
 use crate::theme::AppTheme;
 use crate::tiling::{DropTarget, TileKind, TileNode, TileSlot, resolve_drop_target, spatial_neighbor};
 
+/// What a viewer tab is built from, read off the UI thread.
+pub enum ViewerPayload {
+    Hex(Vec<u8>),
+    Pdf(Vec<u8>),
+    /// A local file to play; `true` when it is a downloaded copy to delete on close.
+    Media(std::path::PathBuf, bool),
+}
+
+/// Biggest PDF read into memory to show.
+const MAX_PDF_BYTES: u64 = 256 * 1024 * 1024;
+
+/// The first `max` bytes of a file, and its size.
+async fn read_head(sftp: Option<&Arc<dyn ams_core::SftpClient>>, path: &str, max: usize, done: Option<ams_core::Progress>) -> Result<(Vec<u8>, u64), String> {
+    use tokio::io::AsyncReadExt;
+    match sftp {
+        Some(f) => {
+            let size = f.stat(path).await.map_err(|e| e.to_string())?.size;
+            let bytes = f.read_range(path, 0, (size as usize).min(max), done).await.map_err(|e| e.to_string())?;
+            Ok((bytes, size))
+        }
+        None => {
+            let file = tokio::fs::File::open(path).await.map_err(|e| e.to_string())?;
+            let size = file.metadata().await.map_err(|e| e.to_string())?.len();
+            let mut buf = Vec::new();
+            file.take(max as u64).read_to_end(&mut buf).await.map_err(|e| e.to_string())?;
+            Ok((buf, size))
+        }
+    }
+}
+
 pub enum BgMessage {
     UpdateChecked {
         manual: bool,
@@ -88,6 +118,15 @@ pub enum BgMessage {
         rgba: Vec<u8>,
         width: u32,
         height: u32,
+    },
+    /// A file to show in a viewer tab (PDF, audio/video, bytes). `replace`: in place of its text tab.
+    EditorViewerLoaded {
+        session_id: SessionId,
+        path: String,
+        file_name: String,
+        total: u64,
+        payload: ViewerPayload,
+        replace: bool,
     },
     TransferFinished(u64),
     EditorSaved {
@@ -1113,6 +1152,10 @@ impl AmsTermApp {
 
     /// Daily backup, first-run guide / what's-new, and the background update check.
     fn start_housekeeping(&mut self, settings: &ams_core::AppSettings) {
+        // Copies of remote media left by the last run.
+        std::thread::spawn(|| {
+            let _ = std::fs::remove_dir_all(crate::viewers::temp_dir());
+        });
         if let Some(dir) = ams_core::storage::config_dir() {
             std::thread::spawn(move || {
                 let day = chrono::Local::now().format("%Y-%m-%d").to_string();
@@ -2201,6 +2244,27 @@ impl AmsTermApp {
                         c.request_repaint();
                     }
                 }
+                BgMessage::EditorViewerLoaded { session_id, path, file_name, total, payload, replace } => {
+                    self.sidebar.sftp.loading = false;
+                    let Some(ctx) = self.egui_ctx.clone() else { continue };
+                    let restoring = self.begin_file_open(&session_id, &path);
+                    if restoring.is_none() || self.tabs.is_empty() {
+                        self.show_home = false;
+                    }
+                    use crate::viewers::{Viewer, hex::HexView, media::MediaView, pdf::PdfView};
+                    let viewer = match payload {
+                        ViewerPayload::Hex(bytes) => Viewer::Hex(HexView::new(bytes, total)),
+                        ViewerPayload::Pdf(bytes) => Viewer::Pdf(PdfView::new(bytes, ctx.clone())),
+                        ViewerPayload::Media(file, temp) => {
+                            let copy = temp.then(|| crate::viewers::TempCopy(file.clone()));
+                            Viewer::Media(MediaView::new(file, ctx.clone()), copy)
+                        }
+                    };
+                    let origin = if session_id.is_empty() { ("This PC".to_string(), String::new()) } else { self.session_origin(&session_id) };
+                    self.editor.open_viewer(session_id.clone(), origin, path.clone(), file_name, total as usize, viewer, replace);
+                    self.end_file_open(restoring, &session_id, &path);
+                    ctx.request_repaint();
+                }
                 BgMessage::TransferFinished(id) => {
                     self.transfers.retain(|t| t.id != id);
                 }
@@ -2940,7 +3004,13 @@ impl AmsTermApp {
         if windowed {
             rule.final_newline = false;
         }
-        let (bytes, hash) = prepare_save(doc, &rule);
+        let (bytes, hash) = match prepare_save(doc, &rule) {
+            Ok(v) => v,
+            Err(e) => {
+                self.set_error_toast(format!("Not saved: {e}"));
+                return;
+            }
+        };
         let (sid, path, known) = (doc.session_id.clone(), doc.path.clone(), doc.stamp);
         let slice = windowed.then_some((doc.win_start, doc.size_bytes as u64));
         let sftp = if sid.is_empty() {
@@ -3657,70 +3727,99 @@ impl AmsTermApp {
         let tx = self.bg_tx.clone();
         let ctx = self.egui_ctx.clone();
         let is_img = is_image_filename(&name);
+        let (is_pdf, is_media) = (crate::viewers::is_pdf(&name), crate::viewers::is_media(&name));
         self.runtime.spawn(async move {
             // Metadata is read once, off the UI thread; the size/binary checks run here too.
-            let limit = if is_img { MAX_IMAGE_BYTES } else { MAX_EDIT_BYTES };
-            match tokio::fs::metadata(&path).await {
-                Ok(m) if m.len() as usize > limit => {
-                    let _ = tx.send(BgMessage::ErrorToast(format!("{name} is too large to open")));
-                }
+            let viewer = |total: u64, payload: ViewerPayload| BgMessage::EditorViewerLoaded {
+                session_id: String::new(),
+                path: path.clone(),
+                file_name: name.clone(),
+                total,
+                payload,
+                replace: false,
+            };
+            let msg = match tokio::fs::metadata(&path).await {
+                Err(e) => BgMessage::ErrorToast(format!("Cannot open {name}: {e}")),
+                Ok(m) if is_media => viewer(m.len(), ViewerPayload::Media(std::path::PathBuf::from(&path), false)),
+                Ok(m) if is_pdf && m.len() > MAX_PDF_BYTES => BgMessage::ErrorToast(format!("{name} is too large to open")),
+                Ok(m) if is_pdf => match tokio::fs::read(&path).await {
+                    Ok(bytes) => viewer(m.len(), ViewerPayload::Pdf(bytes)),
+                    Err(e) => BgMessage::ErrorToast(format!("Cannot open {name}: {e}")),
+                },
+                Ok(m) if is_img && m.len() as usize > MAX_IMAGE_BYTES => BgMessage::ErrorToast(format!("{name} is too large to open")),
+                // Too big for the text editor: a binary file still shows its first bytes.
+                Ok(m) if m.len() as usize > MAX_EDIT_BYTES => match read_head(None, &path, crate::viewers::hex::MAX_HEX_BYTES, None).await {
+                    Ok((bytes, total)) if crate::text_encoding::looks_binary(&bytes) => viewer(total, ViewerPayload::Hex(bytes)),
+                    Ok(_) => BgMessage::ErrorToast(format!("{name} is too large to open")),
+                    Err(e) => BgMessage::ErrorToast(format!("Cannot open {name}: {e}")),
+                },
                 Ok(m) => {
                     let local_stamp = meta_stamp(&m);
                     match tokio::fs::read(&path).await {
                         Ok(bytes) if is_img => {
                             let size_bytes = bytes.len();
-                            let decoded =
-                                tokio::task::spawn_blocking(move || decode_image_rgba(&bytes)).await;
-                            match decoded {
-                                Ok(Ok((rgba, width, height))) => {
-                                    let _ = tx.send(BgMessage::EditorImageLoaded {
-                                        session_id: String::new(),
-                                        path,
-                                        file_name: name,
-                                        size_bytes,
-                                        rgba,
-                                        width,
-                                        height,
-                                    });
-                                    if let Some(c) = ctx {
-                                        c.request_repaint();
-                                    }
-                                }
-                                Ok(Err(e)) => {
-                                    let _ = tx.send(BgMessage::ErrorToast(format!(
-                                        "Cannot decode {name}: {e}"
-                                    )));
-                                }
-                                Err(e) => {
-                                    let _ = tx.send(BgMessage::ErrorToast(format!(
-                                        "Cannot decode {name}: {e}"
-                                    )));
-                                }
+                            match tokio::task::spawn_blocking(move || decode_image_rgba(&bytes)).await {
+                                Ok(Ok((rgba, width, height))) => BgMessage::EditorImageLoaded {
+                                    session_id: String::new(),
+                                    path: path.clone(),
+                                    file_name: name.clone(),
+                                    size_bytes,
+                                    rgba,
+                                    width,
+                                    height,
+                                },
+                                Ok(Err(e)) => BgMessage::ErrorToast(format!("Cannot decode {name}: {e}")),
+                                Err(e) => BgMessage::ErrorToast(format!("Cannot decode {name}: {e}")),
                             }
                         }
-                        Ok(bytes) if bytes.iter().take(8192).any(|b| *b == 0) => {
-                            let _ = tx.send(BgMessage::ErrorToast(format!("{name} looks binary")));
-                        }
-                        Ok(bytes) => {
-                            let _ = tx.send(BgMessage::EditorLocalLoaded {
-                                path,
-                                file_name: name,
-                                bytes,
-                                stamp: local_stamp,
-                                goto_line: None,
-                            });
-                            if let Some(c) = ctx {
-                                c.request_repaint();
-                            }
-                        }
-                        Err(e) => {
-                            let _ = tx.send(BgMessage::ErrorToast(format!("Cannot open {name}: {e}")));
-                        }
+                        Ok(bytes) if crate::text_encoding::looks_binary(&bytes) => viewer(m.len(), ViewerPayload::Hex(bytes)),
+                        Ok(bytes) => BgMessage::EditorLocalLoaded {
+                            path: path.clone(),
+                            file_name: name.clone(),
+                            bytes,
+                            stamp: local_stamp,
+                            goto_line: None,
+                        },
+                        Err(e) => BgMessage::ErrorToast(format!("Cannot open {name}: {e}")),
                     }
                 }
-                Err(e) => {
-                    let _ = tx.send(BgMessage::ErrorToast(format!("Cannot open {name}: {e}")));
+            };
+            let _ = tx.send(msg);
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+        });
+    }
+
+    /// Shows the bytes of the file behind text tab `doc_id` in place of its text.
+    fn editor_show_hex(&mut self, doc_id: u64) {
+        let Some(d) = self.editor.docs.iter().find(|d| d.id == doc_id) else { return };
+        if d.dirty {
+            self.set_error_toast("Save or undo your changes first");
+            return;
+        }
+        let (sid, path, name) = (d.session_id.clone(), d.path.clone(), d.name.clone());
+        let sftp = if sid.is_empty() {
+            None
+        } else {
+            match self.manager.get_session(&sid).and_then(|s| s.sftp()) {
+                Some(f) => Some(f),
+                None => {
+                    self.set_error_toast("The SSH session is closed");
+                    return;
                 }
+            }
+        };
+        let tx = self.bg_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        self.runtime.spawn(async move {
+            let msg = match read_head(sftp.as_ref(), &path, crate::viewers::hex::MAX_HEX_BYTES, None).await {
+                Ok((bytes, total)) => BgMessage::EditorViewerLoaded { session_id: sid, path, file_name: name, total, payload: ViewerPayload::Hex(bytes), replace: true },
+                Err(e) => BgMessage::ErrorToast(format!("Cannot read {name}: {e}")),
+            };
+            let _ = tx.send(msg);
+            if let Some(c) = ctx {
+                c.request_repaint();
             }
         });
     }
@@ -3752,14 +3851,50 @@ impl AmsTermApp {
         let Some(sess) = self.manager.get_session(&session_id) else {
             return;
         };
+        // Media in a Windows terminal's Files panel is on this PC: play it in place, no copy.
+        if crate::viewers::is_media(&file_name)
+            && matches!(&sess.kind, ams_core::SessionKind::Local { shell, .. } if !matches!(shell, ShellType::Wsl(_)))
+            && let Some(local) = windows_local_path(&remote_path)
+        {
+            self.open_local_path(&local);
+            return;
+        }
         let Some(sftp) = sess.sftp() else { return };
         let (tid, done, total, cancel) = self.begin_transfer(format!("Opening {file_name}"));
         let tx = self.bg_tx.clone();
         let ctx2 = ctx.clone();
         let is_img = is_image_filename(&file_name);
+        let (is_pdf, is_media) = (crate::viewers::is_pdf(&file_name), crate::viewers::is_media(&file_name));
         self.runtime.spawn(async move {
             use std::sync::atomic::Ordering;
-            if is_img {
+            if is_pdf || is_media {
+                // Media plays from a local copy; a PDF is read into memory.
+                let outcome: Result<(u64, ViewerPayload), String> = async {
+                    let st = sftp.stat(&remote_path).await.map_err(|e| e.to_string())?;
+                    total.store(st.size, Ordering::Relaxed);
+                    if is_pdf {
+                        if st.size > MAX_PDF_BYTES {
+                            return Err(format!("{file_name} is too large to open"));
+                        }
+                        let bytes = sftp.read_range(&remote_path, 0, st.size as usize, Some(done)).await.map_err(|e| e.to_string())?;
+                        return Ok((st.size, ViewerPayload::Pdf(bytes)));
+                    }
+                    let dir = crate::viewers::temp_dir();
+                    tokio::fs::create_dir_all(&dir).await.map_err(|e| e.to_string())?;
+                    let local = dir.join(format!("{}-{file_name}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+                    if let Err(e) = sftp.download_file_cancellable(&remote_path, &local, Some(done), Some(cancel.clone())).await {
+                        let _ = tokio::fs::remove_file(&local).await;
+                        return Err(e.to_string());
+                    }
+                    Ok((st.size, ViewerPayload::Media(local, true)))
+                }
+                .await;
+                let _ = tx.send(match outcome {
+                    Ok((size, payload)) => BgMessage::EditorViewerLoaded { session_id, path: remote_path, file_name, total: size, payload, replace: false },
+                    Err(e) if e.contains(ams_core::CANCELLED_MSG) => BgMessage::InfoToast("Open cancelled".to_string()),
+                    Err(e) => BgMessage::ErrorToast(e),
+                });
+            } else if is_img {
                 let outcome: Result<(usize, Vec<u8>, u32, u32), String> = async {
                     let st = sftp.stat(&remote_path).await.map_err(|e| e.to_string())?;
                     if st.size as usize > MAX_IMAGE_BYTES {
@@ -3807,12 +3942,30 @@ impl AmsTermApp {
                         .and_then(|f| {
                             if cancel.load(Ordering::Relaxed) {
                                 Err(ams_core::CANCELLED_MSG.to_string())
-                            } else if f.bytes.iter().take(8192).any(|b| *b == 0) {
-                                Err(format!("{file_name} looks binary — download it instead"))
                             } else {
                                 Ok(f)
                             }
                         });
+                // Not text: its bytes, from the start of the file.
+                let outcome = match outcome {
+                    Ok(f) if crate::text_encoding::looks_binary(&f.bytes) => {
+                        let head = match f.tail_of {
+                            Some(_) => read_head(Some(&sftp), &remote_path, crate::viewers::hex::MAX_HEX_BYTES, None).await,
+                            None => Ok((f.bytes, f.tail_of.unwrap_or(0))),
+                        };
+                        match head {
+                            Ok((bytes, size)) => {
+                                let total = size.max(bytes.len() as u64);
+                                let _ = tx.send(BgMessage::EditorViewerLoaded { session_id, path: remote_path, file_name, total, payload: ViewerPayload::Hex(bytes), replace: false });
+                                let _ = tx.send(BgMessage::TransferFinished(tid));
+                                ctx2.request_repaint();
+                                return;
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                    other => other,
+                };
                 match outcome {
                     Ok(f) => {
                         let _ = tx.send(BgMessage::EditorLoaded {
@@ -4531,6 +4684,28 @@ impl AmsTermApp {
                     self.editor_save(doc_id, true, ctx);
                 }
                 AppAction::EditorReload(doc_id) => self.editor_reload(doc_id, ctx),
+                AppAction::EditorShowHex(doc_id) => self.editor_show_hex(doc_id),
+                AppAction::EditorEncoding { doc_id, encoding, reopen } => {
+                    let Some(d) = self.editor.doc_mut(doc_id) else { continue };
+                    if reopen {
+                        if d.dirty {
+                            self.set_error_toast("Save or undo your changes first");
+                            continue;
+                        }
+                        d.encoding = encoding;
+                        d.read_only = false;
+                        self.editor_reload(doc_id, ctx);
+                    } else {
+                        let text = if d.crlf { d.content.replace('\n', "\r\n") } else { d.content.clone() };
+                        if let Err(e) = crate::text_encoding::encode(&text, encoding, false) {
+                            self.set_error_toast(e);
+                            continue;
+                        }
+                        d.encoding = encoding;
+                        d.dirty = true;
+                        self.editor_save(doc_id, false, ctx);
+                    }
+                }
                 AppAction::EditorWindow(doc_id, mv) => self.editor_move_window(doc_id, mv, ctx),
                 AppAction::EditorFindFile { doc_id, query, case_sensitive, forward, from } => {
                     self.editor_find_file(doc_id, query, case_sensitive, forward, from, ctx)

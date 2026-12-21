@@ -15,6 +15,7 @@ use egui::{
 use crate::actions::{AppAction, WindowMove};
 use crate::pixel_icons::{PixelIcon, PixelIconAtlas};
 use crate::syntax::{self, LANGS, Lang, Palette};
+use crate::text_encoding::{self, TextEncoding};
 use crate::theme::AppTheme;
 
 pub const MAX_EDIT_BYTES: usize = 4 * 1024 * 1024;
@@ -27,7 +28,9 @@ const FIND_H: f32 = 40.0;
 
 pub fn is_image_filename(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg")
+    ["png", "jpg", "jpeg", "gif", "bmp", "webp", "ico", "tif", "tiff"]
+        .iter()
+        .any(|ext| lower.rsplit_once('.').is_some_and(|(_, e)| e == *ext))
 }
 
 fn is_json_filename(name: &str) -> bool {
@@ -200,6 +203,10 @@ pub struct EditorDoc {
     mini: Option<(u64, usize, Vec<(f32, u8)>)>,
     /// Quick Look image preview payload (when non-`None`, renders image viewer instead of text).
     pub image: Option<ImagePreview>,
+    /// A PDF, audio/video or binary file shown instead of text.
+    pub viewer: Option<crate::viewers::Viewer>,
+    /// How the text maps to the file's bytes, kept when saving.
+    pub encoding: TextEncoding,
     /// Table view toggle for `.csv` / `.tsv` files.
     pub csv_table_mode: bool,
     csv_cache: Option<(u64, Vec<Vec<String>>)>,
@@ -327,11 +334,8 @@ impl EditorDoc {
             return;
         }
         if !self.read_only && !self.content.is_empty() {
-            let raw = if self.crlf {
-                self.content.replace('\n', "\r\n").into_bytes()
-            } else {
-                self.content.as_bytes().to_vec()
-            };
+            let text = if self.crlf { self.content.replace('\n', "\r\n") } else { self.content.clone() };
+            let raw = text_encoding::encode(&text, self.encoding, self.win_start == 0).unwrap_or_else(|_| text.into_bytes());
             self.cache_window(self.win_start, raw, self.stamp, total);
         }
     }
@@ -507,6 +511,8 @@ pub struct EditorState {
     sync_cursor: Option<(u64, usize)>,
     /// Active document id of each group.
     group_active: [u64; 2],
+    /// The media tab in front of each group, paused when another tab comes to the front.
+    media_front: [Option<u64>; 2],
     /// Tab-strip / find state of the group not currently being drawn.
     side_ui: GroupUi,
 }
@@ -817,13 +823,14 @@ impl EditorState {
             return None;
         }
         let size_bytes = bytes.len();
-        let (mut text, read_only, note) = match String::from_utf8(bytes) {
-            Ok(s) => (s, false, None),
-            Err(e) => (
-                String::from_utf8_lossy(e.as_bytes()).into_owned(),
-                true,
-                Some(format!("{name} is not valid UTF-8 — opened read-only")),
-            ),
+        let encoding = text_encoding::detect(&bytes);
+        let (mut text, bad) = text_encoding::decode(&bytes, encoding);
+        let (read_only, note) = if bad {
+            (true, Some(format!("{name} has bytes that aren't {} — opened read-only; pick its encoding in the status bar", encoding.label())))
+        } else if matches!(encoding, TextEncoding::Legacy(_)) {
+            (false, Some(format!("{name} isn't UTF-8 — opened as {}", encoding.label())))
+        } else {
+            (false, None)
         };
         let crlf = text.contains("\r\n");
         if crlf {
@@ -883,6 +890,8 @@ impl EditorState {
             bookmarks: Default::default(),
             mirror_of: None,
             mirror_key: 0,
+            viewer: None,
+            encoding,
         };
         doc.last_committed = Some(doc.content.clone());
         self.docs.push(doc);
@@ -913,8 +922,49 @@ impl EditorState {
             self.visible = true;
             return;
         }
+        let mut doc = self.preview_doc(session_id, origin, path, name, size_bytes);
+        doc.image = Some(ImagePreview { texture: None, rgba, width, height, zoom: 1.0, fit: true });
+        self.docs.push(doc);
+        self.active = self.docs.len() - 1;
+        self.visible = true;
+    }
+
+    /// Opens a PDF, audio/video or binary tab, or focuses the file's tab. With `replace`, a
+    /// text tab of the same file turns into the viewer (Show bytes).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_viewer(
+        &mut self,
+        session_id: String,
+        origin: (String, String),
+        path: String,
+        name: String,
+        size_bytes: usize,
+        viewer: crate::viewers::Viewer,
+        replace: bool,
+    ) {
+        if let Some(idx) = self.docs.iter().position(|d| d.session_id == session_id && d.path == path) {
+            self.active = idx;
+            self.visible = true;
+            if replace {
+                let mut doc = self.preview_doc(session_id, origin, path, name, size_bytes);
+                let old = &mut self.docs[idx];
+                (doc.id, doc.group, doc.last_scroll_y) = (old.id, old.group, 0.0);
+                doc.viewer = Some(viewer);
+                *old = doc;
+            }
+            return;
+        }
+        let mut doc = self.preview_doc(session_id, origin, path, name, size_bytes);
+        doc.viewer = Some(viewer);
+        self.docs.push(doc);
+        self.active = self.docs.len() - 1;
+        self.visible = true;
+    }
+
+    /// A read-only tab with no text, for the image and file viewers.
+    fn preview_doc(&mut self, session_id: String, origin: (String, String), path: String, name: String, size_bytes: usize) -> EditorDoc {
         self.next_id += 1;
-        let doc = EditorDoc {
+        EditorDoc {
             id: self.next_id,
             session_id,
             origin: origin.0,
@@ -957,14 +1007,7 @@ impl EditorState {
             last_scroll_y: 0.0,
             last_drawn_frame: 0,
             mini: None,
-            image: Some(ImagePreview {
-                texture: None,
-                rgba,
-                width,
-                height,
-                zoom: 1.0,
-                fit: true,
-            }),
+            image: None,
             csv_table_mode: false,
             csv_cache: None,
             status_note: None,
@@ -972,10 +1015,37 @@ impl EditorState {
             bookmarks: Default::default(),
             mirror_of: None,
             mirror_key: 0,
-        };
-        self.docs.push(doc);
-        self.active = self.docs.len() - 1;
-        self.visible = true;
+            viewer: None,
+            encoding: TextEncoding::default(),
+        }
+    }
+
+    /// Shows a binary tab's bytes as text instead (read-only when they aren't text).
+    pub fn hex_to_text(&mut self, id: u64) -> Result<(), String> {
+        let Some(d) = self.doc_mut(id) else { return Ok(()) };
+        let Some(crate::viewers::Viewer::Hex(h)) = &d.viewer else { return Ok(()) };
+        if h.truncated() {
+            return Err("Too big to show as text".into());
+        }
+        let bytes = h.bytes().to_vec();
+        let encoding = text_encoding::detect(&bytes);
+        let (mut text, bad) = text_encoding::decode(&bytes, encoding);
+        d.crlf = text.contains("\r\n");
+        if d.crlf {
+            text = text.replace("\r\n", "\n");
+        }
+        let hash = hash_str(&text);
+        d.viewer = None;
+        d.encoding = encoding;
+        d.read_only = bad || text_encoding::looks_binary(&bytes);
+        d.size_bytes = bytes.len();
+        d.saved_hash = hash;
+        d.content_key = hash;
+        d.content_len = text.len();
+        d.last_committed = Some(text.clone());
+        d.content = text;
+        d.dirty = false;
+        Ok(())
     }
 
     /// Jumps to a 1-based line number in document `id` and scrolls it into view.
@@ -1084,11 +1154,14 @@ impl EditorState {
         let old = (d.win_start, d.win_start + d.size_bytes as u64, d.line_base, d.newlines(), d.line_exact);
         d.tail_of = tail_of;
         d.win_start = win_start;
-        let mut text = String::from_utf8_lossy(&bytes).into_owned();
+        let (mut text, bad) = text_encoding::decode(&bytes, d.encoding);
         if tail_of.is_some() {
-            d.read_only = text.contains('\u{FFFD}');
+            d.read_only = bad;
         } else if d.tail_of.is_some() {
             d.read_only = false;
+        } else if bad {
+            // Bytes the chosen encoding can't read would be lost on save.
+            d.read_only = true;
         }
         d.crlf = text.contains("\r\n");
         if d.crlf {
@@ -1196,7 +1269,8 @@ impl EditorState {
 }
 
 /// Applies the extension's save-time rules and returns `(bytes_to_write, content_hash)`.
-pub fn prepare_save(doc: &mut EditorDoc, rule: &EditorRule) -> (Vec<u8>, u64) {
+/// The bytes are in the doc's encoding; errs when that encoding can't hold the text.
+pub fn prepare_save(doc: &mut EditorDoc, rule: &EditorRule) -> Result<(Vec<u8>, u64), String> {
     if rule.trim_trailing_ws {
         let trimmed: Vec<&str> = doc.content.split('\n').map(|l| l.trim_end_matches([' ', '\t'])).collect();
         let joined = trimmed.join("\n");
@@ -1216,7 +1290,9 @@ pub fn prepare_save(doc: &mut EditorDoc, rule: &EditorRule) -> (Vec<u8>, u64) {
     } else {
         doc.content.clone()
     };
-    (out.into_bytes(), hash)
+    // A window in the middle of a big file has no byte order mark to write.
+    let bytes = text_encoding::encode(&out, doc.encoding, doc.tail_of.is_none() || doc.win_start == 0)?;
+    Ok((bytes, hash))
 }
 
 pub fn rule_key(file_name: &str) -> String {
@@ -1849,6 +1925,15 @@ pub fn render_editor_group(
     ed.docs = mine;
     let want = ed.group_active[group as usize];
     ed.active = ed.docs.iter().position(|d| d.id == want).unwrap_or(ed.docs.len() - 1);
+    {
+        let front = ed.docs[ed.active].id;
+        if let Some(prev) = ed.media_front[group as usize].filter(|p| *p != front)
+            && let Some(crate::viewers::Viewer::Media(m, _)) = ed.docs.iter_mut().find(|d| d.id == prev).and_then(|d| d.viewer.as_mut())
+        {
+            m.pause();
+        }
+        ed.media_front[group as usize] = matches!(ed.docs[ed.active].viewer, Some(crate::viewers::Viewer::Media(..))).then_some(front);
+    }
     if group == 1 {
         swap_group_ui(ed);
     }
@@ -1945,7 +2030,8 @@ pub fn render_editor(
     );
 
     let ctx = ui.ctx().clone();
-    let is_image_doc = ed.docs[ed.active].image.is_some();
+    // Images, PDFs, media and bytes: no text to edit.
+    let is_image_doc = ed.docs[ed.active].image.is_some() || ed.docs[ed.active].viewer.is_some();
     // Ctrl + wheel / pinch zooms the editor text or the active Quick Look image.
     if ctx.rect_contains_pointer(ui.layer_id(), rect) {
         let steps = crate::terminal_widget::zoom_steps(&ctx);
@@ -1954,6 +2040,8 @@ pub fn render_editor(
                 img.fit = false;
                 let factor = if steps > 0 { 1.15f32 } else { 1.0 / 1.15 };
                 img.zoom = (img.zoom * factor.powi(steps.abs())).clamp(0.1, 8.0);
+            } else if ed.docs[ed.active].viewer.is_some() {
+                // The viewer zooms itself (PDF pages).
             } else {
                 actions.push(AppAction::AdjustEditorFontSize(steps as f32));
             }
@@ -2136,7 +2224,9 @@ pub fn render_editor(
                 }
 
                 // Overflow `···` menu holds secondary actions (Split, Reload, Follow, Format, Table, Close).
-                let is_img_doc = ed.docs[ed.active].image.is_some();
+                let is_img_doc = ed.docs[ed.active].image.is_some() || ed.docs[ed.active].viewer.is_some();
+                let is_hex_doc = matches!(ed.docs[ed.active].viewer, Some(crate::viewers::Viewer::Hex(_)));
+                let mut hex_to_text_now = false;
                 let is_follow = ed.docs[ed.active].follow;
                 let dots_resp = header_dots_btn(ui, "Editor options", !is_img_doc && is_follow, theme);
                 let mut format_json_now = false;
@@ -2182,6 +2272,10 @@ pub fn render_editor(
                             toggle_csv_now = true;
                             ui.close();
                         }
+                        if d.tail_of.is_none() && menu::item_enabled(ui, !d.dirty, "Show bytes (hex)", None, theme) {
+                            actions.push(AppAction::EditorShowHex(d.id));
+                            ui.close();
+                        }
                         if let Some(total) = d.tail_of {
                             menu::divider(ui, theme);
                             let at_start = d.win_start == 0;
@@ -2195,6 +2289,13 @@ pub fn render_editor(
                                 actions.push(AppAction::EditorWindow(d.id, WindowMove::End));
                                 ui.close();
                             }
+                        }
+                        menu::divider(ui, theme);
+                    }
+                    if is_hex_doc {
+                        if menu::item(ui, "Open as text", None, theme) {
+                            hex_to_text_now = true;
+                            ui.close();
                         }
                         menu::divider(ui, theme);
                     }
@@ -2216,6 +2317,7 @@ pub fn render_editor(
                             ui.close();
                         }
                         if d.image.is_none()
+                            && d.viewer.is_none()
                             && ed.can_split
                             && menu::row(ui, "Show in both editors", menu::Opts::default(), theme)
                                 .on_hover_text("A live read-only view of this file in the other editor, to look at two places at once")
@@ -2237,9 +2339,15 @@ pub fn render_editor(
                 if format_json_now {
                     format_active_json(&ctx, &mut ed.docs[ed.active]);
                 }
+                if hex_to_text_now {
+                    let id = ed.docs[ed.active].id;
+                    if let Err(e) = ed.hex_to_text(id) {
+                        ed.docs[ed.active].status_note = Some((e, true));
+                    }
+                }
 
                 if is_img_doc {
-                    let img = ed.docs[ed.active].image.as_mut().unwrap();
+                    if let Some(img) = ed.docs[ed.active].image.as_mut() {
                     if text_button(ui, "+", false, true, theme) {
                         img.fit = false;
                         img.zoom = (img.zoom * 1.25).clamp(0.1, 8.0);
@@ -2258,6 +2366,7 @@ pub fn render_editor(
                     if text_button(ui, "−", false, true, theme) {
                         img.fit = false;
                         img.zoom = (img.zoom / 1.25).clamp(0.1, 8.0);
+                    }
                     }
                 } else {
                     if header_icon_btn(
@@ -3013,7 +3122,14 @@ pub fn render_editor(
     let (focused_edit, dirty_now);
     if is_image_doc {
         let doc = &mut ed.docs[ed.active];
-        render_image_preview_body(ui, doc, body, &ctx, theme);
+        if let Some(v) = doc.viewer.as_mut() {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(body.shrink2(Vec2::new(4.0, 4.0))), |ui| {
+                ui.set_clip_rect(body.intersect(ui.clip_rect()));
+                v.show(ui, theme);
+            });
+        } else {
+            render_image_preview_body(ui, doc, body, &ctx, theme);
+        }
         focused_edit = (1, 1, 0);
         dirty_now = false;
     } else if ed.docs[ed.active].csv_table_mode && delimited_sep(&file_name).is_some() {
@@ -3513,7 +3629,9 @@ pub fn render_editor(
             |ui| {
                 let d = &ed.docs[ed.active];
                 ui.spacing_mut().item_spacing.x = 2.0;
-                if let Some(img) = &d.image {
+                if let Some(v) = &d.viewer {
+                    ui.add(egui::Label::new(RichText::new(format!("{}  ·  {}", v.status(), fmt_size(d.size_bytes))).size(11.0).monospace().color(theme.fg_muted)).truncate());
+                } else if let Some(img) = &d.image {
                     ui.label(
                         RichText::new(format!(
                             "{} × {} px  ·  {}",
@@ -3546,18 +3664,19 @@ pub fn render_editor(
                 // language menu, so nothing becomes unreachable).
                 let w = status_inner.width();
                 let (show_size, show_eol, show_indent, show_wrap) = (w >= 640.0, w >= 540.0, w >= 460.0, w >= 380.0);
+                let enc_resp = chip(ui, &d.encoding.label(), theme).on_hover_text("Encoding — reopen or save the file with another one");
+                encoding_menu(&enc_resp, d, theme, actions);
                 if show_size {
                     ui.label(RichText::new(&size_eol).size(11.0).color(theme.fg_muted));
-                    ui.label(RichText::new("UTF-8").size(11.0).color(theme.fg_muted));
                 } else if show_eol {
                     ui.label(RichText::new(if d.crlf { "CRLF" } else { "LF" }).size(11.0).color(theme.fg_muted))
-                        .on_hover_text(format!("{size_eol}  ·  UTF-8"));
+                        .on_hover_text(&size_eol);
                 }
 
                 let lang_resp = chip(ui, lang.name, theme).on_hover_text(if show_eol {
                     String::new()
                 } else {
-                    format!("{size_eol}  ·  UTF-8")
+                    size_eol.clone()
                 });
                 egui::Popup::menu(&lang_resp).show(|ui| {
                     ui.set_min_width(190.0);
@@ -3635,7 +3754,9 @@ pub fn render_editor(
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let d = &ed.docs[ed.active];
-            if d.image.is_some() {
+            if let Some(v) = &d.viewer {
+                ui.label(RichText::new(v.kind()).size(10.5).color(theme.accent));
+            } else if d.image.is_some() {
                 ui.label(RichText::new("Quick Look").size(10.5).color(theme.accent));
             } else {
                 let (ln, col, sel) = focused_edit;
@@ -3687,7 +3808,7 @@ pub fn render_editor(
                         map_toggle = true;
                     }
                 }
-            } else if d.read_only && d.image.is_none() && left_rect.width() > 170.0 {
+            } else if d.read_only && d.image.is_none() && d.viewer.is_none() && left_rect.width() > 170.0 {
                 ui.label(RichText::new("READ-ONLY").size(10.5).color(theme.status_warn));
             }
             if !d.bookmarks.is_empty() {
@@ -3761,6 +3882,44 @@ pub fn render_editor(
         let ctx = ui.ctx().clone();
         ed.jump_bookmark(&ctx, id, true);
     }
+}
+
+/// The encoding chip's menu: read the file again in another encoding, write it in another one,
+/// or look at its bytes.
+fn encoding_menu(resp: &egui::Response, d: &EditorDoc, theme: &AppTheme, actions: &mut Vec<AppAction>) {
+    use crate::menu;
+    egui::Popup::menu(resp).show(|ui| {
+        ui.set_min_width(250.0);
+        let windowed = d.tail_of.is_some();
+        menu::submenu(ui, "Reopen with encoding", theme, |ui| {
+            ui.set_min_width(250.0);
+            if d.dirty {
+                ui.label(RichText::new("Save or undo your changes first").size(11.0).color(theme.fg_muted));
+            }
+            for enc in text_encoding::choices() {
+                let disabled = d.dirty || windowed;
+                if menu::row(ui, &enc.description(), menu::Opts { checked: enc == d.encoding, disabled, ..Default::default() }, theme).clicked() {
+                    actions.push(AppAction::EditorEncoding { doc_id: d.id, encoding: enc, reopen: true });
+                    ui.close();
+                }
+            }
+        });
+        menu::submenu(ui, "Save with encoding", theme, |ui| {
+            ui.set_min_width(250.0);
+            for enc in text_encoding::choices() {
+                let disabled = d.read_only || d.saving || windowed;
+                if menu::row(ui, &enc.description(), menu::Opts { checked: enc == d.encoding, disabled, ..Default::default() }, theme).clicked() {
+                    actions.push(AppAction::EditorEncoding { doc_id: d.id, encoding: enc, reopen: false });
+                    ui.close();
+                }
+            }
+        });
+        menu::divider(ui, theme);
+        if menu::item_enabled(ui, !d.dirty && !windowed, "Show bytes (hex)", None, theme) {
+            actions.push(AppAction::EditorShowHex(d.id));
+            ui.close();
+        }
+    });
 }
 
 fn render_image_preview_body(
@@ -4595,7 +4754,7 @@ mod tests {
         assert_eq!(d.content, "a \nb\n");
         let mut r = EditorRule::default();
         r.trim_trailing_ws = true;
-        let (bytes, _) = prepare_save(d, &r);
+        let (bytes, _) = prepare_save(d, &r).unwrap();
         assert_eq!(bytes, b"a\r\nb\r\n");
     }
 

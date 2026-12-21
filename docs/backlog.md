@@ -14,9 +14,20 @@ Known gaps left for later. Remove an entry in the commit that fixes it.
 
 - **WSL tabs expose Windows drives to agents through `/mnt/c`.** `agent_sftp()` hides the local Windows files of PowerShell/cmd/Git Bash tabs, but a WSL tab's sftp_* tools can still reach `C:` that way. This predates the local Files panel.
 
+## Editor formats
+
+- **The hex view is read-only and loads at most 64 MB** of a file; the rest isn't shown.
+- **Big files opened in windows (over the edit limit) can't be reopened or saved in another encoding**; the menu disables both.
+- **Remote video and audio are downloaded whole before playing**, into `%TEMP%ms-term-preview` (emptied at startup). There is no streaming.
+- **Password-protected PDFs** only show an error; there is no password prompt, text selection, search or links.
+- **Formats Media Foundation lacks** (for example some mkv/webm codecs without the Windows extensions) show its error instead of playing.
+
+- **Not yet tried by hand:** playing, seeking and the volume of media, PDF zoom and scrolling, and the encoding menu (reopen and save). Opening each format was checked in the app; these interactions are covered only by unit tests.
+
 ## Restoring tabs
 
 - **Files opened from a WSL tab's Files panel don't reopen.** They are saved only for Windows shells (as `C:\…`) and saved SSH sessions; a WSL path would need `\\wsl.localhost\<distro>\…`, which starts the distro to check.
 - **A WSL folder that was deleted meanwhile** makes `wsl.exe --cd` print an error and start in `/`.
 - **SSH terminals return to their folder by typing ` cd '<path>'`** once connected. Only POSIX paths are restored; Windows SSH servers start in their default folder.
+- **`ams-term --edit <file>` loses the front tab to the restored one.** When tabs are restored, the file that was in front at close (`restore_active_file`) takes the front after the `--edit` file has opened, so the file asked for ends up behind.
 - **Settings from before 0.6 (`workspace` without `workspace_tabs`) can briefly show restored files over the terminal**, because their tabs open after the files load.
