@@ -218,6 +218,8 @@ pub struct SavedSession {
     #[serde(default)]
     pub agent_forwarding: bool,
     #[serde(default)]
+    pub x11_forwarding: bool,
+    #[serde(default)]
     pub shell: Option<String>,
     #[serde(default)]
     pub cwd: Option<String>,
@@ -262,6 +264,7 @@ impl SavedSession {
             key_path: None,
             jump_host: None,
             agent_forwarding: false,
+            x11_forwarding: false,
             shell: None,
             cwd: None,
             tags: Vec::new(),
@@ -287,6 +290,7 @@ impl SavedSession {
             key_path: None,
             jump_host: None,
             agent_forwarding: false,
+            x11_forwarding: false,
             shell: Some(shell.into()),
             cwd: None,
             tags: Vec::new(),
@@ -578,7 +582,6 @@ pub fn default_editor_rules() -> Vec<EditorRule> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum BackdropStyle {
-    #[default]
     Midnight,
     Nebula,
     Aurora,
@@ -586,6 +589,7 @@ pub enum BackdropStyle {
     Solid,
     /// Made by the user in Settings: their own colours, placed where they like,
     /// optionally drifting slowly like a lava lamp.
+    #[default]
     Custom,
 }
 
@@ -715,6 +719,10 @@ pub enum SavedTile {
     Pane { idx: usize },
     Sessions,
     Files,
+    /// The editors appear only in `SavedTab::panels`: versions up to 0.6.4 can't read them in
+    /// `layout`, and they ignore fields they don't know.
+    Editor,
+    EditorSide,
     Split {
         vertical: bool,
         ratio: f32,
@@ -727,7 +735,15 @@ pub enum SavedTile {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedTab {
     pub panes: Vec<WorkspaceEntry>,
+    /// The tiles on screen, readable by every version.
     pub layout: SavedTile,
+    /// Every panel of the tab, hidden ones in their place, so after a restart a panel shown
+    /// again returns where it was. Older files lack it and use `layout`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panels: Option<SavedTile>,
+    /// The panels of `panels` that were hidden, in the order they were hidden.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden: Vec<SavedTile>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -745,12 +761,15 @@ pub struct AppSettings {
     pub agent_token: String,
     pub right_click_paste: bool,
     pub copy_on_select: bool,
+    pub highlight_output: bool,
     pub sidebar_visible: bool,
     pub sidebar_width: f32,
     #[serde(default)]
     pub compact_toolbar: bool,
     #[serde(default = "default_true")]
     pub sftp_follow_terminal: bool,
+    /// Saved-session groups shown folded in the sidebar (`""` is the ungrouped one).
+    pub collapsed_session_folders: Vec<String>,
     /// Internal schema version for one-time appearance upgrades.
     #[serde(default)]
     pub appearance_version: u8,
@@ -859,7 +878,7 @@ fn default_explorer_font_size() -> f32 {
 }
 
 fn default_backdrop_opacity() -> f32 {
-    0.62
+    0.90
 }
 
 fn default_panel_opacity() -> f32 {
@@ -930,10 +949,12 @@ impl Default for AppSettings {
             agent_token: Uuid::new_v4().simple().to_string(),
             right_click_paste: true,
             copy_on_select: false,
+            highlight_output: true,
             sidebar_visible: true,
             sidebar_width: 288.0,
             compact_toolbar: false,
             sftp_follow_terminal: true,
+            collapsed_session_folders: Vec::new(),
             appearance_version: 7,
             editor_font_size: default_editor_font_size(),
             editor_line_numbers: true,
@@ -945,7 +966,7 @@ impl Default for AppSettings {
             cursor_smooth: true,
             sidebar_side: IslandSide::Left,
             ui_opacity: 1.0,
-            backdrop_style: BackdropStyle::Midnight,
+            backdrop_style: BackdropStyle::default(),
             custom_backdrop: CustomBackdrop::default(),
             backdrop_opacity: default_backdrop_opacity(),
             panel_opacity: default_panel_opacity(),
@@ -1025,25 +1046,9 @@ impl AppSettings {
             settings.appearance_version = 4;
             let _ = settings.save_default();
         }
-        if settings.appearance_version < 5 {
-            // Use the built-in ambient nebula backdrop and keep OS desktop occluded by default.
-            settings.backdrop_style = BackdropStyle::Nebula;
-            if (settings.backdrop_opacity - 0.80).abs() < 0.02 {
-                settings.backdrop_opacity = 1.0;
-            }
-            if (settings.panel_opacity - 0.96).abs() < 0.02 {
-                settings.panel_opacity = 0.90;
-            }
-            settings.appearance_version = 5;
-            let _ = settings.save_default();
-        }
         if settings.appearance_version < 6 {
-            // Default to the subtle dark Midnight backdrop and keep all reading/writing
-            // islands 100% opaque; only the ambient backdrop behind them can be translucent.
-            settings.backdrop_style = BackdropStyle::Midnight;
-            if (settings.backdrop_opacity - 0.80).abs() < 0.02 {
-                settings.backdrop_opacity = 1.0;
-            }
+            // Missing backdrop and tint fields already use the current defaults.
+            // Keep explicit choices when upgrading older layouts.
             settings.panel_opacity = 1.0;
             settings.terminal_opacity = 1.0;
             settings.dock_opacity = 1.0;
@@ -1051,11 +1056,7 @@ impl AppSettings {
             let _ = settings.save_default();
         }
         if settings.appearance_version < 7 {
-            // Enable native frosted glass blur behind the backdrop with balanced smoky tint.
             settings.frosted_glass = true;
-            if settings.backdrop_opacity > 0.95 {
-                settings.backdrop_opacity = 0.62;
-            }
             settings.appearance_version = 7;
             let _ = settings.save_default();
         }
@@ -1599,18 +1600,24 @@ font_size = 13.0
         assert!((parsed.explorer_font_size - 12.5).abs() < f32::EPSILON);
         assert!(!parsed.explorer_mono_names);
         assert!(parsed.ssh_telemetry);
+        assert!(parsed.highlight_output);
+        assert!(parsed.collapsed_session_folders.is_empty());
 
         let mut custom = AppSettings::default();
         custom.explorer_density = ExplorerDensity::Comfortable;
         custom.explorer_font_size = 14.0;
         custom.explorer_mono_names = true;
         custom.ssh_telemetry = false;
+        custom.highlight_output = false;
+        custom.collapsed_session_folders = vec![String::new(), "Prod/West".into()];
         let encoded = toml::to_string_pretty(&custom).unwrap();
         let decoded: AppSettings = toml::from_str(&encoded).unwrap();
         assert_eq!(decoded.explorer_density, ExplorerDensity::Comfortable);
         assert!((decoded.explorer_font_size - 14.0).abs() < f32::EPSILON);
         assert!(decoded.explorer_mono_names);
         assert!(!decoded.ssh_telemetry);
+        assert!(!decoded.highlight_output);
+        assert_eq!(decoded.collapsed_session_folders, ["", "Prod/West"]);
 
         let saved_toml = r#"
 id = "s1"
@@ -1620,14 +1627,20 @@ host = "10.0.0.1"
         let saved: SavedSession = toml::from_str(saved_toml).unwrap();
         assert!(saved.jump_host.is_none());
         assert!(!saved.agent_forwarding);
+        assert!(!saved.x11_forwarding);
+        let enabled = SavedSession { x11_forwarding: true, ..saved };
+        assert!(toml::from_str::<SavedSession>(&toml::to_string(&enabled).unwrap()).unwrap().x11_forwarding);
     }
 
     #[test]
     fn layered_opacity_and_editor_defaults_survive_legacy_toml() {
         let legacy = "font_size = 13.0\n";
         let parsed: AppSettings = toml::from_str(legacy).unwrap();
-        assert_eq!(parsed.backdrop_style, BackdropStyle::Midnight);
-        assert!((parsed.backdrop_opacity - 0.62).abs() < f32::EPSILON);
+        for settings in [&AppSettings::default(), &parsed] {
+            assert_eq!(settings.backdrop_style, BackdropStyle::Custom);
+            assert!((settings.backdrop_opacity - 0.90).abs() < f32::EPSILON);
+            assert!(settings.frosted_glass);
+        }
         assert!((parsed.panel_opacity - 1.0).abs() < f32::EPSILON);
         assert!((parsed.terminal_opacity - 1.0).abs() < f32::EPSILON);
         assert!(parsed.editor_highlight_current_line);
@@ -1708,6 +1721,8 @@ pub fn import_sessions_json(text: &str) -> anyhow::Result<Vec<SavedSession>> {
     };
     for s in &mut sessions {
         s.id = uuid::Uuid::new_v4().to_string();
+        // Trust in a remote host's access to the local display is machine-specific.
+        s.x11_forwarding = false;
     }
     Ok(sessions)
 }
@@ -1726,7 +1741,8 @@ mod sessions_file_tests {
 
     #[test]
     fn export_then_import_round_trips_with_fresh_ids() {
-        let a = sample("alpha", "10.0.0.1");
+        let mut a = sample("alpha", "10.0.0.1");
+        a.x11_forwarding = true;
         let b = sample("beta", "10.0.0.2");
         let json = export_sessions_json(&[a.clone(), b.clone()]).unwrap();
         assert!(json.contains("ams-term-sessions"));
@@ -1734,6 +1750,7 @@ mod sessions_file_tests {
         assert_eq!(back.len(), 2);
         assert_eq!(back[0].host, "10.0.0.1");
         assert!(back[0].favorite);
+        assert!(!back[0].x11_forwarding);
         assert_ne!(back[0].id, a.id, "imported entries must not reuse ids");
     }
 
@@ -1779,9 +1796,31 @@ mod sessions_file_tests {
                     second: Box::new(SavedTile::Pane { idx: 1 }),
                 }),
             },
+            panels: None,
+            hidden: Vec::new(),
         };
         let json = serde_json::to_string(&tab).unwrap();
         assert_eq!(serde_json::from_str::<SavedTab>(&json).unwrap(), tab);
+        assert!(!json.contains("panels") && !json.contains("hidden"), "a tab without hidden panels saves as before");
+        let with_hidden = SavedTab {
+            panels: Some(SavedTile::Split { vertical: false, ratio: 0.7, first: Box::new(tab.layout.clone()), second: Box::new(SavedTile::Editor) }),
+            hidden: vec![SavedTile::Editor, SavedTile::Files],
+            ..tab.clone()
+        };
+        let mut settings = AppSettings::default();
+        settings.workspace_tabs = vec![with_hidden.clone()];
+        let toml_text = toml::to_string_pretty(&settings).unwrap();
+        assert_eq!(toml::from_str::<AppSettings>(&toml_text).unwrap().workspace_tabs, vec![with_hidden]);
+        // What version 0.6.4 wrote still loads, without the new fields.
+        let old_tab = r#"
+            [[workspace_tabs]]
+            panes = [{ kind = "local", shell = "pwsh" }]
+            [workspace_tabs.layout]
+            t = "pane"
+            idx = 0
+        "#;
+        let parsed: AppSettings = toml::from_str(old_tab).unwrap();
+        assert!(parsed.workspace_tabs[0].panels.is_none() && parsed.workspace_tabs[0].hidden.is_empty());
         let old: AppSettings = serde_json::from_str(r#"{"workspace_active": 1}"#).unwrap();
         assert!(old.workspace_tabs.is_empty());
     }

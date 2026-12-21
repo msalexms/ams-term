@@ -121,6 +121,7 @@ pub struct SftpBrowserState {
 #[derive(Clone)]
 pub struct SessionEditorState {
     pub is_new: bool,
+    pub retry_session: Option<SessionId>,
     pub id: String,
     pub wizard_proto: WizardProtocol,
     pub name: String,
@@ -135,6 +136,7 @@ pub struct SessionEditorState {
     pub key_path: String,
     pub jump_host: String,
     pub agent_forwarding: bool,
+    pub x11_forwarding: bool,
     pub shell: String,
     pub wsl_distro: String,
     pub cwd: String,
@@ -171,6 +173,7 @@ impl std::fmt::Debug for SessionEditorState {
             .field("key_path", &self.key_path)
             .field("jump_host", &self.jump_host)
             .field("agent_forwarding", &self.agent_forwarding)
+            .field("x11_forwarding", &self.x11_forwarding)
             .field("shell", &self.shell)
             .field("wsl_distro", &self.wsl_distro)
             .field("cwd", &self.cwd)
@@ -187,6 +190,7 @@ impl SessionEditorState {
     pub fn new_ssh() -> Self {
         Self {
             is_new: true,
+            retry_session: None,
             id: ams_core::storage::short_id(),
             wizard_proto: WizardProtocol::Ssh,
             name: String::new(),
@@ -201,6 +205,7 @@ impl SessionEditorState {
             key_path: String::new(),
             jump_host: String::new(),
             agent_forwarding: false,
+            x11_forwarding: false,
             shell: "powershell".to_string(),
             wsl_distro: "default".to_string(),
             cwd: String::new(),
@@ -226,6 +231,7 @@ impl SessionEditorState {
 
         Self {
             is_new: false,
+            retry_session: None,
             id: s.id.clone(),
             wizard_proto,
             name: s.name.clone(),
@@ -244,6 +250,7 @@ impl SessionEditorState {
             key_path: s.key_path.clone().unwrap_or_default(),
             jump_host: s.jump_host.clone().unwrap_or_default(),
             agent_forwarding: s.agent_forwarding,
+            x11_forwarding: s.x11_forwarding,
             shell: sh,
             wsl_distro,
             cwd: s.cwd.clone().unwrap_or_default(),
@@ -341,6 +348,11 @@ pub enum AppAction {
     SetSessionColor { id: String, color: u8 },
     MoveSessionToFolder { id: String, folder: String },
     OpenSessionEditor(Option<SavedSession>),
+    /// Folds or unfolds a group of saved sessions (`""` is the ungrouped one).
+    ToggleSessionFolder(String),
+    /// Opens a new SSH session in this group.
+    NewSessionInFolder(String),
+    EditFailedSsh(SessionId),
     SaveSessionEditor {
         and_connect: bool,
     },

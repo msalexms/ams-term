@@ -31,7 +31,7 @@ use crate::sidebar::{SidebarState, render_sftp_island, render_sidebar_drawer};
 use crate::split_pane::{LayoutPreset, PaneId, SplitDir};
 use crate::terminal_widget::{TerminalPaneOpts, TerminalViewState, render_terminal_pane};
 use crate::theme::AppTheme;
-use crate::tiling::{DropTarget, TileKind, TileNode, resolve_drop_target, spatial_neighbor};
+use crate::tiling::{DropTarget, TileKind, TileNode, TileSlot, resolve_drop_target, spatial_neighbor};
 
 pub enum BgMessage {
     UpdateChecked {
@@ -444,9 +444,14 @@ struct TabWorkspace {
     panels: Option<TabPanels>,
     /// A tile shown alone over the whole workspace (Ctrl+Shift+M); the layout is kept.
     zoomed: Option<TileKind>,
-    /// The layout as it was when the editor was hidden (F6), so showing it again puts the
-    /// editors back where they were (stacked, side by side, sizes) instead of the default.
-    editor_layout: Option<TileNode>,
+    /// Where each hidden panel sat (Sessions, Files, the editors), so showing it again puts
+    /// it back beside the same tiles, with its size, instead of docking it at the edge.
+    /// In the order they were hidden: putting them back last-first rebuilds the full layout.
+    hidden: Vec<(TileKind, TileSlot)>,
+    /// The whole layout, hidden panels included, taken when a panel is hidden. While the tiles
+    /// on screen keep its shape, showing a panel is only taking less of it away, so panels that
+    /// were neighbours come back together in any order. A rearrangement falls back to `hidden`.
+    layout_memory: Option<TileNode>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -469,7 +474,8 @@ impl TabWorkspace {
             tiles_rect: None,
             panels: None,
             zoomed: None,
-            editor_layout: None,
+            hidden: Vec::new(),
+            layout_memory: None,
         }
     }
 
@@ -682,36 +688,28 @@ impl TabWorkspace {
     ) {
         let bw = body_w.max(600.0);
         if show_sessions && !self.tiles.contains(&TileKind::Sessions) {
-            // Narrow windows: the session list yields space to the terminals.
-            let r = (island_w[0] / bw).clamp(0.16, 0.22);
-            self.tiles
-                .dock_at_root(SplitDir::Horizontal, TileKind::Sessions, true, r);
+            if !self.show_tile(TileKind::Sessions) {
+                // Narrow windows: the session list yields space to the terminals.
+                let r = (island_w[0] / bw).clamp(0.16, 0.22);
+                self.tiles
+                    .dock_at_root(SplitDir::Horizontal, TileKind::Sessions, true, r);
+            }
         } else if !show_sessions && self.tiles.contains(&TileKind::Sessions) {
-            let _ = self.tiles.remove_tile(&TileKind::Sessions);
+            self.hide_tile(TileKind::Sessions);
         }
 
         if show_files && !self.tiles.contains(&TileKind::Files) {
-            let r = (island_w[1] / bw).clamp(0.18, 0.38);
-            self.tiles
-                .dock_at_root(SplitDir::Horizontal, TileKind::Files, false, 1.0 - r);
+            if !self.show_tile(TileKind::Files) {
+                let r = (island_w[1] / bw).clamp(0.01, 0.38);
+                self.tiles
+                    .dock_at_root(SplitDir::Horizontal, TileKind::Files, false, 1.0 - r);
+            }
         } else if !show_files && self.tiles.contains(&TileKind::Files) {
-            let _ = self.tiles.remove_tile(&TileKind::Files);
+            self.hide_tile(TileKind::Files);
         }
 
         if show_editor && !self.tiles.contains(&TileKind::Editor) {
-            // Put back the layout from when it was hidden, if nothing else changed since.
-            let is_editor = |k: &TileKind| matches!(k, TileKind::Editor | TileKind::EditorSide);
-            let saved = self.editor_layout.take().filter(|saved| {
-                let mut a: Vec<_> = saved.leaves().into_iter().filter(|k| !is_editor(k)).collect();
-                let mut b = self.tiles.leaves();
-                let key = |k: &TileKind| format!("{k:?}");
-                a.sort_by_key(key);
-                b.sort_by_key(key);
-                a == b
-            });
-            if let Some(saved) = saved {
-                self.tiles = saved;
-            } else {
+            if !self.show_tile(TileKind::Editor) {
                 let r = default_split_ratio.clamp(0.25, 0.75);
                 if !self.tiles.split_terminal_group(SplitDir::Horizontal, TileKind::Editor, false, r) {
                     self.tiles
@@ -719,13 +717,94 @@ impl TabWorkspace {
                 }
             }
         } else if !show_editor && self.tiles.contains(&TileKind::Editor) {
-            self.editor_layout = Some(self.tiles.clone());
-            let _ = self.tiles.remove_tile(&TileKind::Editor);
+            self.hide_tile(TileKind::Editor);
         }
 
         if !self.tiles.contains(&self.focused_tile) {
             self.focused_tile = TileKind::Terminal(self.active_pane);
         }
+    }
+
+    /// Takes a panel out of the layout and remembers its place. The editor takes the side
+    /// editor with it when they share a corner, so both come back stacked or side by side.
+    fn hide_tile(&mut self, kind: TileKind) {
+        if !self.tiles.contains(&kind) {
+            return;
+        }
+        // The memory still matches the screen, so it already holds this panel in its place.
+        self.layout_memory = Some(self.memory().unwrap_or_else(|| self.tiles.clone()));
+        let editors = [TileKind::Editor, TileKind::EditorSide];
+        let members = if kind == TileKind::Editor { &editors[..] } else { std::slice::from_ref(&kind) };
+        // A panel shown again some other way (a drag) is no longer hidden.
+        self.hidden.retain(|(k, _)| !self.tiles.contains(k) && *k != kind);
+        let absent: Vec<TileKind> = self.hidden.iter().map(|(k, _)| *k).collect();
+        match self.tiles.take_group(kind, members, &absent) {
+            Some(slot) => self.hidden.push((kind, slot)),
+            None => {
+                let _ = self.tiles.remove_tile(&kind);
+            }
+        }
+    }
+
+    /// Puts a hidden panel back where it was; `false` when its old neighbours are all gone.
+    /// `layout_memory` with the current sizes, if the tiles on screen still have its shape.
+    fn memory(&self) -> Option<TileNode> {
+        let mut memory = self.layout_memory.clone()?;
+        let shown = self.tiles.leaves();
+        let keep = |k: &TileKind| shown.contains(k);
+        if !memory.pruned(&keep)?.same_shape(&self.tiles) {
+            return None;
+        }
+        memory.take_ratios(&self.tiles, &keep);
+        Some(memory)
+    }
+
+    /// Puts a hidden panel back where it was; `false` when there is nowhere to put it.
+    fn show_tile(&mut self, kind: TileKind) -> bool {
+        let slot = self.hidden.iter().position(|(k, _)| *k == kind).map(|i| self.hidden.remove(i).1);
+        if let Some(memory) = self.memory()
+            && memory.contains(&kind)
+        {
+            let mut keep = self.tiles.leaves();
+            keep.push(kind);
+            if kind == TileKind::Editor {
+                // Hidden with the editor; the side editor is hidden again if it has no files.
+                keep.push(TileKind::EditorSide);
+            }
+            if let Some(tiles) = memory.pruned(&|k| keep.contains(k)) {
+                self.tiles = tiles;
+                return true;
+            }
+        }
+        slot.is_some_and(|slot| self.tiles.restore_group(slot))
+    }
+
+    /// The layout with every hidden panel back in its place, and the panels that were hidden
+    /// (in hiding order): what a restart needs to rebuild this tab exactly.
+    fn full_layout(&self) -> (TileNode, Vec<TileKind>) {
+        let is_panel = |k: &TileKind| !matches!(k, TileKind::Terminal(_));
+        if let Some(memory) = self.memory() {
+            // Closed terminals leave; panels not on screen are the hidden ones.
+            let shown = self.tiles.leaves();
+            if let Some(full) = memory.pruned(&|k| shown.contains(k) || is_panel(k)) {
+                let mut hidden: Vec<TileKind> = self.hidden.iter().map(|(k, _)| *k).filter(|k| full.contains(k) && !shown.contains(k)).collect();
+                for k in full.leaves() {
+                    if is_panel(&k) && !shown.contains(&k) && !hidden.contains(&k) {
+                        hidden.push(k);
+                    }
+                }
+                return (full, hidden);
+            }
+        }
+        let mut tiles = self.tiles.clone();
+        let mut hidden = Vec::new();
+        for (kind, slot) in self.hidden.iter().rev() {
+            if !tiles.contains(kind) && tiles.restore_group(slot.clone()) {
+                hidden.push(*kind);
+            }
+        }
+        hidden.reverse();
+        (tiles, hidden)
     }
 
     fn reset_layout(
@@ -741,6 +820,8 @@ impl TabWorkspace {
         let _ = self.tiles.remove_tile(&TileKind::Files);
         let _ = self.tiles.remove_tile(&TileKind::Editor);
         let _ = self.tiles.remove_tile(&TileKind::EditorSide);
+        self.hidden.clear();
+        self.layout_memory = None;
         self.sync_panels(
             show_sessions,
             show_files,
@@ -1113,26 +1194,32 @@ impl AmsTermApp {
 
     /// A tab's layout for saving: panes that can't be reopened and editor tiles drop out.
     fn saved_tab(&self, tab: &TabWorkspace) -> Option<ams_core::SavedTab> {
+        /// `editors`: whether the editor tiles are written (only in `panels`, see `SavedTile`).
         fn walk(
             app: &AmsTermApp,
             tab: &TabWorkspace,
             node: &TileNode,
-            panes: &mut Vec<ams_core::WorkspaceEntry>,
+            panes: &mut Vec<(PaneId, ams_core::WorkspaceEntry)>,
+            editors: bool,
         ) -> Option<ams_core::SavedTile> {
             use ams_core::SavedTile;
             match node {
                 TileNode::Leaf(TileKind::Terminal(pid)) => {
+                    if let Some(idx) = panes.iter().position(|(p, _)| p == pid) {
+                        return Some(SavedTile::Pane { idx });
+                    }
                     let sid = tab.find_session(*pid)?;
                     let entry = app.workspace_entry_for(&sid)?;
-                    panes.push(entry);
+                    panes.push((*pid, entry));
                     Some(SavedTile::Pane { idx: panes.len() - 1 })
                 }
                 TileNode::Leaf(TileKind::Sessions) => Some(SavedTile::Sessions),
                 TileNode::Leaf(TileKind::Files) => Some(SavedTile::Files),
-                TileNode::Leaf(_) => None,
+                TileNode::Leaf(TileKind::Editor) => editors.then_some(SavedTile::Editor),
+                TileNode::Leaf(TileKind::EditorSide) => editors.then_some(SavedTile::EditorSide),
                 TileNode::Split { dir, ratio, first, second } => {
-                    let a = walk(app, tab, first, panes);
-                    let b = walk(app, tab, second, panes);
+                    let a = walk(app, tab, first, panes, editors);
+                    let b = walk(app, tab, second, panes, editors);
                     match (a, b) {
                         (Some(a), Some(b)) => Some(SavedTile::Split {
                             vertical: *dir == SplitDir::Vertical,
@@ -1146,8 +1233,19 @@ impl AmsTermApp {
             }
         }
         let mut panes = Vec::new();
-        let layout = walk(self, tab, &tab.tiles, &mut panes)?;
-        (!panes.is_empty()).then_some(ams_core::SavedTab { panes, layout })
+        let layout = walk(self, tab, &tab.tiles, &mut panes, false)?;
+        let (full, hidden) = tab.full_layout();
+        // Panels that are only out of sight, or editors on screen: keep where they sit.
+        let has_editor = full.contains(&TileKind::Editor) || full.contains(&TileKind::EditorSide);
+        let (panels, hidden) = if hidden.is_empty() && !has_editor {
+            (None, Vec::new())
+        } else {
+            let panels = walk(self, tab, &full, &mut panes, true);
+            let hidden = hidden.iter().filter_map(|k| saved_tile_of(*k)).collect();
+            (panels, hidden)
+        };
+        let panes: Vec<_> = panes.into_iter().map(|(_, e)| e).collect();
+        (!panes.is_empty()).then_some(ams_core::SavedTab { panes, layout, panels, hidden })
     }
 
     /// Rebuilds a saved tab with fresh pane ids and starts its sessions into their panes.
@@ -1161,11 +1259,13 @@ impl AmsTermApp {
                 SavedTile::Pane { idx } => ids.get(*idx).copied().flatten().map(|p| TileNode::Leaf(TileKind::Terminal(p))),
                 SavedTile::Sessions => Some(TileNode::Leaf(TileKind::Sessions)),
                 SavedTile::Files => Some(TileNode::Leaf(TileKind::Files)),
+                SavedTile::Editor => Some(TileNode::Leaf(TileKind::Editor)),
+                SavedTile::EditorSide => Some(TileNode::Leaf(TileKind::EditorSide)),
                 SavedTile::Split { vertical, ratio, first, second } => {
                     match (build(first, ids), build(second, ids)) {
                         (Some(a), Some(b)) => Some(TileNode::Split {
                             dir: if *vertical { SplitDir::Vertical } else { SplitDir::Horizontal },
-                            ratio: ratio.clamp(0.05, 0.95),
+                            ratio: ratio.clamp(0.01, 0.99),
                             first: Box::new(a),
                             second: Box::new(b),
                         }),
@@ -1184,19 +1284,28 @@ impl AmsTermApp {
             })
             .collect();
         let Some(first_pid) = ids.iter().flatten().next().copied() else { return false };
-        let Some(tiles) = build(&saved.layout, &ids) else { return false };
+        let full = saved.panels.as_ref().and_then(|p| build(p, &ids)).filter(|t| t.terminal_count() > 0);
+        let Some(tiles) = full.or_else(|| build(&saved.layout, &ids)) else { return false };
         let tab_id = self.alloc_tab_id();
         let mut tab = TabWorkspace::new(tab_id, first_pid, None);
         for pid in ids.iter().flatten() {
             tab.pane_sessions.insert(*pid, None);
         }
-        let has = |k: TileKind| tiles.contains(&k);
+        tab.tiles = tiles;
+        // Hide again what was hidden, in the same order, so each panel keeps its place. The
+        // editor starts hidden too: files reopen in the background (see `restore_workspace`).
+        let kinds = saved.hidden.iter().filter_map(tile_kind_of).chain([TileKind::Editor, TileKind::EditorSide]);
+        for kind in kinds {
+            if tab.tiles.contains(&kind) {
+                tab.hide_tile(kind);
+            }
+        }
+        let has = |k: TileKind| tab.tiles.contains(&k);
         tab.panels = Some(TabPanels {
             sessions: has(TileKind::Sessions),
             files: has(TileKind::Files),
             editor: false,
         });
-        tab.tiles = tiles;
         self.tabs.push(tab);
         if focus {
             self.active_tab_idx = self.tabs.len() - 1;
@@ -1464,6 +1573,7 @@ impl AmsTermApp {
                     jump_host: None,
                     jump_resolved: None,
                     agent_forwarding: false,
+                    x11_forwarding: saved_id.is_some(),
                 };
                 self.spawn_ssh_request(req, target_pane, true);
             }
@@ -1499,25 +1609,22 @@ impl AmsTermApp {
             _ => String::new(),
         };
         self.runtime.spawn(async move {
-            match manager.open_ssh(req).await {
-                Ok(session) => {
-                    let _ = tx.send(BgMessage::SessionOpened {
-                        session,
-                        target_pane,
-                        focus,
-                    });
-                }
-                Err(e) => {
-                    let msg = friendly_ssh_error(&e.to_string(), &target);
-                    if let Some(old_session_id) = reconnect_of {
+            let attach = |session| {
+                let _ = tx.send(BgMessage::SessionOpened { session, target_pane, focus });
+                if let Some(c) = &ctx { c.request_repaint(); }
+            };
+            if let Some(old_session_id) = reconnect_of {
+                match manager.open_ssh(req).await {
+                    Ok(session) => attach(session),
+                    Err(e) => {
                         let _ = tx.send(BgMessage::ReconnectFailed {
                             old_session_id,
-                            error: msg,
+                            error: e.to_string(),
                         });
-                    } else {
-                        let _ = tx.send(BgMessage::ErrorToast(msg));
                     }
                 }
+            } else if let Err(e) = manager.open_ssh_tab(req, attach).await {
+                let _ = tx.send(BgMessage::ErrorToast(friendly_ssh_error(&e.to_string(), &target)));
             }
             if let Some(c) = ctx {
                 c.request_repaint();
@@ -1986,10 +2093,12 @@ impl AmsTermApp {
                     error,
                 } => {
                     self.reconnecting.remove(&old_session_id);
-                    if let Some(sess) = self.manager.get_session(&old_session_id) {
-                        sess.set_status(ams_core::SessionStatus::Error(error.clone()));
+                    let Some(sess) = self.manager.get_session(&old_session_id) else { continue };
+                    // The SSH tab already shows the error and retry controls.
+                    if sess.ssh_target().is_none() {
+                        self.set_error_toast(error.clone());
                     }
-                    self.set_error_toast(error);
+                    sess.set_status(ams_core::SessionStatus::Error(error));
                 }
             }
         }
@@ -2009,6 +2118,7 @@ impl AmsTermApp {
             if !self.known_sessions.contains(&sid)
                 && !split_bound.contains(&sid)
                 && let Some(sess) = self.manager.get_session(&sid)
+                && !matches!(sess.status(), ams_core::SessionStatus::Connecting)
             {
                 // Note: if open_local/open_ssh just ran from UI, BgMessage::SessionOpened
                 // may arrive momentarily; only auto-attach if age > 150ms so split-pane targets win cleanly.
@@ -2484,7 +2594,7 @@ impl AmsTermApp {
                 if resp.dragged() && dx != 0.0 {
                     let limits = |p: P| match p {
                         P::Sessions => Some((0usize, 240.0, 520.0)),
-                        P::Files => Some((1usize, 260.0, 900.0)),
+                        P::Files => Some((1usize, crate::tiling::MIN_FILES_WIDTH, 900.0)),
                         _ => None,
                     };
                     if let Some((idx, lo, hi)) = limits(*a) {
@@ -3560,6 +3670,13 @@ impl AmsTermApp {
         let Some(saved) = self.manager.get_saved_session(saved_id) else {
             return;
         };
+        if saved.protocol == SavedProtocol::Ssh && saved.username.trim().is_empty() {
+            self.sidebar.sftp.has_focus = false;
+            let mut editor = SessionEditorState::from_saved(&saved);
+            editor.error = Some("Enter a username before connecting to this host.".to_string());
+            self.session_editor = Some(editor);
+            return;
+        }
         self.manager.mark_saved_used(saved_id);
         if saved.protocol == SavedProtocol::Local {
             let sh = saved.shell.unwrap_or_else(|| "powershell".to_string());
@@ -3606,6 +3723,7 @@ impl AmsTermApp {
                 jump_host: saved.jump_host,
                 jump_resolved: None,
                 agent_forwarding: saved.agent_forwarding,
+                x11_forwarding: saved.x11_forwarding,
             };
             self.set_toast(format!("Connecting to {}…", saved.name));
             self.spawn_ssh_request(req, target_pane, true);
@@ -3710,6 +3828,34 @@ impl AmsTermApp {
                         });
                     }
                 }
+                AppAction::EditFailedSsh(sid) => {
+                    if let Some(sess) = self.manager.get_session(&sid)
+                        && let ams_core::SessionKind::Ssh { saved_id: Some(id), .. } = &sess.kind
+                        && let Some(saved) = self.manager.get_saved_session(id)
+                    {
+                        let mut editor = SessionEditorState::from_saved(&saved);
+                        editor.retry_session = Some(sid);
+                        self.session_editor = Some(editor);
+                        self.sidebar.sftp.has_focus = false;
+                    } else {
+                        self.set_error_toast("This saved session no longer exists");
+                    }
+                }
+                AppAction::ToggleSessionFolder(folder) => {
+                    self.manager.update_settings(|s| {
+                        if s.collapsed_session_folders.contains(&folder) {
+                            s.collapsed_session_folders.retain(|f| *f != folder);
+                        } else {
+                            s.collapsed_session_folders.push(folder.clone());
+                        }
+                    });
+                }
+                AppAction::NewSessionInFolder(folder) => {
+                    self.sidebar.sftp.has_focus = false;
+                    let mut editor = SessionEditorState::new_ssh();
+                    editor.folder = folder;
+                    self.session_editor = Some(editor);
+                }
                 AppAction::OpenSessionEditor(existing) => {
                     self.sidebar.sftp.has_focus = false;
                     self.session_editor = Some(match existing {
@@ -3725,6 +3871,10 @@ impl AmsTermApp {
                     let port = ed.port_str.trim().parse::<u16>().unwrap_or(22);
                     if ed.host.trim().is_empty() {
                         ed.test_result = Some((false, "Enter a host first".to_string()));
+                        continue;
+                    }
+                    if ed.username.trim().is_empty() {
+                        ed.test_result = Some((false, "Enter a username first".to_string()));
                         continue;
                     }
                     ed.testing = true;
@@ -3754,6 +3904,7 @@ impl AmsTermApp {
                             .then(|| ed.jump_host.trim().to_string()),
                         jump_resolved: None,
                         agent_forwarding: ed.agent_forwarding,
+                        x11_forwarding: ed.x11_forwarding,
                     };
                     let manager = self.manager.clone();
                     let tx = self.bg_tx.clone();
@@ -3881,6 +4032,7 @@ impl AmsTermApp {
                             jump_host: (!ed.jump_host.trim().is_empty())
                                 .then(|| ed.jump_host.trim().to_string()),
                             agent_forwarding: ed.agent_forwarding,
+                            x11_forwarding: protocol == SavedProtocol::Ssh && ed.x11_forwarding,
                             shell: shell_opt,
                             cwd: if ed.cwd.trim().is_empty() {
                                 None
@@ -3903,12 +4055,16 @@ impl AmsTermApp {
                             use_count: prev.as_ref().map(|p| p.use_count).unwrap_or(0),
                         };
 
-                        if !ed.password.is_empty() {
-                            let _ = CredentialVault::store_secret(&saved.id, &ed.password);
+                        if !ed.password.is_empty() && let Err(e) = CredentialVault::store_secret(&saved.id, &ed.password) {
+                            ed.error = Some(format!("Windows Credential Manager could not save the credential: {e}"));
+                            self.session_editor = Some(ed);
+                            continue;
                         }
                         let saved_id = saved.id.clone();
                         if let Err(e) = self.manager.upsert_saved_session(saved) {
                             self.set_error_toast(format!("Failed to save: {e}"));
+                        } else if and_connect && protocol == SavedProtocol::Ssh && let Some(sid) = ed.retry_session {
+                            self.process_actions(vec![AppAction::ReconnectSession(sid)], ctx);
                         } else if and_connect {
                             self.launch_saved(&saved_id, None);
                         } else {
@@ -3966,17 +4122,30 @@ impl AmsTermApp {
                 AppAction::ImportSessionsFile => {
                     if let Some(path) = rfd::FileDialog::new()
                         .set_title("Import sessions")
+                        .add_filter("All supported sessions", &["json", "mxtsessions", "ini"])
                         .add_filter("AMS Term sessions", &["json"])
+                        .add_filter("MobaXterm SSH bookmarks", &["mxtsessions", "ini"])
                         .pick_file()
                     {
-                        let parsed = std::fs::read_to_string(&path)
+                        let is_moba = path.extension().and_then(|s| s.to_str())
+                            .is_some_and(|s| s.eq_ignore_ascii_case("mxtsessions") || s.eq_ignore_ascii_case("ini"));
+                        let parsed = std::fs::read(&path)
                             .map_err(|e| format!("Cannot read {}: {e}", path.display()))
-                            .and_then(|t| ams_core::import_sessions_json(&t).map_err(|e| e.to_string()));
+                            .and_then(|bytes| {
+                                if is_moba {
+                                    ams_core::mobaxterm::import_bookmarks(&bytes).map_err(|e| e.to_string())
+                                } else {
+                                    let text = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
+                                    ams_core::import_sessions_json(text).map(|v| (v, 0)).map_err(|e| e.to_string())
+                                }
+                            });
                         match parsed {
-                            Ok(entries) => {
+                            Ok((entries, skipped)) => {
                                 let total = entries.len();
                                 match self.manager.merge_imported_saved(entries) {
-                                    Ok(added) => self.set_toast(if added == 0 {
+                                    Ok(added) => self.set_toast(if is_moba {
+                                        format!("MobaXterm: {added} SSH session(s) imported, {} duplicates, {skipped} unsupported or invalid. No passwords imported.", total - added)
+                                    } else if added == 0 {
                                         format!("Nothing new: all {total} session(s) already exist")
                                     } else {
                                         format!("Imported {added} new session(s) ({} already existed)", total - added)
@@ -4647,9 +4816,10 @@ impl AmsTermApp {
                                 self.reconnecting.insert(old_sid.clone());
                                 let req = OpenSshRequest {
                                     saved_id: saved_id.clone(),
-                                    host: Some(host.clone()),
-                                    port: Some(*port),
-                                    username: Some(username.clone()),
+                                    // A retry uses the latest saved address and username, including edits from the error card.
+                                    host: saved_id.is_none().then(|| host.clone()),
+                                    port: saved_id.is_none().then_some(*port),
+                                    username: saved_id.is_none().then(|| username.clone()),
                                     password: None,
                                     key_path: None,
                                     passphrase: None,
@@ -4661,6 +4831,7 @@ impl AmsTermApp {
                                     jump_host: None,
                                     jump_resolved: None,
                                     agent_forwarding: false,
+                                    x11_forwarding: saved_id.is_some(),
                                 };
                                 self.spawn_ssh_inner(req, target, true, Some(old_sid));
                             }
@@ -7255,7 +7426,13 @@ impl AmsTermApp {
                         tiles_rect.min.x += w + gap;
                     }
                     if self.sftp_visible && tiles_rect.width() > 600.0 {
-                        let w = self.island_w[1].clamp(220.0, max_side);
+                        let w = self.island_w[1].clamp(crate::tiling::MIN_FILES_WIDTH, max_side);
+                        let divider = Rect::from_min_size(Pos2::new(tiles_rect.right() - w - gap, tiles_rect.top()), Vec2::new(gap, tiles_rect.height()));
+                        let drag = ui.interact(divider, ui.scope_id().with("editor_files_divider"), egui::Sense::drag())
+                            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+                        if drag.dragged() {
+                            self.island_w[1] = (w - drag.drag_delta().x).clamp(crate::tiling::MIN_FILES_WIDTH, max_side);
+                        }
                         side_islands.push((false, Rect::from_min_max(Pos2::new(tiles_rect.right() - w, tiles_rect.top()), tiles_rect.max)));
                         tiles_rect.max.x -= w + gap;
                     }
@@ -7346,14 +7523,16 @@ impl AmsTermApp {
                 {
                     // Second editor group: a tile right of the main editor while it has tabs.
                     let want_side = split_mode && self.editor.has_side();
-                    let tiles = &mut self.tabs[tab_idx].tiles;
-                    let has = tiles.contains(&TileKind::EditorSide);
+                    let tab = &mut self.tabs[tab_idx];
+                    let has = tab.tiles.contains(&TileKind::EditorSide);
                     if want_side && !has {
-                        if !tiles.split_tile(&TileKind::Editor, SplitDir::Horizontal, TileKind::EditorSide, false, 0.5) {
-                            tiles.dock_at_root(SplitDir::Horizontal, TileKind::EditorSide, false, 0.5);
+                        if !tab.show_tile(TileKind::EditorSide)
+                            && !tab.tiles.split_tile(&TileKind::Editor, SplitDir::Horizontal, TileKind::EditorSide, false, 0.5)
+                        {
+                            tab.tiles.dock_at_root(SplitDir::Horizontal, TileKind::EditorSide, false, 0.5);
                         }
                     } else if !want_side && has {
-                        let _ = tiles.remove_tile(&TileKind::EditorSide);
+                        tab.hide_tile(TileKind::EditorSide);
                         if self.tabs[tab_idx].focused_tile == TileKind::EditorSide {
                             self.tabs[tab_idx].focused_tile = TileKind::Editor;
                         }
@@ -7666,6 +7845,7 @@ impl AmsTermApp {
                                 active_search_idx: active_match,
                                 copy_on_select: settings.copy_on_select,
                                 right_click_paste: settings.right_click_paste,
+                                output_settings: settings.highlight_output.then_some(&settings),
                                 allow_keyboard_capture: allow_term_kbd && !self.sidebar.sftp.has_focus,
                                 cursor_style: settings.cursor_style,
                                 cursor_smooth: settings.cursor_smooth,
@@ -7842,7 +8022,7 @@ impl AmsTermApp {
                                 {
                                     let text = paths
                                         .iter()
-                                        .map(|p| shell_quote(p))
+                                        .map(|p| terminal_path_arg(p, &ts.shell_type))
                                         .collect::<Vec<_>>()
                                         .join(" ");
                                     let bytes = format!("{text} ").into_bytes();
@@ -8169,7 +8349,7 @@ impl AmsTermApp {
                                 .clamp(0.16, 0.36),
                                 TileKind::Files => (self.island_w[1]
                                     / tiles_rect.width().max(600.0))
-                                .clamp(0.18, 0.38),
+                                .clamp(0.01, 0.38),
                                 _ => 0.34,
                             };
                             self.tabs[tab_idx]
@@ -8633,6 +8813,7 @@ fn parse_quick_connect(spec: &str) -> Option<OpenSshRequest> {
         jump_host: None,
         jump_resolved: None,
         agent_forwarding: false,
+        x11_forwarding: false,
     })
 }
 
@@ -9478,42 +9659,65 @@ fn render_toast_pill(
     painter.galley(text_pos, galley, text_color);
 }
 
-/// Turns a raw connection error into one short, actionable sentence.
+/// Windows includes localized prose before the Winsock code. Keep it out of the UI.
 pub(crate) fn friendly_ssh_error(raw: &str, target: &str) -> String {
-    let who = if target.is_empty() {
-        "the server".to_string()
-    } else {
-        target.to_string()
-    };
-    let low = raw.to_lowercase();
-    let msg = if low.contains("no key_path was provided") {
-        format!("Can't sign in to {who}: no private key file is set. Edit the session and choose one.")
+    let who = if target.is_empty() { "the server" } else { target };
+    let low = raw.to_ascii_lowercase();
+    if low.contains("no key_path was provided") {
+        format!("Sign-in to {who} failed: no private key file selected.")
+    } else if low.contains("attempted: none.") || low.contains("attempted: no authentication methods") || low.contains("no password was provided") {
+        "No credentials. Edit the session to add a password or key.".into()
     } else if low.contains("authentication failed") {
-        if low.contains("was rejected by the server") && low.contains("public key") {
-            format!("{who} rejected the key. Check the username, and that this key is in the server's authorized_keys.")
-        } else if low.contains("failed to load ssh private key") {
-            format!("Couldn't read the private key for {who}. Check the file path and passphrase.")
+        if low.contains("password and keyboard-interactive authentication were rejected") {
+            format!("{who} rejected password authentication.")
+        } else if low.contains("was rejected by the server") && low.contains("key '") {
+            format!("{who} rejected the SSH key.")
+        } else if low.contains("failed to load ssh private key") || low.contains("could not be loaded (encrypted or invalid)") {
+            "Can't read the private key. Check the path and passphrase.".into()
         } else {
-            format!("Sign-in to {who} failed. Check the username, password or key.")
+            format!("Sign-in to {who} failed. Check your credentials.")
         }
-    } else if low.contains("refused") {
-        format!("{who} refused the connection. Is the SSH server running and the port correct?")
-    } else if low.contains("10053")
-        || low.contains("10054")
-        || low.contains("connection reset")
-        || low.contains("connection aborted")
-        || low.contains("broken pipe")
-    {
-        format!("{who} closed the connection while connecting. A firewall, VPN or a limit on simultaneous SSH connections on the server is the usual cause — try again in a moment.")
-    } else if low.contains("timed out") || low.contains("timeout") {
-        format!("Timed out connecting to {who}. Check the host address and your network.")
-    } else if low.contains("failed to lookup") || low.contains("no such host") || low.contains("dns") {
-        format!("Couldn't find the host for {who}. Check the address.")
+    } else if low.contains("host key") || low.contains("server key mismatch") {
+        "Host key not verified. Check the server fingerprint.".into()
+    } else if low.contains("os error 10060") || low.contains("timed out") || low.contains("timeout") {
+        format!("Connection to {who} timed out.")
+    } else if low.contains("os error 10061") || low.contains("refused") {
+        format!("{who} refused the connection.")
+    } else if low.contains("os error 10051") || low.contains("os error 10065") || low.contains("unreachable") {
+        format!("Can't reach {who}. Check your network or VPN.")
+    } else if low.contains("os error 10053") || low.contains("os error 10054") || low.contains("connection reset")
+        || low.contains("connection aborted") || low.contains("broken pipe") || low.contains("connection lost") {
+        format!("{who} closed the connection.")
+    } else if low.contains("os error 11001") || low.contains("failed to lookup") || low.contains("no such host") || low.contains("dns") {
+        "Host not found. Check the address.".into()
+    } else if let Some(code) = os_error_code(&low) {
+        format!("Can't connect to {who} (Windows error {code}).")
+    } else if low.contains("proxyjump") || low.contains("jump host") {
+        format!("Check the jump host settings: {}", ssh_error_detail(raw, target))
     } else {
-        let short: String = raw.chars().take(220).collect();
-        format!("SSH connection failed: {short}")
+        format!("Can't connect to {who}: {}", ssh_error_detail(raw, target))
+    }
+}
+
+/// The code of a Winsock error; the localized text before it stays out of the UI.
+fn os_error_code(low: &str) -> Option<u32> {
+    let rest = &low[low.rfind("os error ")? + "os error ".len()..];
+    let digits = rest.find(|c: char| !c.is_ascii_digit()).map_or(rest, |end| &rest[..end]);
+    digits.parse().ok()
+}
+
+/// The library's own reason, without the "Failed to connect to … user@host:port:" prefix.
+fn ssh_error_detail(raw: &str, target: &str) -> String {
+    let line = raw.lines().next().unwrap_or(raw).trim();
+    let line = match (!target.is_empty()).then(|| line.rfind(target)).flatten() {
+        Some(i) => line[i + target.len()..].trim_start_matches([':', '.', ' ']),
+        None => line,
     };
-    msg
+    let mut detail: String = line.chars().take(160).collect();
+    if detail.chars().count() < line.chars().count() {
+        detail.push('…');
+    }
+    if detail.is_empty() { "unknown error".into() } else { detail }
 }
 
 pub(crate) fn resolve_remote_cwd(raw_cwd: &str, home_dir: Option<&str>) -> Option<String> {
@@ -9537,6 +9741,12 @@ pub(crate) fn resolve_remote_cwd(raw_cwd: &str, home_dir: Option<&str>) -> Optio
     }
     if c.starts_with('/') {
         return Some(normalize_abs_posix(c));
+    }
+    // A Windows prompt (local shells, or OpenSSH for Windows): `C:\Users\me` is `/C:/Users/me`.
+    let b = c.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b.len() == 2 || matches!(b[2], b'\\' | b'/')) {
+        let drive = (b[0] as char).to_ascii_uppercase();
+        return Some(normalize_abs_posix(&format!("/{drive}{}", c[1..].replace('\\', "/"))));
     }
     None
 }
@@ -9638,6 +9848,47 @@ fn format_eta(secs: u64) -> String {
         format!("{m}m {s:02}s")
     } else {
         format!("{s}s")
+    }
+}
+
+/// The saved form of a panel that can be hidden; terminals are saved by their pane.
+fn saved_tile_of(kind: TileKind) -> Option<ams_core::SavedTile> {
+    use ams_core::SavedTile;
+    Some(match kind {
+        TileKind::Sessions => SavedTile::Sessions,
+        TileKind::Files => SavedTile::Files,
+        TileKind::Editor => SavedTile::Editor,
+        TileKind::EditorSide => SavedTile::EditorSide,
+        TileKind::Terminal(_) => return None,
+    })
+}
+
+fn tile_kind_of(tile: &ams_core::SavedTile) -> Option<TileKind> {
+    use ams_core::SavedTile;
+    Some(match tile {
+        SavedTile::Sessions => TileKind::Sessions,
+        SavedTile::Files => TileKind::Files,
+        SavedTile::Editor => TileKind::Editor,
+        SavedTile::EditorSide => TileKind::EditorSide,
+        SavedTile::Pane { .. } | SavedTile::Split { .. } => return None,
+    })
+}
+
+/// A Files path as typed into a terminal: Windows shells get `C:\…`, quoted their way.
+fn terminal_path_arg(path: &str, shell: &ShellType) -> String {
+    let b = path.as_bytes();
+    let drive = b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' && (b.len() == 3 || b[3] == b'/');
+    let windows = || {
+        let p = path[1..].replace('/', "\\");
+        if p.len() == 2 { format!("{p}\\") } else { p }
+    };
+    match shell {
+        ShellType::PowerShell | ShellType::Pwsh if drive => format!("'{}'", windows().replace('\'', "''")),
+        // `"D:\"` would end in an escaped quote for most programs; a bare drive needs none.
+        ShellType::Cmd if drive && b.len() == 3 => windows(),
+        ShellType::Cmd if drive => format!("\"{}\"", windows()),
+        ShellType::Bash if drive => shell_quote(&path[1..]),
+        _ => shell_quote(path),
     }
 }
 
@@ -9889,8 +10140,19 @@ fn window_controls(ui: &mut egui::Ui, theme: &AppTheme, left: f32, w: f32) {
 mod tests {
     use super::{
         RemoteSearchMode, build_remote_search_cmd, format_eta, format_uptime, friendly_ssh_error,
-        parse_remote_search_output, parse_telemetry, resolve_remote_cwd, shell_quote,
+        parse_remote_search_output, parse_telemetry, resolve_remote_cwd, shell_quote, terminal_path_arg, ShellType,
     };
+
+    #[test]
+    fn localized_ssh_errors_never_leak_windows_text_into_the_card() {
+        let target = "alice@example.org:22";
+        let raw = "Failed to connect to SSH server alice@example.org:22: Se produjo un error durante el intento de conexión (os error 10060)";
+        assert_eq!(friendly_ssh_error(raw, target), "Connection to alice@example.org:22 timed out.");
+        for (code, reason) in [(10061, "refused"), (10065, "Can't reach"), (11001, "Host not found"), (99999, "Windows error 99999")] {
+            let message = friendly_ssh_error(&format!("Error desconocido (os error {code})"), target);
+            assert!(message.contains(reason) && !message.contains("desconocido") && message.len() < 80, "{message}");
+        }
+    }
 
     #[test]
     fn dropped_handshake_gets_a_plain_explanation() {
@@ -10026,6 +10288,29 @@ mod tests {
     }
 
     #[test]
+    fn unrecognized_ssh_errors_keep_the_reason_instead_of_blaming_host_and_port() {
+        let target = "alice@example.org:22";
+        for (raw, reason) in [
+            ("Failed to connect to SSH server alice@example.org:22: No common key exchange algorithm", "No common key exchange algorithm"),
+            ("SSH PTY request failed: channel closed", "SSH PTY request failed: channel closed"),
+            ("Circular SSH ProxyJump reference detected ('a')", "Circular SSH ProxyJump reference"),
+        ] {
+            let message = friendly_ssh_error(raw, target);
+            assert!(message.contains(reason) && !message.contains("host and port"), "{message}");
+            assert!(!message.contains("SSH server alice"), "{message}");
+        }
+        assert!(friendly_ssh_error(&"x".repeat(500), target).chars().count() < 220);
+    }
+
+    #[test]
+    fn ssh_sign_in_error_distinguishes_missing_credentials_from_rejection() {
+        let missing = friendly_ssh_error("SSH authentication failed for a@b:22. Attempted: none. Details: no default SSH keys were found", "a@b");
+        assert!(missing.contains("No credentials") && missing.contains("Edit the session"));
+        let rejected = friendly_ssh_error("SSH authentication failed for a@b:22. Attempted: password, keyboard-interactive, none. Details: password and keyboard-interactive authentication were rejected", "a@b");
+        assert!(rejected.contains("rejected password"));
+    }
+
+    #[test]
     fn ssh_errors_become_short_actionable_messages() {
         let raw = "SSH authentication failed for root@h:22. Attempted: default key 'k', none. Details: key-file authentication was selected but no key_path was provided; default key 'k' was rejected by the server.";
         let m = friendly_ssh_error(raw, "root@h");
@@ -10059,6 +10344,8 @@ mod tests {
         );
         assert_eq!(resolve_remote_cwd("/", None), Some("/".to_string()));
         assert_eq!(resolve_remote_cwd("relative/dir", Some("/home/dev")), None);
+        assert_eq!(resolve_remote_cwd(r"c:\Users\me\", None).as_deref(), Some("/C:/Users/me"));
+        assert_eq!(resolve_remote_cwd(r"D:\", None).as_deref(), Some("/D:"));
     }
 
     #[test]
@@ -10108,6 +10395,11 @@ D 62%
     #[test]
     fn quotes_and_builds_remote_search_commands() {
         assert_eq!(shell_quote("a'b"), "'a'\\''b'");
+        assert_eq!(terminal_path_arg("/C:/My Docs/it's", &ShellType::Pwsh), r"'C:\My Docs\it''s'");
+        assert_eq!(terminal_path_arg("/D:", &ShellType::Cmd), r"D:\");
+        assert_eq!(terminal_path_arg("/D:/a b", &ShellType::Cmd), r#""D:\a b""#);
+        assert_eq!(terminal_path_arg("/C:/src", &ShellType::Bash), "'C:/src'");
+        assert_eq!(terminal_path_arg("/C:/src", &ShellType::PosixSsh), "'/C:/src'");
         let content_cmd =
             build_remote_search_cmd("/var/log", "it's failing", RemoteSearchMode::Content);
         assert!(content_cmd.contains("grep -nIF -e 'it'\\''s failing'"), "{content_cmd}");
@@ -10162,5 +10454,64 @@ mod editor_layout_tests {
         assert!(!tab.tiles.contains(&TileKind::Editor));
         tab.sync_panels(false, true, true, 2000.0, &w, 0.5);
         assert_eq!(format!("{:?}", tab.tiles), before);
+    }
+
+    #[test]
+    fn panels_return_where_the_user_put_them_whatever_was_toggled_meanwhile() {
+        let mut tab = TabWorkspace::new(1, 0, None);
+        let w = [260.0, 300.0, 400.0];
+        tab.sync_panels(true, true, true, 2000.0, &w, 0.5);
+        // Files dragged to the left of the terminal, Sessions under the editor.
+        let drop = |target, zone| DropTarget::OnTile { target, zone };
+        assert!(tab.tiles.move_tile(&TileKind::Files, &drop(TileKind::Terminal(0), crate::tiling::DropZone::Left), 0.3));
+        assert!(tab.tiles.move_tile(&TileKind::Sessions, &drop(TileKind::Editor, crate::tiling::DropZone::Bottom), 0.3));
+        let before = format!("{:?}", tab.tiles);
+        for (sessions, files, editor) in [(true, false, true), (true, false, false), (false, false, false), (false, true, false), (true, true, false), (true, true, true)] {
+            tab.sync_panels(sessions, files, editor, 2000.0, &w, 0.5);
+        }
+        assert_eq!(format!("{:?}", tab.tiles), before);
+    }
+
+    #[test]
+    fn a_panel_hidden_while_terminals_are_rearranged_follows_its_terminal() {
+        let mut tab = TabWorkspace::new(1, 0, None);
+        tab.pane_sessions.insert(1, None);
+        let leaf = |k| Box::new(TileNode::Leaf(k));
+        let under = TileNode::Split { dir: SplitDir::Vertical, ratio: 0.7, first: leaf(TileKind::Terminal(0)), second: leaf(TileKind::Files) };
+        tab.tiles = TileNode::Split { dir: SplitDir::Horizontal, ratio: 0.5, first: Box::new(under), second: leaf(TileKind::Terminal(1)) };
+        let w = [260.0, 300.0, 400.0];
+        tab.sync_panels(false, false, false, 2000.0, &w, 0.5);
+        assert!(tab.tiles.swap_tiles(&TileKind::Terminal(0), &TileKind::Terminal(1)));
+        tab.sync_panels(false, true, false, 2000.0, &w, 0.5);
+        let swapped_under = TileNode::Split { dir: SplitDir::Vertical, ratio: 0.7, first: leaf(TileKind::Terminal(0)), second: leaf(TileKind::Files) };
+        let want = TileNode::Split { dir: SplitDir::Horizontal, ratio: 0.5, first: leaf(TileKind::Terminal(1)), second: Box::new(swapped_under) };
+        assert_eq!(format!("{:?}", tab.tiles), format!("{want:?}"));
+    }
+
+    #[test]
+    fn hidden_panels_keep_their_place_through_a_restart() {
+        let mut tab = TabWorkspace::new(1, 0, None);
+        let w = [260.0, 300.0, 400.0];
+        tab.sync_panels(true, true, true, 2000.0, &w, 0.5);
+        let drop = |target, zone| DropTarget::OnTile { target, zone };
+        assert!(tab.tiles.move_tile(&TileKind::Files, &drop(TileKind::Terminal(0), crate::tiling::DropZone::Bottom), 0.3));
+        assert!(tab.tiles.move_tile(&TileKind::Sessions, &drop(TileKind::Editor, crate::tiling::DropZone::Top), 0.3));
+        let everything = format!("{:?}", tab.tiles);
+        tab.sync_panels(true, false, true, 2000.0, &w, 0.5);
+        tab.sync_panels(false, false, false, 2000.0, &w, 0.5);
+        let on_screen = format!("{:?}", tab.tiles);
+
+        // What `saved_tab` writes, and what `restore_saved_tab` rebuilds from it.
+        let (full, hidden) = tab.full_layout();
+        assert_eq!(format!("{full:?}"), everything);
+        assert_eq!(hidden, [TileKind::Files, TileKind::Sessions, TileKind::Editor]);
+        let mut restored = TabWorkspace::new(2, 0, None);
+        restored.tiles = full;
+        for kind in hidden {
+            restored.hide_tile(kind);
+        }
+        assert_eq!(format!("{:?}", restored.tiles), on_screen);
+        restored.sync_panels(true, true, true, 2000.0, &w, 0.5);
+        assert_eq!(format!("{:?}", restored.tiles), everything);
     }
 }

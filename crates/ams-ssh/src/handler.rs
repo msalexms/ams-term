@@ -9,6 +9,7 @@ pub(crate) struct SshHandler {
     port: u16,
     strict_host_key: bool,
     agent_forwarding: bool,
+    x11: crate::x11::Forwarding,
     known_hosts: KnownHostsStore,
 }
 
@@ -18,12 +19,14 @@ impl SshHandler {
         port: u16,
         strict_host_key: bool,
         agent_forwarding: bool,
+        x11: crate::x11::Forwarding,
     ) -> Self {
         Self {
             host,
             port,
             strict_host_key,
             agent_forwarding,
+            x11,
             known_hosts: KnownHostsStore::load_default(),
         }
     }
@@ -91,6 +94,24 @@ impl Handler for SshHandler {
                 .verify_host_key(&self.host, self.port, &key, self.strict_host_key)?;
             Ok(true)
         }
+    }
+
+    async fn server_channel_open_x11(
+        &mut self,
+        channel: Channel<Msg>,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let Some(display) = self.x11.get().cloned() else { return Ok(()) };
+        reply.accept().await;
+        tokio::spawn(async move {
+            if let Err(err) = display.bridge(channel.into_stream()).await {
+                tracing::debug!("X11 forwarding ended: {err}");
+            }
+        });
+        Ok(())
     }
 
     async fn server_channel_open_agent_forward(

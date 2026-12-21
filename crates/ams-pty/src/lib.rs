@@ -14,6 +14,7 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
+mod windows_files;
 mod wsl_files;
 
 const WSL_LIST_TIMEOUT: Duration = Duration::from_secs(2);
@@ -300,7 +301,7 @@ pub struct PtyTransport {
     master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     session: Arc<SessionHandle>,
-    /// The distro's files, for the Files panel (WSL terminals only).
+    /// The Files panel's view: the distro for WSL, the Windows drives for other local shells.
     files: Option<Arc<dyn ams_core::SftpClient>>,
 }
 
@@ -784,7 +785,12 @@ pub async fn spawn_local_pty(
                 .flatten()
                 .map(|f| Arc::new(f) as Arc<dyn ams_core::SftpClient>)
         }
-        _ => None,
+        // `ssh.exe` reaches another machine: its files aren't these.
+        ShellType::PosixSsh => None,
+        _ => {
+            let cwd = req.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty()).map(PathBuf::from);
+            Some(Arc::new(windows_files::WindowsFiles::new(cwd.as_deref())) as Arc<dyn ams_core::SftpClient>)
+        }
     };
 
     Ok(Arc::new(PtyTransport {

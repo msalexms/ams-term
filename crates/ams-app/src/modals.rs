@@ -67,6 +67,7 @@ const SETTINGS_INDEX: &[(&str, &str, SettingsTab)] = &[
     ("Smooth cursor", "Cursor", SettingsTab::Terminal),
     ("Font size", "Text & scrollback", SettingsTab::Terminal),
     ("Scrollback", "Text & scrollback", SettingsTab::Terminal),
+    ("Highlight terminal output", "Text & scrollback", SettingsTab::Terminal),
     ("Right-click pastes clipboard", "Mouse & clipboard", SettingsTab::Terminal),
     ("Copy on selection", "Mouse & clipboard", SettingsTab::Terminal),
     ("Restore tabs on startup", "Startup & background", SettingsTab::Terminal),
@@ -138,6 +139,10 @@ const SETTINGS_ALIASES: &[(&str, &str)] = &[
     ("paste", "Right-click pastes clipboard"),
     ("copy", "Copy on selection"),
     ("history", "Scrollback"),
+    ("syntax", "Highlight terminal output"),
+    ("json", "Highlight terminal output"),
+    ("logs", "Highlight terminal output"),
+    ("mobaxterm", "Import sessions from file"),
     ("zoom", "Font size"),
     ("mcp", "Enable local agent server"),
     ("agent", "Enable local agent server"),
@@ -943,6 +948,15 @@ pub fn render_session_editor_modal(
                                     theme,
                                 ) {
                                     ed.agent_forwarding = v;
+                                }
+                                if let Some(v) = settings_toggle_row(
+                                    ui,
+                                    "Forward X11 applications",
+                                    Some("Trusted hosts only: remote apps can access your local X display. Requires a Windows X server (default :0)."),
+                                    ed.x11_forwarding,
+                                    theme,
+                                ) {
+                                    ed.x11_forwarding = v;
                                 }
                                 ui.add_space(6.0);
                             }
@@ -2988,6 +3002,16 @@ fn settings_section_body(
                     let v = SCROLLBACK_STEPS[next];
                     manager.update_settings(|s| s.scrollback_lines = v);
                 }
+                card_divider(ui, theme);
+                if let Some(v) = settings_toggle_row(
+                    ui,
+                    "Highlight terminal output",
+                    Some("Use editor syntax colors for detected files, JSON and logs. Keep existing ANSI colors."),
+                    settings.highlight_output,
+                    theme,
+                ) {
+                    manager.update_settings(|s| s.highlight_output = v);
+                }
             });
 
             settings_card(ui, Some("Mouse & clipboard"), theme, |ui| {
@@ -3284,7 +3308,7 @@ fn settings_section_body(
                 if settings_action_row(
                     ui,
                     "Import sessions from file",
-                    Some("Merge hosts from a previously exported .json file without overwriting existing ones."),
+                    Some("Merge AMS Term JSON or MobaXterm SSH bookmarks (.mxtsessions, .ini). Existing sessions are kept."),
                     "Import…",
                     theme,
                 ) {

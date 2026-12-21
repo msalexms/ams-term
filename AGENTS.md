@@ -23,18 +23,19 @@ This is the whole verification, and CI runs the same (`.github/workflows/ci.yml`
 
 - Work on a branch. Commit when the user asks; don't push, tag or publish a release unless they ask.
 - Messages follow the history: `feat(scope): …`, `fix: …`, `perf(editor): …`, `test: …`. The subject says what the user notices; the body says why when it isn't obvious.
-- A release (version bump, What's new, installer) follows the `release` skill: `.claude/skills/release/SKILL.md`.
 
 ## Documenting
 
-Document only invariants, traps and decisions that the code doesn't show, and in the same commit remove what your change makes obsolete. A stale instruction is followed just like a correct one, so deleting a wrong line is worth more than adding a good one. A new rule goes in after the second time the same mistake happens, and only if it can't be a test instead.
+Document only invariants, traps and decisions that the code doesn't show. Remove obsolete instructions in the same commit: agents follow stale advice too. Add a rule only after the same mistake happens twice and a test can't catch it.
 
 ## Map
 
+Read the matching guide before editing. Claude Code can load rules by path; in OpenCode open them explicitly.
+
 | When | Read |
 |---|---|
-| Changing what is saved to `settings.toml`, `sessions.toml` or `snippets.toml` (`crates/ams-core/src/storage.rs`, `crates/ams-core/src/snippets.rs`) | `.claude/rules/config-compat.md` (loads by itself on those files) |
-| Adding or changing an MCP tool or an agent HTTP route in `crates/ams-agent/` | `.claude/rules/mcp-tools.md` (loads by itself) |
-| Writing or editing any of these agent docs | `.claude/rules/agent-docs.md` (loads by itself) |
-| Releasing a version | `.claude/skills/release/SKILL.md` (`/release`) |
+| Changing saved settings, sessions or snippets (`crates/ams-core/src/storage.rs`, `crates/ams-core/src/snippets.rs`) | `.claude/rules/config-compat.md` |
+| Changing MCP tools, HTTP routes or the bridge in `crates/ams-agent/` or `crates/ams-mcp/` | `.claude/rules/mcp-tools.md` |
+| Writing or reviewing agent instructions, skills or decisions | `.claude/rules/agent-docs.md` |
+| Preparing a version bump, What's new or an installer | Invoke the `release` skill (`.claude/skills/release/SKILL.md`) |
 | Wondering why something is done a certain way | `docs/decisions/`: one short file per decision |

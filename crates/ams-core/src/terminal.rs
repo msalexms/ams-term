@@ -578,6 +578,13 @@ fn extract_cwd_from_title(raw_title: &str) -> Option<String> {
     if s == "~" || s.starts_with("~/") || s.starts_with('/') {
         return normalize_posix_cwd(s, true);
     }
+    // Git Bash titles its window `MINGW64:/c/Users/me` (MSYS2: `UCRT64:`, `MSYS:`, …).
+    if let Some((env, path)) = s.split_once(':')
+        && matches!(env, "MINGW64" | "MINGW32" | "UCRT64" | "CLANG64" | "CLANGARM64" | "MSYS")
+        && path.starts_with('/')
+    {
+        return normalize_posix_cwd(path, true);
+    }
     None
 }
 
@@ -621,11 +628,37 @@ fn extract_cwd_from_prompt(term: &Term<TermEventProxy>) -> Option<String> {
         }
     }
 
+    // PowerShell (`PS C:\Users\me>`) and cmd (`C:\Users\me>`), local or over SSH.
+    let win = trimmed.strip_prefix("PS ").unwrap_or(trimmed);
+    if let Some(end) = win.find('>') {
+        let path = &win[..end];
+        let b = path.as_bytes();
+        if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' && !path.contains(['<', '|', '"', '*', '?']) {
+            return Some(path.to_string());
+        }
+    }
+
     None
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn git_bash_titles_give_the_current_folder() {
+        let state = super::TerminalState::new(80, 24, 100);
+        state.feed_bytes(b"\x1b]0;MINGW64:/c/Users/me/src\x07\r\n$ ");
+        assert_eq!(state.detected_cwd().as_deref(), Some("/c/Users/me/src"));
+    }
+
+    #[test]
+    fn windows_prompts_give_the_current_folder() {
+        for (prompt, want) in [("PS C:\\Users\\me> ", Some("C:\\Users\\me")), ("D:\\src\\app>dir", Some("D:\\src\\app")), ("PS C:\\> ", Some("C:\\")), ("> C:\\x", None)] {
+            let state = super::TerminalState::new(80, 24, 100);
+            state.feed_bytes(prompt.as_bytes());
+            assert_eq!(state.detected_cwd().as_deref(), want, "{prompt}");
+        }
+    }
+
     /// Throughput of the emulator under `cat hugefile`-style output. Run with
     /// `cargo test -p ams-core --release terminal_throughput -- --ignored --nocapture`.
     #[test]

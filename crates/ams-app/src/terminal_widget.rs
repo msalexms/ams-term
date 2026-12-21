@@ -7,7 +7,7 @@ use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::vte::ansi::CursorShape;
+use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
 use ams_core::{SearchMatch, SessionHandle, SessionStatus, ThemeName};
 use egui::text::LayoutJob;
 use egui::{
@@ -21,6 +21,8 @@ use crate::pixel_icons::{PixelIcon, PixelIconAtlas};
 use crate::split_pane::{PaneId, SplitDir};
 use crate::theme::AppTheme;
 
+mod highlight;
+
 #[derive(Clone, Copy)]
 struct ScrollbarDrag {
     grab_dy: f32,
@@ -31,6 +33,7 @@ struct ScrollbarDrag {
 struct CellSnap {
     ch: char,
     fg: Color32,
+    plain: bool,
     bg: Option<Color32>,
     flags: Flags,
     zw: Vec<char>,
@@ -54,6 +57,7 @@ struct TermRender {
 #[derive(Default)]
 pub struct TerminalViewState {
     cached_rows: Vec<(u64, Arc<Galley>)>,
+    output: highlight::OutputCache,
     /// Reusable per-frame cell snapshot (rows × cols), so we avoid reallocating each frame.
     snapshot: Vec<CellSnap>,
     cached_font_size: f32,
@@ -86,6 +90,7 @@ pub struct TerminalPaneOpts<'a> {
     pub active_search_idx: Option<usize>,
     pub copy_on_select: bool,
     pub right_click_paste: bool,
+    pub output_settings: Option<&'a ams_core::AppSettings>,
     pub allow_keyboard_capture: bool,
     pub cursor_style: ams_core::CursorStyle,
     pub cursor_smooth: bool,
@@ -504,7 +509,9 @@ pub fn render_terminal_pane(
     let target_rows = ((inner.height() / cell_h).floor() as usize).clamp(4, 200) as u16;
 
     let cur_dims = session.terminal.dimensions();
-    if (target_cols, target_rows) != cur_dims && !opts.defer_resize {
+    // A connecting tab has no transport yet. Resizing only the grid now would leave
+    // the remote PTY at its initial size after authentication.
+    if (target_cols, target_rows) != cur_dims && !opts.defer_resize && !matches!(session.status(), SessionStatus::Connecting) {
         let should_resize = view_state.last_resize_dims != (target_cols, target_rows)
             || view_state
                 .last_resize_at
@@ -603,6 +610,7 @@ pub fn render_terminal_pane(
         });
     }
 
+    let generation = session.terminal.dirty_generation();
     let render = {
         let mut term = session.terminal.term.lock();
         let grid = term.grid();
@@ -849,7 +857,10 @@ pub fn render_terminal_pane(
                 } else {
                     cell.zerowidth().map(|z| z.to_vec()).unwrap_or_default()
                 };
-                snapshot.push(CellSnap { ch, fg: fg_c, bg: bg_opt, flags: cell.flags, zw });
+                let plain = opts.output_settings.is_some() && cell.fg == Color::Named(NamedColor::Foreground)
+                    && cell.bg == Color::Named(NamedColor::Background)
+                    && !cell.flags.intersects(Flags::INVERSE | Flags::DIM | Flags::HIDDEN);
+                snapshot.push(CellSnap { ch, fg: fg_c, plain, bg: bg_opt, flags: cell.flags, zw });
             }
         }
 
@@ -918,13 +929,20 @@ pub fn render_terminal_pane(
     }
 
     // ── Row hashing, glyph layout and painting (no PTY lock held). ──
+    if let Some(settings) = opts.output_settings.filter(|_| !term_mode.intersects(TermMode::ALT_SCREEN | TermMode::MOUSE_MODE)) {
+        view_state.output.apply(&mut view_state.snapshot, cols, settings, theme, generation, display_offset, || {
+            highlight::history_context(session, display_offset)
+        });
+    } else {
+        view_state.output = Default::default();
+    }
     for vis_row in 0..rows {
-        let slice = &view_state.snapshot[vis_row * cols..(vis_row + 1) * cols];
+        let slice = &mut view_state.snapshot[vis_row * cols..(vis_row + 1) * cols];
 
         let mut hash: u64 = 14695981039346656037;
         let mut has_non_space = false;
         let mut has_decor = false;
-        for cell in slice {
+        for cell in slice.iter() {
             hash ^= cell.ch as u64;
             hash = hash.wrapping_mul(1099511628211);
             for &zw in &cell.zw {
@@ -1551,9 +1569,11 @@ pub fn render_terminal_pane(
         ui.ctx().data_mut(|d| d.remove::<f64>(wait_key));
     }
 
-    // Disconnected / exited session: show an opaque alert card on the terminal with Press R to retry.
+    // The retry button carries its own keyboard shortcut.
     if dead {
         let is_ssh = matches!(session.kind, ams_core::SessionKind::Ssh { .. });
+        let can_edit = !opts.reconnecting && matches!(status, SessionStatus::Error(_))
+            && matches!(session.kind, ams_core::SessionKind::Ssh { saved_id: Some(_), .. });
         let heading = if opts.reconnecting {
             if is_ssh {
                 "Reconnecting…"
@@ -1563,7 +1583,8 @@ pub fn render_terminal_pane(
             .to_owned()
         } else {
             match &status {
-                SessionStatus::Error(_) if is_ssh => "Connection lost".to_owned(),
+                SessionStatus::Error(_) if is_ssh && session.was_connected() => "Connection lost".to_owned(),
+                SessionStatus::Error(_) if is_ssh => "SSH connection failed".to_owned(),
                 SessionStatus::Error(_) => "Shell stopped".to_owned(),
                 SessionStatus::Exited(Some(c)) if !is_ssh && *c != 0 => {
                     format!("Shell exited (code {c})")
@@ -1581,36 +1602,23 @@ pub fn render_terminal_pane(
                 "Starting a fresh local shell…".to_owned()
             }
         } else {
-            let reason = match &status {
-                SessionStatus::Error(e) => e
-                    .lines()
-                    .next()
-                    .unwrap_or("Connection lost")
-                    .chars()
-                    .take(86)
-                    .collect::<String>(),
-                _ => {
-                    if let Some(secs) = opts.auto_reconnect_in_secs {
-                        return_detail_auto(secs)
-                    } else if is_ssh {
-                        "Remote connection closed".to_owned()
-                    } else {
-                        "Shell process finished".to_owned()
-                    }
+            let reason = match (&status, session.ssh_target()) {
+                (SessionStatus::Error(e), Some((host, port, user))) => {
+                    crate::app::friendly_ssh_error(e, &format!("{user}@{host}:{port}"))
                 }
+                (SessionStatus::Error(e), None) => e.lines().next().unwrap_or("Connection lost").chars().take(220).collect(),
+                (_, Some(_)) => "Remote connection closed.".to_owned(),
+                _ => "Shell process finished.".to_owned(),
             };
-            if opts.auto_reconnect_in_secs.is_some() && matches!(status, SessionStatus::Error(_)) {
-                let secs = opts.auto_reconnect_in_secs.unwrap_or(0);
-                format!("{reason} · Retrying in {secs}s (or press R)")
-            } else if opts.auto_reconnect_in_secs.is_some() {
-                reason
+            if let Some(secs) = opts.auto_reconnect_in_secs {
+                format!("{reason} Retrying in {secs}s.")
             } else {
-                format!("{reason} · Press R to retry")
+                reason
             }
         };
 
-        let card_w = (term_rect.width() - 32.0).clamp(220.0, 520.0);
-        let stacked = card_w < 380.0;
+        let card_w = (term_rect.width() - 32.0).clamp(220.0, if can_edit { 400.0 } else { 520.0 });
+        let stacked = can_edit || card_w < 380.0;
         let btn_label = if opts.reconnecting {
             "Retrying…"
         } else if is_ssh {
@@ -1635,7 +1643,7 @@ pub fn render_terminal_pane(
             .min(card_w - 32.0);
         let btn_h = 30.0;
         // A quiet "Close" next to the main button, so a pane that will not come back can go.
-        let show_close = opts.can_close && !opts.reconnecting;
+        let show_close = opts.can_close && !opts.reconnecting && (!can_edit || card_w >= 342.0);
         let close_w = if show_close { 62.0 } else { 0.0 };
 
         let text_max_w = if stacked {
@@ -1659,11 +1667,6 @@ pub fn render_terminal_pane(
             Vec2::new(card_w, card_h),
         );
 
-        let accent_bar = if opts.reconnecting {
-            theme.status_warn
-        } else {
-            theme.status_err
-        };
         painter.add(
             egui::Shadow {
                 offset: [0, 10],
@@ -1678,17 +1681,11 @@ pub fn render_terminal_pane(
         painter.rect_stroke(
             card,
             CornerRadius::same(12),
-            Stroke::new(1.0, accent_bar.gamma_multiply(0.55)),
+            Stroke::new(1.0, theme.border),
             egui::StrokeKind::Inside,
         );
-        // Accent stripe along the left edge.
-        let stripe = Rect::from_min_max(
-            Pos2::new(card.min.x + 8.0, card.min.y + 10.0),
-            Pos2::new(card.min.x + 11.5, card.max.y - 10.0),
-        );
-        painter.rect_filled(stripe, CornerRadius::same(2), accent_bar);
 
-        let text_left = card.min.x + 22.0;
+        let text_left = card.min.x + 16.0;
         let text_top = if stacked {
             card.min.y + 13.0
         } else {
@@ -1713,9 +1710,22 @@ pub fn render_terminal_pane(
             )
         };
 
+        let edit_w = if can_edit { (card_w - btn_w - 44.0).clamp(44.0, 98.0) } else { 0.0 };
+        if can_edit {
+            let edit_rect = Rect::from_min_size(Pos2::new(btn_rect.right() + 8.0, btn_rect.top()), Vec2::new(edit_w, btn_h));
+            let edit = ui.interact(edit_rect, ui.make_persistent_id(("ams_ssh_edit", &session.id)), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            painter.rect_filled(edit_rect, CornerRadius::same(8), if edit.hovered() { theme.bg_hover } else { theme.bg_surface });
+            painter.text(edit_rect.center(), egui::Align2::CENTER_CENTER, if edit_w >= 86.0 { "Edit session" } else { "Edit" }, FontId::proportional(12.0), theme.fg_primary);
+            if edit.clicked() {
+                result.clicked = true;
+                actions.push(AppAction::EditFailedSsh(session.id.clone()));
+            }
+        }
         if show_close {
             let close_rect = if stacked {
-                Rect::from_min_size(Pos2::new(btn_rect.right() + 8.0, btn_rect.top()), Vec2::new(close_w, btn_h))
+                let x = btn_rect.right() + 8.0 + if can_edit { edit_w + 8.0 } else { 0.0 };
+                Rect::from_min_size(Pos2::new(x, btn_rect.top()), Vec2::new(close_w, btn_h))
             } else {
                 Rect::from_min_size(Pos2::new(btn_rect.left() - 8.0 - close_w, btn_rect.top()), Vec2::new(close_w, btn_h))
             };
@@ -1814,10 +1824,6 @@ pub fn render_terminal_pane(
 
     let _ = cols;
     result
-}
-
-fn return_detail_auto(secs: u64) -> String {
-    format!("Retrying automatically in {secs}s · Press R to retry now")
 }
 
 /// Handles keyboard shortcuts while a terminal session is disconnected/exited:
@@ -2657,6 +2663,7 @@ mod tests {
                         active_search_idx: None,
                         copy_on_select: false,
                         right_click_paste: false,
+                        output_settings: Some(&ams_core::AppSettings::default()),
                         allow_keyboard_capture: allow_kbd,
                         cursor_style: ams_core::CursorStyle::Bar,
                         cursor_smooth: false,
@@ -2676,6 +2683,29 @@ mod tests {
         });
         output.textures_delta.clear();
         out_res.expect("terminal frame produced result")
+    }
+
+    #[test]
+    fn file_output_uses_editor_colors_but_ansi_and_alternate_screen_win() {
+        let ctx = egui::Context::default();
+        let mut atlas = PixelIconAtlas::default();
+        let session = test_session();
+        let mut view = TerminalViewState::default();
+        let theme = AppTheme::moba_graphite();
+        let frame = |atlas: &mut PixelIconAtlas, view: &mut TerminalViewState| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0))),
+                ..Default::default()
+            };
+            run_term_frame(&ctx, atlas, &session, view, &theme, raw, None, false);
+        };
+        session.feed_output(b"$ cat app.py\r\ndef hello():\r\n\x1b[31mreturn\x1b[0m 42");
+        frame(&mut atlas, &mut view);
+        assert_ne!(view.snapshot[80].fg, theme.term_fg);
+        assert_eq!(view.snapshot[160].fg, theme.ansi[1]);
+        session.feed_output(b"\x1b[?1049h\x1b[H$ cat app.py\r\ndef hello():");
+        frame(&mut atlas, &mut view);
+        assert_eq!(view.snapshot[80].fg, theme.term_fg);
     }
 
     #[test]

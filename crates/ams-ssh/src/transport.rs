@@ -156,6 +156,7 @@ impl SessionTransport for SshTransport {
 fn connect_authenticated<'a>(
     req: &'a OpenSshRequest,
     depth: u8,
+    x11: crate::x11::Forwarding,
 ) -> Pin<
     Box<
         dyn Future<
@@ -194,10 +195,10 @@ fn connect_authenticated<'a>(
             keepalive_max: 3,
             ..Default::default()
         });
-        let handler = SshHandler::new(host.clone(), port, strict_host_key, req.agent_forwarding);
+        let handler = SshHandler::new(host.clone(), port, strict_host_key, req.agent_forwarding, x11);
 
         let (mut handle, mut ancestors) = if let Some(jump_req) = req.jump_resolved.as_deref() {
-            let (jump_handle, ancestors) = connect_authenticated(jump_req, depth + 1).await?;
+            let (jump_handle, ancestors) = connect_authenticated(jump_req, depth + 1, Default::default()).await?;
             let jump_arc = Arc::new(jump_handle);
             let channel = match jump_arc
                 .channel_open_direct_tcpip(host.clone(), port as u32, "127.0.0.1".to_string(), 0)
@@ -291,15 +292,41 @@ pub async fn spawn_ssh_session(
     let cols = req.cols.unwrap_or(120).max(2);
     let rows = req.rows.unwrap_or(36).max(2);
 
-    let (handle, jump_handles) = connect_authenticated(req, 0).await?;
+    let x11 = crate::x11::Forwarding::default();
+    let (handle, jump_handles) = connect_authenticated(req, 0, x11.clone()).await?;
 
-    let channel = handle.channel_open_session().await.map_err(|err| {
+    let mut channel = handle.channel_open_session().await.map_err(|err| {
         anyhow::anyhow!("SSH channel open failed for {username}@{host}:{port}: {err}")
     })?;
     channel
         .request_pty(false, "xterm-256color", cols as u32, rows as u32, 0, 0, &[])
         .await
         .map_err(|err| anyhow::anyhow!("SSH PTY request failed: {err}"))?;
+    if req.x11_forwarding {
+        // No other request asks for a reply before this one. Wait for its result
+        // before starting the shell, so a refused request never enables the bridge.
+        match crate::x11::Display::local(&session).await {
+            Ok(display) => {
+                channel.request_x11(true, false, crate::x11::PROTOCOL, display.request_cookie(), display.screen).await?;
+                let accepted = tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        match channel.wait().await {
+                            Some(ChannelMsg::Success) => break true,
+                            Some(ChannelMsg::Failure | ChannelMsg::Eof | ChannelMsg::Close) | None => break false,
+                            Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => session.feed_output(&data),
+                            _ => {}
+                        }
+                    }
+                }).await.unwrap_or(false);
+                if accepted {
+                    let _ = x11.set(Arc::new(display));
+                } else {
+                    session.feed_output(b"[ams-term] X11 forwarding unavailable. Check X11Forwarding and xauth on the server.\r\n");
+                }
+            }
+            Err(err) => session.feed_output(format!("[ams-term] X11 disabled: {err}\r\n").as_bytes()),
+        }
+    }
     if req.agent_forwarding
         && let Err(err) = channel.agent_forward(false).await
     {
@@ -455,6 +482,7 @@ mod tests {
             jump_host: None,
             jump_resolved: None,
             agent_forwarding: false,
+            x11_forwarding: false,
         }
     }
 

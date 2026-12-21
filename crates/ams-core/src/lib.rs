@@ -1,6 +1,7 @@
 pub mod ansi;
 pub mod backup;
 pub mod echo_filter;
+pub mod mobaxterm;
 pub mod output_ring;
 pub mod runtime_info;
 pub mod session;

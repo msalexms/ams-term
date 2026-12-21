@@ -65,6 +65,8 @@ paused.
 
 ### Terminal
 - **Native Windows ConPTY** with automatic shell discovery: Windows PowerShell, PowerShell 7, Command Prompt, Git Bash and every installed **WSL** distribution.
+- **Files for local terminals too:** PowerShell, Command Prompt and Git Bash tabs browse the Windows drives in the Files panel (`/C:/Users/me`, with `/` listing the drives), and WSL tabs browse their distro. The panel follows the folder shown in the prompt.
+- **Panels stay where you put them:** hiding Sessions, Files or the editor and showing them again puts them back in the same place and size, per tab, whatever else you toggled or moved meanwhile.
 - Built on `alacritty_terminal`, rendered on the GPU:
   - cached row layout;
   - coalesced background draws;
@@ -78,12 +80,19 @@ paused.
   - join tabs and tear them out;
   - layouts are kept between restarts.
 - **Scrollback search** (`Ctrl+F`), clickable paths (Ctrl+click), session recording to a file, and a notice when a long command finishes in the background.
+- **Settings → Terminal → Highlight terminal output** is on by default. Commands such as `cat main.py`, `head config.yaml`, `tail -f server.log` and `Get-Content script.ps1` use the editor's language detection and syntax preferences. The terminal also recognizes structured text and logs without a filename. Existing ANSI colors, copied text, full-screen programs and recordings are unaffected.
 
 ### SSH & SFTP
 - Pure-Rust async SSH (`russh`) supporting password, keyboard-interactive, key-file and agent authentication.
 - Trust-on-first-use host key verification, passwords stored in the **Windows Credential Manager**, and a one-click `~/.ssh/config` import.
-- Sessions can be organized with folders, colour labels, pins and fuzzy search. Dropped connections reconnect automatically, and daily backups are made.
+- **MobaXterm import:** choose **Settings → Sessions → Import sessions from file** and select a `.mxtsessions` export or `MobaXterm.ini`. SSH bookmarks bring over names, folders, hosts, ports and usernames. Duplicates are skipped. Supply missing usernames, passwords and private keys separately. Commands and forwarding options are not imported from MobaXterm.
+- Failed SSH connections stay in their tab with a description of the problem. Press **R** to retry. For a saved host, choose **Edit session → Save & Connect** to correct the profile and retry in place.
+- **X11 forwarding:** start a Windows X server such as VcXsrv with local TCP access and access control enabled. In the SSH profile, enable **Forward X11 applications** and reconnect. The SSH server needs `X11Forwarding yes` and `xauth`. Run a graphical program such as `xclock` on the remote host; SSH sets its `DISPLAY` automatically.
+  - Only enable this for trusted hosts: remote applications can interact with the local X display. This opens individual windows, not a remote desktop.
+  - The local display defaults to `:0` (127.0.0.1:6000). For a different display, set `DISPLAY` before starting ams-term, e.g. `localhost:1.0`. For cookie authentication, use `XAUTHORITY` or `%USERPROFILE%\.Xauthority`. Keep the X server inaccessible from the network.
+- Sessions can be organized with folders, colour labels, pins and fuzzy search. Click a folder to fold it down to its name (it stays folded after a restart); its **+** adds a new session to that folder. Dropped connections reconnect automatically, and daily backups are made.
 - **Remote file browser** over the same connection:
+  - drag the divider down to 190 logical pixels; the toolbar wraps and the file list prioritizes names;
   - multi-select, drag and drop, cut/copy/paste;
   - whole-folder upload and download;
   - permissions and owner/group;

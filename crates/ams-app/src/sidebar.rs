@@ -305,6 +305,60 @@ fn section_title(ui: &mut Ui, title: &str, count: Option<usize>, theme: &AppThem
     ui.add_space(2.0);
 }
 
+/// A group of saved sessions: click to fold or unfold it, `+` adds a session to it.
+/// Returns (toggle clicked, add clicked).
+/// `can_fold` is false while searching, when every group shows its matches.
+#[allow(clippy::too_many_arguments)]
+fn folder_header(ui: &mut Ui, atlas: &PixelIconAtlas, title: &str, count: usize, open: bool, can_fold: bool, add_tip: &str, theme: &AppTheme) -> (bool, bool) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), if can_fold { Sense::click() } else { Sense::hover() });
+    let plus_rect = Rect::from_center_size(Pos2::new(rect.right() - 13.0, rect.center().y), Vec2::splat(22.0));
+    let plus = ui
+        .interact(plus_rect, resp.id.with("add"), Sense::click())
+        .on_hover_text(add_tip)
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let resp = if can_fold {
+        resp.on_hover_text(if open { "Fold this group" } else { "Show this group's sessions" })
+            .on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+    let painter = ui.painter();
+    if resp.hovered() || plus.hovered() {
+        painter.rect_filled(rect, CornerRadius::same(7), theme.bg_hover);
+    }
+    let y = rect.center().y;
+    let ink = theme.fg_muted;
+    let chevron = Pos2::new(rect.left() + 10.0, y);
+    let st = Stroke::new(1.5, ink);
+    if open {
+        painter.line_segment([chevron + Vec2::new(-3.5, -1.5), chevron + Vec2::new(0.0, 2.0)], st);
+        painter.line_segment([chevron + Vec2::new(0.0, 2.0), chevron + Vec2::new(3.5, -1.5)], st);
+    } else {
+        painter.line_segment([chevron + Vec2::new(-1.5, -3.5), chevron + Vec2::new(2.0, 0.0)], st);
+        painter.line_segment([chevron + Vec2::new(2.0, 0.0), chevron + Vec2::new(-1.5, 3.5)], st);
+    }
+    let icon = if open { PixelIcon::FolderOpen } else { PixelIcon::FolderClosed };
+    atlas.paint_tinted(painter, icon, Rect::from_center_size(Pos2::new(rect.left() + 26.0, y), Vec2::splat(14.0)), ink);
+    let count_galley = painter.layout_no_wrap(count.to_string(), FontId::proportional(10.5), theme.fg_muted.gamma_multiply(0.75));
+    let text_left = rect.left() + 38.0;
+    let max_w = (plus_rect.left() - 8.0 - count_galley.size().x - 6.0 - text_left).max(20.0);
+    let mut job = egui::text::LayoutJob::simple_singleline(title.to_string(), FontId::proportional(12.0), theme.fg_primary);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_w);
+    let title_galley = painter.layout_job(job);
+    let title_w = title_galley.size().x;
+    painter.galley(Pos2::new(text_left, y - title_galley.size().y / 2.0), title_galley, theme.fg_primary);
+    painter.galley(Pos2::new(text_left + title_w + 6.0, y - count_galley.size().y / 2.0), count_galley, theme.fg_muted);
+    if plus.hovered() {
+        painter.rect_filled(plus_rect, CornerRadius::same(6), theme.bg_surface);
+        painter.rect_stroke(plus_rect, CornerRadius::same(6), Stroke::new(1.0, theme.border), StrokeKind::Inside);
+    }
+    let c = plus_rect.center();
+    let st = Stroke::new(1.6, if plus.hovered() { theme.fg_primary } else { ink });
+    painter.line_segment([c + Vec2::new(-4.5, 0.0), c + Vec2::new(4.5, 0.0)], st);
+    painter.line_segment([c + Vec2::new(0.0, -4.5), c + Vec2::new(0.0, 4.5)], st);
+    (resp.clicked(), plus.clicked())
+}
+
 fn paint_compact_trigger(
     ui: &Ui,
     atlas: &PixelIconAtlas,
@@ -682,7 +736,7 @@ fn render_sessions_tab(
         let io = icon_button(ui, atlas, PixelIcon::Download, 15.0, "Import / export sessions");
         egui::Popup::menu(&io).show(|ui| {
             ui.set_min_width(270.0);
-            if menu_row(ui, "Import sessions from file…", "Load a .json exported from AMS Term", theme) {
+            if menu_row(ui, "Import sessions from file…", "AMS Term JSON or MobaXterm SSH bookmarks", theme) {
                 actions.push(AppAction::ImportSessionsFile);
                 ui.close();
             }
@@ -845,20 +899,18 @@ fn render_sessions_tab(
                 ui.add_space(10.0);
             }
 
-            // Saved sessions by folder
-            let mut folders: BTreeMap<String, Vec<SavedSession>> = BTreeMap::new();
+            // Saved sessions by folder, keyed by the folder itself: a folder named "Saved
+            // sessions" stays apart from the ungrouped ones. Sorted as before, by label.
+            let mut folders: BTreeMap<(String, String), Vec<SavedSession>> = BTreeMap::new();
             let saved_count = saved.len();
             for s in saved.iter().cloned() {
                 // Pinned sessions are listed once, under Pinned.
                 if s.favorite || !matches(&s) {
                     continue;
                 }
-                let folder_name = if s.folder.trim().is_empty() {
-                    "Saved sessions".to_string()
-                } else {
-                    s.folder.clone()
-                };
-                folders.entry(folder_name).or_default().push(s);
+                let folder = s.folder.trim().to_string();
+                let label = if folder.is_empty() { "Saved sessions".to_string() } else { folder.clone() };
+                folders.entry((label, folder)).or_default().push(s);
             }
 
             if saved_count == 0 {
@@ -882,12 +934,25 @@ fn render_sessions_tab(
                         );
                     });
             } else {
-                for (folder, items) in folders {
-                    section_title(ui, &folder, Some(items.len()), theme);
-                    for item in items {
-                        render_saved_session_row(ui, atlas, &item, &folder_names, theme, actions);
+                let collapsed = manager.settings().collapsed_session_folders.clone();
+                for ((label, folder), items) in folders {
+                    // A search shows every match, folded folders included.
+                    let open = !filter.is_empty() || !collapsed.contains(&folder);
+                    let can_fold = filter.is_empty();
+                    let add_tip = if folder.is_empty() { "New saved session".to_string() } else { format!("New session in {label}") };
+                    let (toggle, add) = ui.push_id(("folder", &folder), |ui| folder_header(ui, atlas, &label, items.len(), open, can_fold, &add_tip, theme)).inner;
+                    if toggle && filter.is_empty() {
+                        actions.push(AppAction::ToggleSessionFolder(folder.clone()));
                     }
-                    ui.add_space(8.0);
+                    if add {
+                        actions.push(AppAction::NewSessionInFolder(folder.clone()));
+                    }
+                    if open {
+                        for item in items {
+                            render_saved_session_row(ui, atlas, &item, &folder_names, theme, actions);
+                        }
+                    }
+                    ui.add_space(if open { 8.0 } else { 2.0 });
                 }
             }
         });
@@ -1661,7 +1726,7 @@ fn render_sftp_tab(
     actions: &mut Vec<AppAction>,
 ) {
     let Some(sid) = active_session_id else {
-        files_empty_state(ui, atlas, theme, "No session open", "Files shows the folders of the focused SSH or WSL tab.", actions);
+        files_empty_state(ui, atlas, theme, "No session open", "Files shows the folders of the focused terminal.", actions);
         return;
     };
 
@@ -1669,12 +1734,18 @@ fn render_sftp_tab(
         return;
     };
 
-    // SSH sessions and local WSL terminals both bring their files.
+    // SSH sessions and local terminals (Windows drives, or the WSL distro) bring their files.
     if session.sftp().is_none() {
-        let (title, sub) = if matches!(session.kind, SessionKind::Ssh { .. }) {
+        let (title, sub) = if matches!(session.kind, SessionKind::Ssh { .. }) && matches!(session.status(), SessionStatus::Error(_) | SessionStatus::Exited(_)) {
+            ("Disconnected", "Reconnect in the terminal to browse this server's files.")
+        } else if matches!(session.kind, SessionKind::Ssh { .. }) {
             ("Connecting to the server\u{2026}", "Its folders appear here as soon as the connection is ready.")
         } else {
-            ("This is a local terminal", "Focus an SSH or WSL tab to browse its files.")
+            if matches!(session.shell_type, ams_core::ShellType::Wsl(_)) {
+                ("WSL files aren't available", "Windows couldn't find this distro's files. Check that WSL is installed and the distro has started.")
+            } else {
+                ("Files aren't available here", "This terminal reaches another machine through ssh.exe. Open it as an SSH session to browse its files.")
+            }
         };
         files_empty_state(ui, atlas, theme, title, sub, actions);
         return;
@@ -1698,9 +1769,22 @@ fn render_sftp_tab(
         });
     }
 
+    render_files_contents(ui, atlas, state, manager, &session, theme, actions);
+}
+
+fn render_files_contents(
+    ui: &mut Ui,
+    atlas: &PixelIconAtlas,
+    state: &mut SidebarState,
+    manager: &Arc<SessionManager>,
+    session: &ams_core::SessionHandle,
+    theme: &AppTheme,
+    actions: &mut Vec<AppAction>,
+) {
+    let sid = session.id.as_str();
     // Path bar
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing.x = 8.0;
         let trailing_w = 24.0 + ui.spacing().item_spacing.x;
         let bar_w = (ui.available_width() - trailing_w).max(80.0);
         let (bar_rect, bar_response) =
@@ -1823,12 +1907,15 @@ fn render_sftp_tab(
         SessionKind::Ssh { host, port, username, .. } => format!("{username}@{host}:{port}"),
         _ => match &session.shell_type {
             ams_core::ShellType::Wsl(distro) => format!("wsl:{distro}"),
-            _ => String::new(),
+            ams_core::ShellType::PosixSsh => String::new(),
+            _ => "local".to_string(),
         },
     };
-    ui.add_space(2.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+    ui.add_space(8.0);
+    let toolbar_width = ui.available_width();
+    let split_toolbar = toolbar_width < 360.0;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::splat(8.0);
         let normal = BtnKind::Normal;
         // Back / forward / up as one segmented control: one unit, less border noise.
         let nav = nav_segments(
@@ -1899,7 +1986,8 @@ fn render_sftp_tab(
             }
         });
         // New: folder, file, or upload (subtle bordered button).
-        let new_btn = tool_button(ui, atlas, Glyph::Plus, Some("New"), true, BtnKind::Normal, true, "New folder or file, or upload here", theme);
+        let compact = toolbar_width < 205.0;
+        let new_btn = tool_button(ui, atlas, Glyph::Plus, (!compact).then_some("New"), !compact, BtnKind::Normal, true, "New folder or file, or upload here", theme);
         egui::Popup::menu(&new_btn).show(|ui| {
             use crate::menu;
             ui.set_min_width(200.0);
@@ -1930,9 +2018,10 @@ fn render_sftp_tab(
             ui.label(RichText::new("  Or drop files here from Explorer").size(10.5).color(theme.fg_muted));
         });
         // Filter + remote folder search toggle + view options.
-        let search_btn_w = 28.0 + 4.0;
-        let reserve = search_btn_w + 28.0 + 4.0 + if state.sftp.loading || state.sftp.remote_search.searching { 22.0 } else { 0.0 };
-        let w = (ui.available_width() - reserve).max(48.0);
+        if split_toolbar { ui.end_row(); }
+        let busy = state.sftp.loading || state.sftp.remote_search.searching;
+        let reserve = 2.0 * (28.0 + 8.0) + if busy { 26.0 } else { 0.0 };
+        let w = (ui.available_size_before_wrap().x - reserve - 18.0).max(40.0);
         ui.add(
             egui::TextEdit::singleline(&mut state.sftp.filter)
                 .hint_text("Filter…")
@@ -2019,19 +2108,19 @@ fn render_sftp_tab(
                     }
                 }
             });
-        if state.sftp.loading || state.sftp.remote_search.searching {
-            ui.spinner();
+        if busy {
+            ui.add(egui::Spinner::new().size(16.0));
         }
     });
-    ui.add_space(4.0);
+    ui.add_space(8.0);
 
     // Remote folder search strip (grep / find inside current_path).
     if state.sftp.remote_search.open {
         let mut run_search = false;
         let mut close_search = false;
         bar(ui, neutral(theme), |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 8.0);
                 for (mode, lbl) in [
                     (RemoteSearchMode::Content, "Content"),
                     (RemoteSearchMode::Files, "Files"),
@@ -2045,7 +2134,8 @@ fn render_sftp_tab(
                         }
                     }
                 }
-                let rs_w = (ui.available_width() - 62.0).max(50.0);
+                if ui.available_size_before_wrap().x < 136.0 { ui.end_row(); }
+                let rs_w = (ui.available_size_before_wrap().x - 90.0).max(40.0);
                 let hint = match state.sftp.remote_search.mode {
                     RemoteSearchMode::Content => "grep text in folder…",
                     RemoteSearchMode::Files => "find filename (*glob*)…",
@@ -2109,14 +2199,15 @@ fn render_sftp_tab(
         bar(ui, neutral(theme), |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                ui.label(RichText::new(if folder { "New folder" } else { "New file" }).size(11.5).color(theme.fg_muted));
+                let narrow = ui.available_width() < 245.0;
+                if !narrow { ui.label(RichText::new(if folder { "New folder" } else { "New file" }).size(11.5).color(theme.fg_muted)); }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if tool_button(ui, atlas, Glyph::None, Some("Cancel"), false, BtnKind::Normal, true, "Esc", theme).clicked()
+                    if tool_button(ui, atlas, Glyph::None, Some(if narrow { "×" } else { "Cancel" }), false, BtnKind::Normal, true, "Cancel (Esc)", theme).clicked()
                         || ui.input(|i| i.key_pressed(egui::Key::Escape))
                     {
                         outcome = Some(false);
                     }
-                    let create = tool_button(ui, atlas, Glyph::None, Some("Create"), false, BtnKind::Primary, true, "Enter", theme).clicked();
+                    let create = tool_button(ui, atlas, Glyph::None, Some(if narrow { "✓" } else { "Create" }), false, BtnKind::Primary, true, "Create (Enter)", theme).clicked();
                     let r = ui.add(
                         egui::TextEdit::singleline(name)
                             .hint_text(if folder { "folder name" } else { "file name" })
@@ -2164,14 +2255,15 @@ fn render_sftp_tab(
             bar(ui, neutral(theme), |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(RichText::new("Rename").size(11.5).color(theme.fg_muted));
+                    let narrow = ui.available_width() < 245.0;
+                    if !narrow { ui.label(RichText::new("Rename").size(11.5).color(theme.fg_muted)); }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if tool_button(ui, atlas, Glyph::None, Some("Cancel"), false, BtnKind::Normal, true, "Esc", theme).clicked()
+                        if tool_button(ui, atlas, Glyph::None, Some(if narrow { "×" } else { "Cancel" }), false, BtnKind::Normal, true, "Cancel (Esc)", theme).clicked()
                             || ui.input(|i| i.key_pressed(egui::Key::Escape))
                         {
                             outcome = Some(false);
                         }
-                        let ok = tool_button(ui, atlas, Glyph::None, Some("Rename"), false, BtnKind::Primary, true, "Enter", theme).clicked();
+                        let ok = tool_button(ui, atlas, Glyph::None, Some(if narrow { "✓" } else { "Rename" }), false, BtnKind::Primary, true, "Rename (Enter)", theme).clicked();
                         let r = ui.add(
                             egui::TextEdit::singleline(buf)
                                 .desired_width(ui.available_width())
@@ -2326,6 +2418,7 @@ fn render_sftp_tab(
     // Table sub-header: click a column to sort by it.
     let (header_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), Sense::hover());
     let show_date = header_rect.width() > 380.0;
+    let show_size = header_rect.width() >= 244.0;
     {
         let reserved = ROW_TRIGGER_SIZE * 2.0 + 6.0;
         let size_right = header_rect.right() - reserved;
@@ -2361,7 +2454,9 @@ fn render_sftp_tab(
         let name_r = Rect::from_min_size(Pos2::new(header_rect.left() + name_x - 4.0, header_rect.top()), Vec2::new(60.0, 18.0));
         head(ui, SortKey::Name, "Name", name_r, Align2::LEFT_CENTER, Pos2::new(header_rect.left() + name_x, y));
         let size_r = Rect::from_min_max(Pos2::new(size_right - 56.0, header_rect.top()), Pos2::new(size_right + 6.0, header_rect.bottom()));
-        head(ui, SortKey::Size, "Size", size_r, Align2::RIGHT_CENTER, Pos2::new(size_right, y));
+        if show_size {
+            head(ui, SortKey::Size, "Size", size_r, Align2::RIGHT_CENTER, Pos2::new(size_right, y));
+        }
         if show_date {
             let date_right = size_right - 66.0;
             let date_r = Rect::from_min_max(Pos2::new(date_right - 100.0, header_rect.top()), Pos2::new(date_right + 4.0, header_rect.bottom()));
@@ -2832,10 +2927,10 @@ fn render_sftp_tab(
 
                                     let reserved_right = ROW_TRIGGER_SIZE * 2.0 + 6.0;
                                     let size_right = rect.right() - reserved_right;
-                                    if !entry.is_dir {
+                                    if show_size && !entry.is_dir {
                                         paint_text_right(ui.painter(), size_right, rect.center().y, 58.0, &format_bytes(entry.size), FontId::monospace(11.0), theme.fg_muted);
                                     }
-                                    let mut name_right = size_right - 60.0;
+                                    let mut name_right = if show_size { size_right - 60.0 } else { size_right };
                                     if show_date && let Some(m) = entry.modified_unix {
                                         paint_text_right(ui.painter(), size_right - 66.0, rect.center().y, 110.0, &fmt_modified(m), FontId::monospace(11.0), theme.fg_muted);
                                         name_right = size_right - 66.0 - 114.0;
@@ -4289,6 +4384,78 @@ pub fn format_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod dialog_tests {
     use super::*;
+
+    #[test]
+    fn folded_session_groups_show_only_their_name_until_searched() {
+        let theme = AppTheme::mono_ice();
+        let ctx = egui::Context::default();
+        let mut atlas = PixelIconAtlas::default();
+        atlas.ensure_loaded(&ctx);
+        let mut store = ams_core::SessionStore::default();
+        let mut prod = SavedSession::new_ssh("prod-db", "10.0.0.5", 22, "admin");
+        prod.folder = "Production".into();
+        store.upsert(prod);
+        store.upsert(SavedSession::new_ssh("lab-box", "10.0.0.9", 22, "me"));
+        let mut settings = ams_core::AppSettings::default();
+        settings.collapsed_session_folders = vec!["Production".into()];
+        let manager = Arc::new(SessionManager::new(store, settings));
+        let texts = |state: &mut SidebarState| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_width(300.0);
+                render_sessions_tab(ui, &atlas, state, &manager, &[], None, &theme, &mut Vec::new());
+            });
+            out.textures_delta.clear();
+            out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let mut state = SidebarState::default();
+        let shown = texts(&mut state);
+        assert!(shown.iter().any(|t| t == "Production") && shown.iter().any(|t| t == "lab-box"), "{shown:?}");
+        assert!(!shown.iter().any(|t| t.contains("prod-db")), "{shown:?}");
+        state.filter = "prod".into();
+        assert!(texts(&mut state).iter().any(|t| t.contains("prod-db")));
+    }
+
+    #[test]
+    fn files_toolbar_fits_wide_and_compact_panels_with_space_between_rows() {
+        let theme = AppTheme::mono_ice();
+        let ctx = egui::Context::default();
+        let mut atlas = PixelIconAtlas::default();
+        atlas.ensure_loaded(&ctx);
+        let manager = SessionManager::new(Default::default(), Default::default());
+        let session = ams_core::SessionHandle::new(
+            "test".into(), "test".into(),
+            SessionKind::Ssh { host: "example.org".into(), port: 22, username: "test".into(), saved_id: None },
+            ShellType::PosixSsh, 80, 24, 100, None,
+        );
+        for width in [164.0, 320.0, 360.0, 540.0] {
+            let mut state = SidebarState::default();
+            state.sftp.current_path = "/home/test/cfg".into();
+            state.sftp.loading = true;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_width(width);
+                ui.set_height(500.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                render_files_contents(ui, &atlas, &mut state, &manager, &session, &theme, &mut Vec::new());
+            });
+            out.textures_delta.clear();
+            let buttons: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(r) if r.fill == theme.bg_surface && (r.rect.height() - 28.0).abs() < 0.5 => Some(r.rect),
+                _ => None,
+            }).collect();
+            assert!(buttons.len() >= 5, "{width}: {buttons:?}");
+            let nav = buttons[0];
+            let gear = buttons[buttons.len() - 1];
+            assert!(nav.top() >= 31.0 && gear.right() <= width + 0.5, "{width}: {buttons:?}");
+            if width >= 360.0 {
+                assert!((nav.top() - gear.top()).abs() < 0.5, "{width}: {buttons:?}");
+            } else {
+                assert!(gear.top() - nav.bottom() >= 7.5, "{width}: {buttons:?}");
+            }
+        }
+    }
 
     fn entry(is_dir: bool) -> ams_core::SftpEntry {
         ams_core::SftpEntry {

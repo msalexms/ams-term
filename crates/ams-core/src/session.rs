@@ -178,6 +178,9 @@ pub struct OpenSshRequest {
     pub jump_resolved: Option<Box<OpenSshRequest>>,
     #[serde(default)]
     pub agent_forwarding: bool,
+    /// Only the desktop can opt into sharing its display, never an API payload.
+    #[serde(skip)]
+    pub x11_forwarding: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -315,6 +318,11 @@ impl SessionHandle {
         self.terminal.bump_dirty();
     }
 
+    /// True once the connection came up, even if it has dropped since.
+    pub fn was_connected(&self) -> bool {
+        self.transport.read().is_some()
+    }
+
     pub fn set_status(&self, status: SessionStatus) {
         *self.status.write() = status;
         self.terminal.bump_dirty();
@@ -386,6 +394,15 @@ impl SessionHandle {
         self.transport.read().as_ref().and_then(|t| t.sftp())
     }
 
+    /// Files the agent `sftp_*` tools may use. A local Windows shell's panel spans every drive;
+    /// agents reach those files only through commands, which Read only mode blocks.
+    pub fn agent_sftp(&self) -> Option<Arc<dyn SftpClient>> {
+        match &self.kind {
+            SessionKind::Local { shell, .. } if !matches!(shell, ShellType::Wsl(_)) => None,
+            _ => self.sftp(),
+        }
+    }
+
     pub fn tunnels(&self) -> Option<Arc<dyn TunnelController>> {
         self.transport.read().as_ref().and_then(|t| t.tunnels())
     }
@@ -430,7 +447,8 @@ impl SessionHandle {
             cols,
             rows,
             output_seq: self.current_seq(),
-            has_sftp: self.sftp().is_some(),
+            // What the `sftp_*` tools can use, which is what agents read this for.
+            has_sftp: self.agent_sftp().is_some(),
             ai_active_recently: self.is_ai_active_recently(),
             created_at: self.created_at,
         }
@@ -1221,6 +1239,7 @@ impl SessionManager {
                 jump_host: saved.jump_host.clone(),
                 jump_resolved: None,
                 agent_forwarding: saved.agent_forwarding,
+                x11_forwarding: false,
             };
             if let Some(ref next_jump) = saved.jump_host
                 && !next_jump.trim().is_empty()
@@ -1312,6 +1331,12 @@ impl SessionManager {
             if !req.agent_forwarding {
                 req.agent_forwarding = saved.agent_forwarding;
             }
+            // A split or reconnect can still point at the old target of an edited profile.
+            req.x11_forwarding &= saved.x11_forwarding && req.host.as_ref() == Some(&saved.host)
+                && req.port == Some(saved.port) && req.username.as_ref() == Some(&saved.username);
+            if req.username.as_deref().is_none_or(|u| u.trim().is_empty()) {
+                anyhow::bail!("Enter a username in the saved SSH profile before connecting");
+            }
             if req.password.is_none() {
                 req.password = crate::storage::CredentialVault::get_secret(&saved.id);
             }
@@ -1395,14 +1420,31 @@ impl SessionManager {
         Ok(())
     }
 
-    pub async fn open_ssh(&self, mut req: OpenSshRequest) -> anyhow::Result<Arc<SessionHandle>> {
+    pub async fn open_ssh(&self, req: OpenSshRequest) -> anyhow::Result<Arc<SessionHandle>> {
+        self.open_ssh_inner(req, None).await
+    }
+
+    /// Attach an interactive tab before authentication so it can display progress and failures.
+    /// API callers and retries already have a destination for errors and use `open_ssh`.
+    pub async fn open_ssh_tab(&self, req: OpenSshRequest, attach: impl FnOnce(Arc<SessionHandle>) + Send) -> anyhow::Result<()> {
+        self.open_ssh_inner(req, Some(Box::new(attach))).await.map(|_| ())
+    }
+
+    async fn open_ssh_inner(
+        &self,
+        mut req: OpenSshRequest,
+        attach: Option<Box<dyn FnOnce(Arc<SessionHandle>) + Send + '_>>,
+    ) -> anyhow::Result<Arc<SessionHandle>> {
         let spawner = self
             .spawner
             .read()
             .clone()
             .ok_or_else(|| anyhow::anyhow!("No SessionSpawner registered"))?;
 
-        let startup_command = self.resolve_ssh_request(&mut req)?;
+        let resolved = match self.resolve_ssh_request(&mut req) {
+            Err(e) if attach.is_none() || req.host.is_none() => return Err(e),
+            result => result,
+        };
 
         let host = req
             .host
@@ -1446,8 +1488,21 @@ impl SessionManager {
             *self.active_session_id.write() = Some(id.clone());
         }
 
-        match spawner.spawn_ssh(&req, handle.clone()).await {
-            Ok(transport) => {
+        let keep_failed = attach.is_some();
+        if let Some(attach) = attach {
+            attach(handle.clone());
+        }
+        let result = match resolved {
+            Ok(command) => spawner.spawn_ssh(&req, handle.clone()).await.map(|transport| (transport, command)),
+            Err(e) => Err(e),
+        };
+        match result {
+            Ok((transport, startup_command)) => {
+                if self.get_session(&id).is_none() {
+                    // The user closed the tab while SSH was connecting.
+                    let _ = transport.close().await;
+                    return Ok(handle);
+                }
                 handle.set_transport(transport);
                 if let Some(cmd) = startup_command
                     && !cmd.trim().is_empty()
@@ -1459,8 +1514,11 @@ impl SessionManager {
                 Ok(handle)
             }
             Err(e) => {
-                // A connection that never came up must not linger as a dead tab.
                 handle.set_status(SessionStatus::Error(e.to_string()));
+                if keep_failed {
+                    self.wakeup_ui();
+                    return Ok(handle);
+                }
                 self.sessions.write().retain(|s| s.id != id);
                 {
                     let mut active = self.active_session_id.write();
@@ -1515,6 +1573,35 @@ pub fn strip_ansi_clean(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn failed_interactive_ssh_stays_in_its_tab_but_api_failures_are_removed() {
+        struct Offline;
+        #[async_trait]
+        impl SessionSpawner for Offline {
+            async fn spawn_local(&self, _: &OpenLocalRequest, _: Arc<SessionHandle>) -> anyhow::Result<Arc<dyn SessionTransport>> {
+                unreachable!()
+            }
+            async fn spawn_ssh(&self, _: &OpenSshRequest, _: Arc<SessionHandle>) -> anyhow::Result<Arc<dyn SessionTransport>> {
+                anyhow::bail!("SSH authentication failed for alice@example.org:22. Attempted: none.")
+            }
+        }
+        let mgr = SessionManager::new(SessionStore::default(), AppSettings::default());
+        mgr.set_spawner(Arc::new(Offline));
+        let req = OpenSshRequest { host: Some("example.org".into()), username: Some("alice".into()), ..Default::default() };
+        let mut tab = None;
+        mgr.open_ssh_tab(req.clone(), |handle| {
+            assert_eq!(handle.status(), SessionStatus::Connecting);
+            tab = Some(handle);
+        }).await.unwrap();
+        let tab = tab.unwrap();
+        assert!(matches!(tab.status(), SessionStatus::Error(e) if e.contains("authentication failed")));
+        assert!(!tab.was_connected(), "a failed sign-in must read as a failed connection, not a lost one");
+        assert!(mgr.open_ssh(req).await.is_err());
+        assert_eq!(mgr.session_ids(), vec![tab.id.clone()]);
+        assert!(mgr.close_session(&tab.id).await.unwrap());
+        assert!(mgr.session_ids().is_empty());
+    }
 
     #[test]
     fn shell_hints_round_trip() {
@@ -1668,6 +1755,25 @@ mod tests {
 
         assert!(mgr.toggle_saved_favorite("missing-id").is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn x11_requires_desktop_opt_in_and_the_same_saved_target() {
+        let mut store = SessionStore::default();
+        let mut target = SavedSession::new_ssh("example", "example.org", 22, "alice");
+        target.x11_forwarding = true;
+        let id = target.id.clone();
+        store.upsert(target);
+        let mgr = SessionManager::new(store, AppSettings::default());
+        let mut req: OpenSshRequest = serde_json::from_value(serde_json::json!({"saved_id":id, "x11_forwarding":true})).unwrap();
+        mgr.resolve_ssh_request(&mut req).unwrap();
+        assert!(!req.x11_forwarding);
+        req.x11_forwarding = true;
+        mgr.resolve_ssh_request(&mut req).unwrap();
+        assert!(req.x11_forwarding);
+        req.host = Some("other.example.org".into());
+        mgr.resolve_ssh_request(&mut req).unwrap();
+        assert!(!req.x11_forwarding);
     }
 
     #[test]

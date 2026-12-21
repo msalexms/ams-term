@@ -8,6 +8,8 @@ use egui::{Pos2, Rect, Vec2};
 
 use crate::split_pane::{LayoutPreset, PaneId, SplitDir};
 
+pub const MIN_FILES_WIDTH: f32 = 190.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TileKind {
     Terminal(PaneId),
@@ -79,6 +81,21 @@ pub struct TileDivider {
     pub rect: Rect,
     pub avail: f32,
     pub first_size: f32,
+}
+
+/// Where a hidden group of tiles sat: beside which tiles, on which side and at what share.
+/// Showing it again wraps those same tiles in the current tree, so rearrangements made while
+/// it was hidden are kept and nothing else moves.
+#[derive(Debug, Clone)]
+pub struct TileSlot {
+    group: TileNode,
+    dir: SplitDir,
+    ratio: f32,
+    group_first: bool,
+    sibling: Vec<TileKind>,
+    /// Tiles that were hidden too at the time. They may come back between the group and its
+    /// neighbours, so the group goes around them instead of squeezing in next to one tile.
+    absent: Vec<TileKind>,
 }
 
 #[derive(Clone)]
@@ -294,7 +311,9 @@ impl TileNode {
         };
         *self = Self::Split {
             dir,
-            ratio: ratio.clamp(0.12, 0.88),
+            ratio: if new_tile == TileKind::Files && dir == SplitDir::Horizontal {
+                ratio.clamp(0.01, 0.99)
+            } else { ratio.clamp(0.12, 0.88) },
             first: Box::new(first),
             second: Box::new(second),
         };
@@ -316,6 +335,132 @@ impl TileNode {
                 let _ = first.remove_tile(target);
                 let _ = second.remove_tile(target);
                 false
+            }
+        }
+    }
+
+    fn node_at(&self, path: &[u8]) -> &TileNode {
+        path.iter().fold(self, |node, &step| match node {
+            Self::Split { first, second, .. } => if step == 0 { first } else { second },
+            Self::Leaf(_) => node,
+        })
+    }
+
+    fn node_at_mut(&mut self, path: &[u8]) -> &mut TileNode {
+        let mut node = self;
+        for &step in path {
+            node = match node {
+                Self::Split { first, second, .. } => if step == 0 { first } else { second },
+                Self::Leaf(_) => return node,
+            };
+        }
+        node
+    }
+
+    fn path_to(&self, target: &TileKind) -> Option<Vec<u8>> {
+        match self {
+            Self::Leaf(k) => (k == target).then(Vec::new),
+            Self::Split { first, second, .. } => [first, second].into_iter().enumerate().find_map(|(i, child)| {
+                child.path_to(target).map(|mut p| {
+                    p.insert(0, i as u8);
+                    p
+                })
+            }),
+        }
+    }
+
+    /// Removes `target` together with the neighbours in `members` that share its subtree
+    /// (both editor groups, say) and returns where they were. `None` when the group is the
+    /// whole tree or `target` isn't in it; then nothing changes. `absent` lists the tiles
+    /// already hidden.
+    pub fn take_group(&mut self, target: TileKind, members: &[TileKind], absent: &[TileKind]) -> Option<TileSlot> {
+        let mut path = self.path_to(&target)?;
+        while let Some((_, parent)) = path.split_last()
+            && self.node_at(parent).leaves().iter().all(|k| members.contains(k))
+        {
+            path.pop();
+        }
+        let (&side, parent_path) = path.split_last()?;
+        let parent = self.node_at_mut(parent_path);
+        let Self::Split { dir, ratio, first, second } = parent else { return None };
+        let (group, sibling) = if side == 0 { (first, second) } else { (second, first) };
+        let slot = TileSlot { group: (**group).clone(), dir: *dir, ratio: *ratio, group_first: side == 0, sibling: sibling.leaves(), absent: absent.to_vec() };
+        let rest = (**sibling).clone();
+        *parent = rest;
+        Some(slot)
+    }
+
+    /// Puts a group taken by `take_group` back beside what is left of its old neighbours: the
+    /// largest subtree around them that holds only those neighbours and tiles hidden at the
+    /// time, else the smallest one that holds them. Tiles of the group shown elsewhere
+    /// meanwhile stay there.
+    /// Returns `false` (and changes nothing) when none of the neighbours is left.
+    pub fn restore_group(&mut self, slot: TileSlot) -> bool {
+        let mut group = slot.group;
+        for kind in group.leaves() {
+            if self.contains(&kind) && group.remove_tile(&kind) {
+                return false;
+            }
+        }
+        let anchors: Vec<TileKind> = slot.sibling.iter().filter(|k| self.contains(k)).copied().collect();
+        if anchors.is_empty() {
+            return false;
+        }
+        let mut path = Vec::new();
+        while let Self::Split { first, second, .. } = self.node_at(&path) {
+            if anchors.iter().all(|k| first.contains(k)) {
+                path.push(0);
+            } else if anchors.iter().all(|k| second.contains(k)) {
+                path.push(1);
+            } else {
+                break;
+            }
+        }
+        let allowed = |k: &TileKind| slot.sibling.contains(k) || slot.absent.contains(k);
+        let depth = (0..=path.len()).find(|&d| self.node_at(&path[..d]).leaves().iter().all(allowed)).unwrap_or(path.len());
+        let node = self.node_at_mut(&path[..depth]);
+        let current = std::mem::replace(node, Self::Leaf(TileKind::Editor));
+        let (first, second) = if slot.group_first { (group, current) } else { (current, group) };
+        *node = Self::Split { dir: slot.dir, ratio: slot.ratio, first: Box::new(first), second: Box::new(second) };
+        true
+    }
+
+    /// A copy with only the tiles `keep` accepts; a split left with one side collapses.
+    pub fn pruned(&self, keep: &dyn Fn(&TileKind) -> bool) -> Option<TileNode> {
+        match self {
+            Self::Leaf(k) => keep(k).then(|| self.clone()),
+            Self::Split { dir, ratio, first, second } => match (first.pruned(keep), second.pruned(keep)) {
+                (Some(a), Some(b)) => Some(Self::Split { dir: *dir, ratio: *ratio, first: Box::new(a), second: Box::new(b) }),
+                (a, b) => a.or(b),
+            },
+        }
+    }
+
+    /// Same tiles in the same arrangement, whatever the sizes.
+    pub fn same_shape(&self, other: &TileNode) -> bool {
+        match (self, other) {
+            (Self::Leaf(a), Self::Leaf(b)) => a == b,
+            (Self::Split { dir: d1, first: f1, second: s1, .. }, Self::Split { dir: d2, first: f2, second: s2, .. }) => {
+                d1 == d2 && f1.same_shape(f2) && s1.same_shape(s2)
+            }
+            _ => false,
+        }
+    }
+
+    /// `self` holds the tiles of `shown` (what `pruned(keep)` gives) and more: give the
+    /// splits they share the sizes `shown` has now.
+    pub fn take_ratios(&mut self, shown: &TileNode, keep: &dyn Fn(&TileKind) -> bool) {
+        if let Self::Split { ratio, first, second, .. } = self {
+            let has = |n: &TileNode| n.leaves().iter().any(keep);
+            match (has(first), has(second), shown) {
+                (true, true, Self::Split { ratio: r, first: sf, second: ss, .. }) => {
+                    *ratio = *r;
+                    first.take_ratios(sf, keep);
+                    second.take_ratios(ss, keep);
+                }
+                (true, false, _) => first.take_ratios(shown, keep),
+                (false, true, _) => second.take_ratios(shown, keep),
+                _ => {}
             }
         }
     }
@@ -384,7 +529,7 @@ impl TileNode {
                     *self = backup;
                     return false;
                 }
-                let r = default_ratio.clamp(0.15, 0.45);
+                let r = default_ratio.clamp(if *dragged == TileKind::Files { 0.01 } else { 0.15 }, 0.45);
                 match zone {
                     DropZone::Left => self.dock_at_root(SplitDir::Horizontal, *dragged, true, r),
                     DropZone::Right => {
@@ -446,7 +591,7 @@ impl TileNode {
                 None
             };
             if let Some(px) = px {
-                *ratio = (px / new_avail).clamp(0.05, 0.95);
+                *ratio = (px / new_avail).clamp(0.01, 0.99);
             }
         }
         let new_first = split_first_size(first, second, *dir, new_avail, *ratio, gap);
@@ -476,8 +621,10 @@ impl TileNode {
                 Self::Leaf(_) => return,
             }
         }
-        if let Self::Split { ratio, .. } = cur {
-            *ratio = new_ratio.clamp(0.12, 0.88);
+        if let Self::Split { ratio, dir, first, second } = cur {
+            // A percentage floor alone makes Files hundreds of pixels wider on large monitors.
+            let files = |n: &TileNode| *dir == SplitDir::Horizontal && matches!(n, Self::Leaf(TileKind::Files));
+            *ratio = new_ratio.clamp(if files(first) { 0.01 } else { 0.12 }, if files(second) { 0.99 } else { 0.88 });
         }
     }
 
@@ -581,7 +728,7 @@ impl TileKind {
             (Self::Editor | Self::EditorSide, SplitDir::Vertical) => 140.0,
             (Self::Sessions, SplitDir::Horizontal) => 200.0,
             (Self::Sessions, SplitDir::Vertical) => 140.0,
-            (Self::Files, SplitDir::Horizontal) => 300.0,
+            (Self::Files, SplitDir::Horizontal) => MIN_FILES_WIDTH,
             (Self::Files, SplitDir::Vertical) => 160.0,
         }
     }
@@ -858,6 +1005,70 @@ mod tests {
         root.compute_layout(body(), GAP, &mut leaves, &mut Vec::new());
         let get = |k: TileKind| leaves.iter().find(|(x, _)| *x == k).unwrap().1;
         assert!(get(TileKind::Files).width() < get(TileKind::Terminal(2)).width());
+    }
+
+    #[test]
+    fn hidden_tiles_come_back_beside_the_same_tiles_and_keep_later_changes() {
+        let t = |n| TileNode::Leaf(TileKind::Terminal(n));
+        let split = |dir, ratio, a, b| TileNode::Split { dir, ratio, first: Box::new(a), second: Box::new(b) };
+        // Files under terminal 1, the editor right of both terminals.
+        let files_under = split(SplitDir::Vertical, 0.7, t(1), TileNode::Leaf(TileKind::Files));
+        let mut root = split(SplitDir::Horizontal, 0.6, split(SplitDir::Horizontal, 0.5, files_under, t(2)), TileNode::Leaf(TileKind::Editor));
+        let before = format!("{root:?}");
+        let slot = root.take_group(TileKind::Files, &[TileKind::Files], &[]).unwrap();
+        assert!(!root.contains(&TileKind::Files));
+        assert!(root.restore_group(slot));
+        assert_eq!(format!("{root:?}"), before, "nothing changed meanwhile: the same tree");
+
+        // Hidden, then the terminals are swapped: Files returns under terminal 1, now on the right.
+        let slot = root.take_group(TileKind::Files, &[TileKind::Files], &[]).unwrap();
+        assert!(root.swap_tiles(&TileKind::Terminal(1), &TileKind::Terminal(2)));
+        let editor = root.take_group(TileKind::Editor, &[TileKind::Editor, TileKind::EditorSide], &[]).unwrap();
+        assert!(root.restore_group(slot));
+        let mut leaves = Vec::new();
+        root.compute_layout(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 900.0)), GAP, &mut leaves, &mut Vec::new());
+        let rect = |k| leaves.iter().find(|(kind, _)| *kind == k).unwrap().1;
+        let (files, term1) = (rect(TileKind::Files), rect(TileKind::Terminal(1)));
+        assert!(files.top() > term1.bottom() && (files.left() - term1.left()).abs() < 0.5 && term1.left() > rect(TileKind::Terminal(2)).right());
+        assert!(root.restore_group(editor));
+        assert!(root.contains(&TileKind::Editor));
+
+        // Its neighbours closed: nothing to stand beside, so the caller docks it as usual.
+        let mut alone = split(SplitDir::Horizontal, 0.5, t(1), TileNode::Leaf(TileKind::Sessions));
+        let slot = alone.take_group(TileKind::Sessions, &[TileKind::Sessions], &[]).unwrap();
+        alone = t(3);
+        assert!(!alone.restore_group(slot));
+        assert!(TileNode::Leaf(TileKind::Files).take_group(TileKind::Files, &[TileKind::Files], &[]).is_none());
+    }
+
+    #[test]
+    fn hiding_the_editor_takes_the_side_editor_only_when_they_are_together() {
+        let ed = TileNode::Split { dir: SplitDir::Vertical, ratio: 0.4, first: Box::new(TileNode::Leaf(TileKind::Editor)), second: Box::new(TileNode::Leaf(TileKind::EditorSide)) };
+        let mut root = TileNode::Split { dir: SplitDir::Horizontal, ratio: 0.5, first: Box::new(TileNode::Leaf(TileKind::Terminal(1))), second: Box::new(ed) };
+        let members = [TileKind::Editor, TileKind::EditorSide];
+        let slot = root.take_group(TileKind::Editor, &members, &[]).unwrap();
+        assert_eq!(root.leaves(), vec![TileKind::Terminal(1)]);
+        assert!(root.restore_group(slot));
+        assert_eq!(root.leaves(), vec![TileKind::Terminal(1), TileKind::Editor, TileKind::EditorSide]);
+        // The side editor moved next to the terminal: hiding the editor leaves it there.
+        let side = root.take_group(TileKind::EditorSide, &[TileKind::EditorSide], &[]).unwrap();
+        assert!(root.split_tile(&TileKind::Terminal(1), SplitDir::Vertical, TileKind::EditorSide, false, 0.5));
+        drop(side);
+        let _ = root.take_group(TileKind::Editor, &members, &[]).unwrap();
+        assert!(root.contains(&TileKind::EditorSide));
+    }
+
+    #[test]
+    fn files_can_shrink_on_either_side_of_a_wide_window() {
+        for left in [false, true] {
+            let mut root = TileNode::Leaf(TileKind::Terminal(1));
+            root.dock_at_root(SplitDir::Horizontal, TileKind::Files, left, 0.5);
+            root.set_ratio_by_path(&[], if left { 0.0 } else { 1.0 });
+            let mut leaves = Vec::new();
+            root.compute_layout(Rect::from_min_size(Pos2::ZERO, Vec2::new(3840.0, 1200.0)), GAP, &mut leaves, &mut Vec::new());
+            let files = leaves.iter().find(|(k, _)| *k == TileKind::Files).unwrap().1;
+            assert!((files.width() - MIN_FILES_WIDTH).abs() < 0.5);
+        }
     }
 
     #[test]

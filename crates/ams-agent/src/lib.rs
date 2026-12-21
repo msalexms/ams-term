@@ -555,6 +555,7 @@ async fn open_ssh_handler(
         jump_host: None,
         jump_resolved: None,
         agent_forwarding: false,
+        x11_forwarding: false,
     };
     let session = state
         .manager
@@ -1711,6 +1712,7 @@ async fn run_tool(
                 jump_host: arg_str(args, "jump_host"),
                 jump_resolved: None,
                 agent_forwarding: false,
+                x11_forwarding: false,
             };
             let session = manager
                 .open_ssh(req)
@@ -1859,7 +1861,7 @@ async fn run_tool(
             let (session_id, session) = get_session_and_id(manager, args)?;
             let path = req_str(args, "path")?;
             let sftp = session
-                .sftp()
+                .agent_sftp()
                 .ok_or_else(|| format!("Session '{session_id}' does not have SFTP available"))?;
             let entries = sftp
                 .list_dir(&path)
@@ -1878,7 +1880,7 @@ async fn run_tool(
                 .map(clamp_max_bytes_u64)
                 .unwrap_or(DEFAULT_MAX_BYTES);
             let sftp = session
-                .sftp()
+                .agent_sftp()
                 .ok_or_else(|| format!("Session '{session_id}' does not have SFTP available"))?;
             let bytes = sftp
                 .read_file(&path, max_bytes)
@@ -1896,7 +1898,7 @@ async fn run_tool(
             let path = req_str(args, "path")?;
             let content = req_str(args, "content")?;
             let sftp = session
-                .sftp()
+                .agent_sftp()
                 .ok_or_else(|| format!("Session '{session_id}' does not have SFTP available"))?;
             sftp.write_file(&path, content.as_bytes())
                 .await
@@ -1919,7 +1921,7 @@ async fn run_tool(
             let local_path = req_str(args, "local_path")?;
             let remote_path = req_str(args, "remote_path")?;
             let sftp = session
-                .sftp()
+                .agent_sftp()
                 .ok_or_else(|| format!("Session '{session_id}' does not have SFTP available"))?;
             let bytes = sftp
                 .upload_file(Path::new(&local_path), &remote_path)
@@ -1940,7 +1942,7 @@ async fn run_tool(
             let remote_path = req_str(args, "remote_path")?;
             let local_path = req_str(args, "local_path")?;
             let sftp = session
-                .sftp()
+                .agent_sftp()
                 .ok_or_else(|| format!("Session '{session_id}' does not have SFTP available"))?;
             let bytes = sftp
                 .download_file(&remote_path, Path::new(&local_path))
@@ -1962,7 +1964,7 @@ async fn run_tool(
             let (session_id, session) = get_session_and_id(manager, args)?;
             let path = req_str(args, "path")?;
             let sftp = session
-                .sftp()
+                .agent_sftp()
                 .ok_or_else(|| format!("Session '{session_id}' does not have SFTP available"))?;
             sftp.mkdir(&path)
                 .await
@@ -1978,7 +1980,7 @@ async fn run_tool(
             let path = req_str(args, "path")?;
             let is_dir = arg_bool(args, "is_dir").unwrap_or(false);
             let sftp = session
-                .sftp()
+                .agent_sftp()
                 .ok_or_else(|| format!("Session '{session_id}' does not have SFTP available"))?;
             if is_dir {
                 sftp.remove_dir(&path)

@@ -58,8 +58,10 @@ fn budget(doc: &str) -> Budget {
         Budget { lines: 200, bytes: 24_000 }
     } else if doc == AUTHORING_GUIDE {
         Budget { lines: 60, bytes: 6_000 }
+    } else if doc.starts_with("docs/decisions/") {
+        Budget { lines: 39, bytes: 50_000 }
     } else if doc.ends_with("/SKILL.md") {
-        // About 5,000 tokens: what survives a compaction.
+        // Roughly 5,000 tokens.
         Budget { lines: 500, bytes: 20_000 }
     } else {
         Budget { lines: 500, bytes: 50_000 }
@@ -118,6 +120,10 @@ fn code_spans(line: &str) -> Vec<&str> {
 /// Other slashed spans (`releases/latest`, an API route) are left alone.
 fn as_repo_path(span: &str) -> Option<&str> {
     let path = span.split(':').next().unwrap();
+    // SKILL.md is the common name of a skill entry point, not a root file.
+    if !path.contains('/') && path != "SKILL.md" && (path.ends_with(".md") || matches!(path, "Cargo.toml" | "Cargo.lock")) {
+        return Some(path);
+    }
     let path_chars = path.chars().all(|c| c.is_ascii_alphanumeric() || "_.-/".contains(c));
     let looks_like_file = path.rsplit('/').next().is_some_and(|name| name.contains('.') && !name.ends_with('.'));
     let first = path.split('/').next().unwrap();
@@ -151,7 +157,7 @@ fn anchors(doc: &str) -> Vec<String> {
 }
 
 /// Everything wrong with one doc, each as "file:line: problem. How to fix."
-fn problems(doc: &str, map: &str) -> Vec<String> {
+fn problems(doc: &str, map: &[&str]) -> Vec<String> {
     let text = read(doc);
     let mut out = Vec::new();
     let lines = text.lines().count();
@@ -170,7 +176,7 @@ fn problems(doc: &str, map: &str) -> Vec<String> {
     }
 
     let prose = prose_lines(&text);
-    if lines > 100 && !prose.iter().take(25).any(|(_, l)| heading(l).is_some_and(|(_, t)| t == "Contents")) {
+    if lines > 100 && !prose.iter().take(25).any(|(_, l)| heading(l) == Some((2, "Contents"))) {
         out.push(format!("{doc}: {lines} lines and no `## Contents` index in its first lines. Add one that lists the sections."));
     }
 
@@ -189,6 +195,7 @@ fn problems(doc: &str, map: &str) -> Vec<String> {
         for span in code_spans(line) {
             if let Some(path) = as_repo_path(span)
                 && !root().join(path).exists()
+                && !(doc.starts_with(".claude/skills/") && root().join(dir).join(path).exists())
             {
                 out.push(format!("{doc}:{n}: `{path}` doesn't exist. Fix the path, or remove the line if the file is gone."));
             }
@@ -209,11 +216,14 @@ fn problems(doc: &str, map: &str) -> Vec<String> {
         let skill_ref = doc.starts_with(".claude/skills/") && !doc.ends_with("/SKILL.md");
         if skill_ref {
             let skill_dir = doc.split('/').take(3).collect::<Vec<_>>().join("/");
-            let file_name = doc.rsplit('/').next().unwrap();
-            if !read(&format!("{skill_dir}/SKILL.md")).contains(file_name) {
+            let skill = read(&format!("{skill_dir}/SKILL.md"));
+            if !prose_lines(&skill).iter().any(|(_, line)| {
+                link_targets(line).into_iter().map(|s| s.split('#').next().unwrap()).chain(code_spans(line))
+                    .any(|s| s == doc || rel_join(Path::new(&skill_dir), s) == doc)
+            }) {
                 out.push(format!("{doc}: its SKILL.md never mentions it. Link it from {skill_dir}/SKILL.md or delete it."));
             }
-        } else if !doc.starts_with("docs/decisions/") && !map.contains(doc) {
+        } else if !doc.starts_with("docs/decisions/") && !map.contains(&doc) {
             out.push(format!("{doc}: not in the map in AGENTS.md. Add a row saying when to read it."));
         }
     }
@@ -234,26 +244,43 @@ fn rel_join(dir: &Path, file: &str) -> String {
     parts.join("/")
 }
 
+/// Only the destination column of a routing row counts, not examples elsewhere in the file.
+fn map_paths(text: &str) -> Vec<&str> {
+    prose_lines(text).into_iter().map(|(_, line)| line)
+        .skip_while(|line| heading(line) != Some((2, "Map"))).skip(1)
+        .take_while(|line| !matches!(heading(line), Some((1 | 2, _))))
+        .filter_map(|line| line.trim().strip_prefix('|')?.split_once('|').map(|(_, target)| target))
+        .flat_map(|target| code_spans(target).into_iter().chain(link_targets(target)))
+        .map(|path| path.split('#').next().unwrap())
+        .collect()
+}
+
+#[test]
+fn map_ignores_mentions_outside_routing_rows() {
+    let text = "`intro.md`\n## Map\n| `source.md` | `rule.md` |\n| Change | [guide](guide.md#start) |\n```\n| X | `example.md` |\n```\n## Other\n| X | `extra.md` |";
+    assert_eq!(map_paths(text), ["rule.md", "guide.md"]);
+}
+
 #[test]
 fn agent_docs_are_within_budget_and_resolve() {
-    let map = read("AGENTS.md");
+    let text = read("AGENTS.md");
+    let map = map_paths(&text);
     let all: Vec<String> = agent_docs().iter().flat_map(|d| problems(d, &map)).collect();
     assert!(all.is_empty(), "agent docs need fixing:\n  {}", all.join("\n  "));
 }
 
 #[test]
 fn decisions_folder_is_in_the_map() {
-    let map = read("AGENTS.md");
-    assert!(map.contains("docs/decisions/"), "AGENTS.md doesn't point to docs/decisions/. Add it to the map.");
+    let text = read("AGENTS.md");
+    assert!(map_paths(&text).contains(&"docs/decisions/"), "AGENTS.md doesn't point to docs/decisions/. Add it to the map.");
 }
 
 #[test]
 fn claude_md_imports_agents_md() {
     let text = read("CLAUDE.md");
     assert!(
-        text.lines().any(|l| l.trim() == "@AGENTS.md"),
-        "CLAUDE.md must import AGENTS.md with a line `@AGENTS.md`: AGENTS.md is the one source, \
-         and Claude Code doesn't read it on its own when a CLAUDE.md exists."
+        text.lines().eq(["@AGENTS.md"]),
+        "Keep only `@AGENTS.md` in CLAUDE.md. Put shared instructions in AGENTS.md."
     );
 }
 

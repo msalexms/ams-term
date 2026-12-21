@@ -84,11 +84,11 @@ fn normalize(path: &str) -> String {
     format!("/{}", parts.join("/"))
 }
 
-fn join(dir: &str, name: &str) -> String {
+pub(crate) fn join(dir: &str, name: &str) -> String {
     if dir.ends_with('/') { format!("{dir}{name}") } else { format!("{dir}/{name}") }
 }
 
-fn entry(path: &str, local: &Path) -> std::io::Result<SftpEntry> {
+pub(crate) fn entry(path: &str, local: &Path) -> std::io::Result<SftpEntry> {
     let link = std::fs::symlink_metadata(local)?;
     let is_symlink = link.file_type().is_symlink();
     // A link to a folder browses like a folder.
@@ -106,10 +106,37 @@ fn entry(path: &str, local: &Path) -> std::io::Result<SftpEntry> {
     })
 }
 
-fn add(progress: &Option<Progress>, n: u64) {
+pub(crate) fn add(progress: &Option<Progress>, n: u64) {
     if let Some(p) = progress {
         p.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+pub(crate) async fn read_range_at(local: &Path, offset: u64, max_bytes: usize, progress: Option<Progress>) -> anyhow::Result<Vec<u8>> {
+    let mut f = tokio::fs::File::open(local).await?;
+    f.seek(SeekFrom::Start(offset)).await?;
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    while out.len() < max_bytes {
+        let want = buf.len().min(max_bytes - out.len());
+        let n = f.read(&mut buf[..want]).await?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n]);
+        add(&progress, n as u64);
+    }
+    Ok(out)
+}
+
+pub(crate) async fn splice_at(local: &Path, start: u64, old_len: u64, data: &[u8]) -> anyhow::Result<u64> {
+    let mut f = tokio::fs::OpenOptions::new().read(true).write(true).open(local).await?;
+    let total = f.metadata().await?.len();
+    let new_total = splice_in_place(&mut f, total, start, old_len, data).await?;
+    if new_total < total {
+        f.set_len(new_total).await?;
+    }
+    Ok(new_total)
 }
 
 #[async_trait]
@@ -146,31 +173,11 @@ impl SftpClient for WslFiles {
     }
 
     async fn read_range(&self, path: &str, offset: u64, max_bytes: usize, progress: Option<Progress>) -> anyhow::Result<Vec<u8>> {
-        let mut f = tokio::fs::File::open(self.local(path)).await?;
-        f.seek(SeekFrom::Start(offset)).await?;
-        let mut out = Vec::new();
-        let mut buf = vec![0u8; 256 * 1024];
-        while out.len() < max_bytes {
-            let want = buf.len().min(max_bytes - out.len());
-            let n = f.read(&mut buf[..want]).await?;
-            if n == 0 {
-                break;
-            }
-            out.extend_from_slice(&buf[..n]);
-            add(&progress, n as u64);
-        }
-        Ok(out)
+        read_range_at(&self.local(path), offset, max_bytes, progress).await
     }
 
     async fn splice_range(&self, path: &str, start: u64, old_len: u64, data: &[u8]) -> anyhow::Result<u64> {
-        let local = self.local(path);
-        let mut f = tokio::fs::OpenOptions::new().read(true).write(true).open(&local).await?;
-        let total = f.metadata().await?.len();
-        let new_total = splice_in_place(&mut f, total, start, old_len, data).await?;
-        if new_total < total {
-            f.set_len(new_total).await?;
-        }
-        Ok(new_total)
+        splice_at(&self.local(path), start, old_len, data).await
     }
 
     async fn write_file(&self, path: &str, data: &[u8]) -> anyhow::Result<()> {

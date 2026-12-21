@@ -6,6 +6,7 @@ mod known_hosts;
 mod sftp;
 mod transport;
 mod tunnel;
+mod x11;
 
 pub use known_hosts::{
     HostKeyPrompt, HostKeyStatus, HostKeyVerifier, KnownHostsStore, set_host_key_verifier,

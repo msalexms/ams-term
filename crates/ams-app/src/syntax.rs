@@ -341,7 +341,7 @@ fn sniff(content: &str) -> Option<&'static str> {
             "shell"
         });
     }
-    let low = t[..t.len().min(200)].to_lowercase();
+    let low = t[..t.floor_char_boundary(200)].to_lowercase();
     if low.starts_with("<?xml") || low.starts_with("<!doctype") || low.starts_with("<html") {
         return Some("html");
     }
