@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use ams_core::runtime_info::{RuntimeInfo, remove_runtime_info, write_runtime_info};
 use ams_core::{
-    AgentEvent, AgentPermissionMode, AuthMethod, CommandResult, OpenLocalRequest,
+    AgentCallDetail, AgentEvent, AgentPermissionMode, AuthMethod, CommandResult, OpenLocalRequest,
     OpenSshRequest, OutputSlice, SavedSession, ScreenSnapshot, SessionHandle, SessionManager,
     SessionSummary, WaitResult,
 };
@@ -1509,43 +1509,62 @@ async fn handle_tools_call(manager: &SessionManager, params: &Value) -> Result<V
         .and_then(Value::as_str)
         .map(ToString::to_string);
 
+    let request = Some(logged_request(&args));
     if let Err(err) = manager.check_agent_permission(tool.is_write) {
-        manager.record_agent_event(
-            "mcp",
-            tool.name,
-            session_id_for_event,
-            err.clone(),
-            false,
-        );
+        let detail = AgentCallDetail { request, response: Some(err.clone()), ..Default::default() };
+        manager.record_agent_call("mcp", tool.name, session_id_for_event, err.clone(), false, detail);
         return Ok(tool_result_error(&err));
     }
 
-    match run_tool(manager, tool.name, &args).await {
+    let started = std::time::Instant::now();
+    let result = run_tool(manager, tool.name, &args).await;
+    let duration_ms = Some(started.elapsed().as_millis() as u64);
+    match result {
         Ok(outcome) => {
             let session_id = outcome.session_id.or(session_id_for_event);
-            manager.record_agent_event(
-                "mcp",
-                tool.name,
-                session_id,
-                outcome.summary,
-                true,
-            );
+            let detail = AgentCallDetail { request, response: Some(outcome.text.clone()), duration_ms, failed: false };
+            manager.record_agent_call("mcp", tool.name, session_id, outcome.summary, true, detail);
             Ok(json!({
                 "content": [{ "type": "text", "text": outcome.text }],
                 "isError": false
             }))
         }
         Err(err) => {
-            manager.record_agent_event(
+            let detail = AgentCallDetail { request, response: Some(err.clone()), duration_ms, failed: true };
+            manager.record_agent_call(
                 "mcp",
                 tool.name,
                 session_id_for_event,
                 format!("failed: {}", truncate_chars(&err, 160)),
                 true,
+                detail,
             );
             Ok(tool_result_error(&err))
         }
     }
+}
+
+/// A tool call's arguments for the activity log: pretty JSON with passwords and keys masked.
+fn logged_request(args: &Value) -> String {
+    fn mask(v: &mut Value) {
+        match v {
+            Value::Object(map) => {
+                for (k, val) in map.iter_mut() {
+                    let k = k.to_ascii_lowercase();
+                    if ["password", "passphrase", "secret", "token", "private_key"].iter().any(|s| k.contains(s)) && !val.is_null() {
+                        *val = Value::String("••••••".into());
+                    } else {
+                        mask(val);
+                    }
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(mask),
+            _ => {}
+        }
+    }
+    let mut args = args.clone();
+    mask(&mut args);
+    serde_json::to_string_pretty(&args).unwrap_or_default()
 }
 
 fn arg_str(args: &Value, key: &str) -> Option<String> {
@@ -3399,6 +3418,13 @@ mod tests {
         assert_eq!(clamp_max_bytes_u64(0), 1);
         assert_eq!(clamp_max_bytes_u64(65_536), 65_536);
         assert_eq!(clamp_max_bytes_u64(100_000_000), 4 * 1024 * 1024);
+    }
+
+    #[test]
+    fn logged_requests_hide_secrets() {
+        let text = logged_request(&json!({ "host": "h", "password": "hunter2", "nested": { "api_token": "t" } }));
+        assert!(text.contains("\"host\": \"h\""));
+        assert!(!text.contains("hunter2") && !text.contains("\"t\""));
     }
 
     #[test]

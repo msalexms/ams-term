@@ -67,6 +67,7 @@ paused.
 - **Native Windows ConPTY** with automatic shell discovery: Windows PowerShell, PowerShell 7, Command Prompt, Git Bash and every installed **WSL** distribution.
 - **Files for local terminals too:** PowerShell, Command Prompt and Git Bash tabs browse the Windows drives in the Files panel (`/C:/Users/me`, with `/` listing the drives), and WSL tabs browse their distro. The panel follows the folder shown in the prompt.
 - **Panels stay where you put them:** hiding Sessions, Files or the editor and showing them again puts them back in the same place and size, per tab, whatever else you toggled or moved meanwhile.
+- **Edit what you're typing with the mouse:** select part of the command line you're typing and press Backspace or Delete to erase it, or Ctrl+X to cut it. Full-screen programs such as vim get the keys as usual.
 - **Pick up where you left off:** closing with tabs open reopens them next time, each terminal in the folder it was in (SSH terminals go back to theirs once connected), with the files that were open in the editor and the one in front. With nothing open, the app starts on the home screen.
 - Built on `alacritty_terminal`, rendered on the GPU:
   - cached row layout;
@@ -97,7 +98,7 @@ paused.
   - multi-select, drag and drop, cut/copy/paste;
   - whole-folder upload and download;
   - permissions and owner/group;
-  - bookmarks;
+  - bookmarks (Ctrl+click a bookmark or a recent folder to take the terminal there too);
   - "open with default app", which uploads your saved changes back.
 - **SSH tunnels** and **snippets/macros** panels.
 
@@ -128,7 +129,7 @@ paused.
   - a live permission guard (`Full`, `Read only`, `Paused`);
   - an optional Bearer token;
   - copy-ready client configs;
-  - an activity feed of agent calls.
+  - an activity feed of agent calls: status, duration and session at a glance, a filter, and "Issues" for blocked or failed calls. Click a call to see its request (passwords masked) and the response the agent got.
 
 ### Look & feel
 - **21 themes** and **8 icon styles**.

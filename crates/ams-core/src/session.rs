@@ -230,6 +230,42 @@ pub struct AgentEvent {
     pub session_id: Option<String>,
     pub summary: String,
     pub allowed: bool,
+    /// The call ran but returned an error.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failed: bool,
+    /// The tool's arguments as pretty JSON, secrets masked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<String>,
+    /// What the agent got back, cut to `AGENT_DETAIL_MAX` bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
+/// Request and response of one agent call, for the activity log.
+#[derive(Debug, Clone, Default)]
+pub struct AgentCallDetail {
+    pub failed: bool,
+    pub request: Option<String>,
+    pub response: Option<String>,
+    pub duration_ms: Option<u64>,
+}
+
+/// Keeps 200 logged calls from holding whole screens and files.
+pub const AGENT_DETAIL_MAX: usize = 64 * 1024;
+
+fn cut_detail(mut text: String) -> String {
+    if text.len() > AGENT_DETAIL_MAX {
+        let total = text.len();
+        let mut end = AGENT_DETAIL_MAX;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text.push_str(&format!("\n… {} more bytes not kept", total - end));
+    }
+    text
 }
 
 #[async_trait]
@@ -1090,6 +1126,19 @@ impl SessionManager {
         summary: impl Into<String>,
         allowed: bool,
     ) -> AgentEvent {
+        self.record_agent_call(source, tool, session_id, summary, allowed, AgentCallDetail::default())
+    }
+
+    /// `record_agent_event` with the request and response, shown when the user opens the call.
+    pub fn record_agent_call(
+        &self,
+        source: impl Into<String>,
+        tool: impl Into<String>,
+        session_id: Option<String>,
+        summary: impl Into<String>,
+        allowed: bool,
+        detail: AgentCallDetail,
+    ) -> AgentEvent {
         let ev = AgentEvent {
             id: Uuid::new_v4().simple().to_string()[..10].to_string(),
             timestamp: Utc::now(),
@@ -1098,6 +1147,10 @@ impl SessionManager {
             session_id: session_id.clone(),
             summary: summary.into(),
             allowed,
+            failed: detail.failed,
+            request: detail.request.map(cut_detail),
+            response: detail.response.map(cut_detail),
+            duration_ms: detail.duration_ms,
         };
         if let Some(ref sid) = session_id
             && let Some(sess) = self.get_session(sid)
@@ -1118,6 +1171,11 @@ impl SessionManager {
 
     pub fn recent_agent_events(&self) -> Vec<AgentEvent> {
         self.agent_events.read().iter().cloned().collect()
+    }
+
+    pub fn clear_agent_events(&self) {
+        self.agent_events.write().clear();
+        self.wakeup_ui();
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<AgentEvent> {

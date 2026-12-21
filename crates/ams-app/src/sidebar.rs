@@ -56,6 +56,11 @@ pub struct SidebarState {
     sftp_focus_path: bool,
     selected_snippet_cat: String,
     ai_config_tab: usize,
+    agent_filter: String,
+    agent_issues_only: bool,
+    /// The agent call open in the detail window, and its tab (0 request, 1 response).
+    agent_open: Option<String>,
+    agent_detail_tab: usize,
 }
 
 impl SidebarState {
@@ -2014,7 +2019,12 @@ fn render_files_contents(
                 crate::menu::divider(ui, theme);
                 crate::menu::section(ui, "Bookmarks", theme);
                 for m in marks {
-                    if crate::menu::row(ui, &m, crate::menu::Opts { icon: Some((atlas, PixelIcon::StarFilled)), ..Default::default() }, theme).clicked() {
+                    let row = crate::menu::row(ui, &m, crate::menu::Opts { icon: Some((atlas, PixelIcon::StarFilled)), ..Default::default() }, theme)
+                        .on_hover_text("Ctrl+click: the terminal goes there too");
+                    if row.clicked() {
+                        if ui.input(|i| i.modifiers.command) {
+                            actions.push(AppAction::SftpCdTerminal { session_id: sid.to_string(), path: m.clone() });
+                        }
                         actions.push(AppAction::SftpNavigate { session_id: sid.to_string(), path: m });
                         ui.close();
                     }
@@ -2025,7 +2035,12 @@ fn render_files_contents(
                 crate::menu::divider(ui, theme);
                 crate::menu::section(ui, "Recent", theme);
                 for r in recent {
-                    if crate::menu::row(ui, &r, crate::menu::Opts { indent: true, ..Default::default() }, theme).clicked() {
+                    let row = crate::menu::row(ui, &r, crate::menu::Opts { indent: true, ..Default::default() }, theme)
+                        .on_hover_text("Ctrl+click: the terminal goes there too");
+                    if row.clicked() {
+                        if ui.input(|i| i.modifiers.command) {
+                            actions.push(AppAction::SftpCdTerminal { session_id: sid.to_string(), path: r.clone() });
+                        }
                         actions.push(AppAction::SftpNavigate { session_id: sid.to_string(), path: r });
                         ui.close();
                     }
@@ -4301,93 +4316,269 @@ fn render_ai_hub_tab(
 
     ui.add_space(6.0);
     ui.separator();
-    ui.label(
-        RichText::new("RECENT AGENT ACTIVITY")
-            .size(10.5)
-            .strong()
-            .color(theme.fg_muted),
-    );
-    ui.add_space(3.0);
+    render_agent_activity(ui, state, manager, theme);
+}
 
+/// A call's colour and word: blocked by the guard, ran with an error, or fine.
+fn agent_call_status(ev: &ams_core::AgentEvent, theme: &AppTheme) -> (Color32, &'static str) {
+    if !ev.allowed {
+        (theme.status_err, "Blocked")
+    } else if ev.failed {
+        (theme.status_warn, "Error")
+    } else {
+        (theme.status_ok, "OK")
+    }
+}
+
+fn format_call_duration(ms: u64) -> String {
+    match ms {
+        0..1000 => format!("{ms} ms"),
+        1000..60_000 => format!("{:.1} s", ms as f64 / 1000.0),
+        _ => format!("{}m {:02}s", ms / 60_000, ms / 1000 % 60),
+    }
+}
+
+/// One line of text cut with `…` to `width`.
+fn one_line(ui: &Ui, text: &str, font: FontId, color: Color32, width: f32) -> Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(8.0));
+    ui.painter().layout_job(job)
+}
+
+fn render_agent_activity(ui: &mut Ui, state: &mut SidebarState, manager: &Arc<SessionManager>, theme: &AppTheme) {
     let events = manager.recent_agent_events();
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            if events.is_empty() {
-                ui.label(
-                    RichText::new(
-                        "No agent calls yet. Copy a client config above to connect OpenCode, Claude Code, or Cursor.",
-                    )
-                    .size(11.5)
-                    .color(theme.fg_muted),
-                );
-            } else {
-                for ev in events.iter().rev() {
-                    let (badge_txt, badge_col) = if ev.allowed {
-                        ("OK", theme.status_ok)
-                    } else {
-                        ("BLOCK", theme.status_err)
-                    };
-                    let ts = ev.timestamp.format("%H:%M:%S");
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("AGENT ACTIVITY").size(10.5).strong().color(theme.fg_muted));
+        if !events.is_empty() {
+            ui.label(RichText::new(events.len().to_string()).size(10.0).color(theme.fg_muted.gamma_multiply(0.65)));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let clear = ui.add(egui::Button::new(RichText::new("Clear").size(10.5).color(theme.fg_muted)).frame(false));
+                if clear.on_hover_text("Forget the calls listed here").on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                    manager.clear_agent_events();
+                    state.agent_open = None;
+                }
+            });
+        }
+    });
+    if events.is_empty() {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("No agent calls yet. Copy a client config above to connect OpenCode, Claude Code or Cursor; each call shows here, and a click opens its request and response.")
+                .size(11.5)
+                .color(theme.fg_muted),
+        );
+        return;
+    }
+
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let issues_w = 58.0;
+        ui.add(
+            egui::TextEdit::singleline(&mut state.agent_filter)
+                .hint_text("Filter: tool, session, text")
+                .desired_width((ui.available_width() - issues_w - 4.0).max(60.0))
+                .font(FontId::proportional(11.5)),
+        );
+        let on = state.agent_issues_only;
+        let btn = egui::Button::new(RichText::new("Issues").size(10.5).color(if on { theme.status_warn } else { theme.fg_muted }))
+            .fill(if on { theme.status_warn.gamma_multiply(0.15) } else { theme.bg_panel })
+            .stroke(Stroke::new(1.0, if on { theme.status_warn } else { theme.border }))
+            .corner_radius(CornerRadius::same(7))
+            .min_size(Vec2::new(issues_w, 0.0));
+        if ui.add(btn).on_hover_text("Only blocked calls and calls that failed").on_hover_cursor(CursorIcon::PointingHand).clicked() {
+            state.agent_issues_only = !on;
+        }
+    });
+    ui.add_space(4.0);
+
+    let needle = state.agent_filter.trim().to_lowercase();
+    let shown: Vec<&ams_core::AgentEvent> = events
+        .iter()
+        .rev()
+        .filter(|ev| !state.agent_issues_only || !ev.allowed || ev.failed)
+        .filter(|ev| {
+            needle.is_empty()
+                || ev.tool.to_lowercase().contains(&needle)
+                || ev.summary.to_lowercase().contains(&needle)
+                || ev.session_id.as_deref().is_some_and(|s| s.to_lowercase().contains(&needle))
+        })
+        .collect();
+    egui::ScrollArea::vertical().id_salt("agent_activity").auto_shrink([false, false]).show(ui, |ui| {
+        if shown.is_empty() {
+            ui.label(RichText::new("No call matches the filter.").size(11.5).color(theme.fg_muted));
+        }
+        for ev in shown {
+            if agent_call_row(ui, ev, state.agent_open.as_deref() == Some(ev.id.as_str()), theme).clicked() {
+                state.agent_open = Some(ev.id.clone());
+                state.agent_detail_tab = 0;
+            }
+            ui.add_space(3.0);
+        }
+    });
+
+    if let Some(id) = state.agent_open.clone() {
+        let open = events.iter().find(|e| e.id == id).is_some_and(|ev| agent_call_window(ui.ctx(), ev, &mut state.agent_detail_tab, theme));
+        if !open {
+            state.agent_open = None;
+        }
+    }
+}
+
+/// A call in the list: status, tool and time on top; session and summary below.
+fn agent_call_row(ui: &mut Ui, ev: &ams_core::AgentEvent, selected: bool, theme: &AppTheme) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Show the request and the response");
+    let (tone, word) = agent_call_status(ev, theme);
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(7), if resp.hovered() || selected { theme.bg_hover } else { theme.bg_surface });
+    p.rect_stroke(rect, CornerRadius::same(7), Stroke::new(1.0, if selected { theme.accent } else { theme.border }), StrokeKind::Inside);
+    p.rect_filled(Rect::from_min_size(rect.min + Vec2::new(0.0, 6.0), Vec2::new(3.0, rect.height() - 12.0)), CornerRadius::same(2), tone);
+
+    let left = rect.left() + 10.0;
+    let mut meta = ev.timestamp.with_timezone(&chrono::Local).format("%H:%M:%S").to_string();
+    if let Some(ms) = ev.duration_ms {
+        meta = format!("{}  ·  {meta}", format_call_duration(ms));
+    }
+    let meta_g = one_line(ui, &meta, FontId::monospace(10.0), theme.fg_muted, 140.0);
+    let meta_pos = Pos2::new(rect.right() - 8.0 - meta_g.size().x, rect.top() + 6.0);
+    let word_g = (word != "OK").then(|| one_line(ui, word, FontId::proportional(10.0), tone, 60.0));
+    let word_w = word_g.as_ref().map_or(0.0, |g| g.size().x + 8.0);
+    let tool_g = one_line(ui, &ev.tool, FontId::proportional(12.0), theme.fg_primary, meta_pos.x - left - word_w - 8.0);
+    let tool_w = tool_g.size().x;
+    let p = ui.painter();
+    p.galley(Pos2::new(left, rect.top() + 4.0), tool_g, theme.fg_primary);
+    if let Some(g) = word_g {
+        p.galley(Pos2::new(left + tool_w + 6.0, rect.top() + 5.5), g, tone);
+    }
+    p.galley(meta_pos, meta_g, theme.fg_muted);
+
+    let mut x = left;
+    let y = rect.top() + 22.0;
+    if let Some(sid) = &ev.session_id {
+        let g = one_line(ui, sid, FontId::monospace(10.0), theme.accent, 90.0);
+        let w = g.size().x;
+        ui.painter().galley(Pos2::new(x, y + 1.0), g, theme.accent);
+        x += w + 8.0;
+    }
+    if !ev.summary.is_empty() {
+        let g = one_line(ui, &ev.summary, FontId::proportional(10.5), theme.fg_muted, rect.right() - 8.0 - x);
+        ui.painter().galley(Pos2::new(x, y), g, theme.fg_muted);
+    }
+    resp
+}
+
+/// The request and response of one call. Returns false once closed.
+fn agent_call_window(ctx: &egui::Context, ev: &ams_core::AgentEvent, tab: &mut usize, theme: &AppTheme) -> bool {
+    let mut open = !ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    let (tone, word) = agent_call_status(ev, theme);
+    egui::Window::new("Agent call")
+        .id(egui::Id::NULL.with("agent_call_detail"))
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(true)
+        .default_size(Vec2::new(680.0, 520.0))
+        .pivot(Align2::CENTER_CENTER)
+        .default_pos(ctx.content_rect().center())
+        .frame(crate::modals::editor_modal_frame(theme))
+        .show(ctx, |ui| {
+            egui::Frame::new().inner_margin(egui::Margin::symmetric(18, 14)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 4.5, tone);
+                    ui.label(RichText::new(&ev.tool).size(17.0).strong().color(theme.fg_primary));
                     egui::Frame::new()
-                        .fill(theme.bg_surface)
-                        .stroke(Stroke::new(1.0, theme.border))
+                        .fill(tone.gamma_multiply(0.16))
+                        .stroke(Stroke::new(1.0, tone.gamma_multiply(0.7)))
                         .corner_radius(CornerRadius::same(7))
-                        .inner_margin(egui::Margin::symmetric(6, 4))
+                        .inner_margin(egui::Margin::symmetric(6, 1))
                         .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
-                                egui::Frame::new()
-                                    .fill(badge_col.gamma_multiply(0.18))
-                                    .stroke(Stroke::new(1.0, badge_col.gamma_multiply(0.7)))
-                                    .corner_radius(CornerRadius::same(7))
-                                    .inner_margin(egui::Margin::symmetric(4, 1))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(badge_txt)
-                                                .size(9.5)
-                                                .strong()
-                                                .color(badge_col),
-                                        );
-                                    });
-                                ui.label(
-                                    RichText::new(&ev.tool)
-                                        .size(11.0)
-                                        .strong()
-                                        .color(theme.fg_primary),
-                                );
-                                if let Some(ref sid) = ev.session_id {
-                                    ui.label(
-                                        RichText::new(sid)
-                                            .size(10.0)
-                                            .monospace()
-                                            .color(theme.accent),
+                            ui.label(RichText::new(word).size(10.5).strong().color(tone));
+                        });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Close").on_hover_text("Esc").clicked() {
+                            open = false;
+                        }
+                    });
+                });
+                let mut meta = vec![ev.timestamp.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S").to_string()];
+                if let Some(ms) = ev.duration_ms {
+                    meta.push(format_call_duration(ms));
+                }
+                if let Some(sid) = &ev.session_id {
+                    meta.push(format!("session {sid}"));
+                }
+                meta.push(format!("via {}", ev.source));
+                ui.label(RichText::new(meta.join("  ·  ")).size(11.0).color(theme.fg_muted));
+                if !ev.summary.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(&ev.summary).size(12.0).color(theme.fg_primary));
+                }
+                ui.add_space(10.0);
+
+                let request = ev.request.clone();
+                // Tool output is often JSON on one line: indent it to read.
+                let response = ev.response.as_ref().map(|r| {
+                    serde_json::from_str::<serde_json::Value>(r)
+                        .ok()
+                        .filter(|v| v.is_object() || v.is_array())
+                        .and_then(|v| serde_json::to_string_pretty(&v).ok())
+                        .unwrap_or_else(|| r.clone())
+                });
+                let body = if *tab == 0 { request.clone() } else { response.clone() };
+                ui.horizontal(|ui| {
+                    for (i, label) in ["Request", "Response"].into_iter().enumerate() {
+                        let active = *tab == i;
+                        let b = egui::Button::new(RichText::new(label).size(12.0).color(if active { theme.fg_primary } else { theme.fg_muted }))
+                            .fill(if active { theme.bg_surface } else { Color32::TRANSPARENT })
+                            .stroke(Stroke::new(1.0, if active { theme.accent } else { theme.border }))
+                            .corner_radius(CornerRadius::same(7));
+                        if ui.add(b).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                            *tab = i;
+                        }
+                    }
+                    if let Some(text) = &body {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Copy").clicked() {
+                                ui.ctx().copy_text(text.clone());
+                            }
+                            ui.label(RichText::new(format!("{} lines", text.lines().count())).size(10.5).color(theme.fg_muted));
+                        });
+                    }
+                });
+                ui.add_space(6.0);
+                egui::Frame::new()
+                    .fill(theme.bg_terminal)
+                    .stroke(Stroke::new(1.0, theme.border))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_min_size(Vec2::new(ui.available_width(), (ui.available_height() - 4.0).max(160.0)));
+                        match body {
+                            Some(text) => {
+                                egui::ScrollArea::both().id_salt(("agent_call_body", *tab)).auto_shrink([false, false]).show(ui, |ui| {
+                                    let mut view = text.as_str();
+                                    ui.add(
+                                        egui::TextEdit::multiline(&mut view)
+                                            .font(FontId::monospace(11.5))
+                                            .text_color(if theme.is_dark_term { theme.term_fg } else { theme.fg_primary })
+                                            .frame(egui::Frame::NONE)
+                                            .desired_width(f32::INFINITY),
                                     );
-                                }
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new(format!("{ts}"))
-                                                .size(10.0)
-                                                .monospace()
-                                                .color(theme.fg_muted),
-                                        );
-                                    },
-                                );
-                            });
-                            if !ev.summary.is_empty() {
+                                });
+                            }
+                            None => {
                                 ui.label(
-                                    RichText::new(&ev.summary)
-                                        .size(10.5)
+                                    RichText::new("Not recorded for this call: only MCP tool calls keep their request and response.")
+                                        .size(11.5)
                                         .color(theme.fg_muted),
                                 );
                             }
-                        });
-                    ui.add_space(3.0);
-                }
-            }
+                        }
+                    });
+            });
         });
+    open
 }
 
 fn parent_posix_path(path: &str) -> String {

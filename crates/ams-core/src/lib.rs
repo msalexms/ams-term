@@ -17,7 +17,7 @@ pub use ansi::strip_ansi;
 pub use output_ring::{OutputRing, OutputSlice};
 pub use runtime_info::{RuntimeInfo, runtime_file_path};
 pub use session::{
-    AgentEvent, AgentPermissionMode, CommandResult, DetectedShell, OpenLocalRequest,
+    AgentCallDetail, AgentEvent, AgentPermissionMode, CommandResult, DetectedShell, OpenLocalRequest,
     OpenSshRequest, SessionHandle, SessionId, SessionKind, SessionManager, SessionSpawner,
     SessionStatus, SessionSummary, SessionTransport, ShellType, WaitResult, encode_keys,
 };

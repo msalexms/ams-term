@@ -4559,6 +4559,14 @@ impl AmsTermApp {
                     self.sidebar.sftp.pending_follow_path = None;
                     self.trigger_sftp_list(session_id, path);
                 }
+                AppAction::SftpCdTerminal { session_id, path } => {
+                    if let Some(sess) = self.manager.get_session(&session_id) {
+                        let line = terminal_cd_line(&path, &sess.shell_type);
+                        self.runtime.spawn(async move {
+                            let _ = sess.send_input(&line).await;
+                        });
+                    }
+                }
                 AppAction::SftpRefresh(session_id) => {
                     let p = self.sidebar.sftp.current_path.clone();
                     self.trigger_sftp_list(session_id, p);
@@ -10317,6 +10325,16 @@ fn terminal_path_arg(path: &str, shell: &ShellType) -> String {
     }
 }
 
+/// What to type into a terminal to go to Files path `path`. cmd needs `/d` to change drive;
+/// the leading space keeps it out of bash's history.
+fn terminal_cd_line(path: &str, shell: &ShellType) -> String {
+    let arg = terminal_path_arg(path, shell);
+    match shell {
+        ShellType::Cmd => format!("cd /d {arg}\r"),
+        _ => format!(" cd {arg}\r"),
+    }
+}
+
 /// Where a restored local terminal starts, from the folder it last reported: a Windows folder
 /// for Windows shells (`C:\src`, also Git Bash's `/c/src`), a Linux path for WSL. `None` for
 /// the home folder or a path that can't be told.
@@ -10611,7 +10629,7 @@ fn window_controls(ui: &mut egui::Ui, theme: &AppTheme, left: f32, w: f32) {
 mod tests {
     use super::{
         RemoteSearchMode, build_remote_search_cmd, format_eta, format_uptime, friendly_ssh_error,
-        parse_remote_search_output, parse_telemetry, resolve_remote_cwd, shell_quote, terminal_path_arg, ShellType,
+        parse_remote_search_output, parse_telemetry, resolve_remote_cwd, shell_quote, terminal_cd_line, terminal_path_arg, ShellType,
     };
 
     #[test]
@@ -10867,6 +10885,9 @@ D 62%
     fn quotes_and_builds_remote_search_commands() {
         assert_eq!(shell_quote("a'b"), "'a'\\''b'");
         assert_eq!(terminal_path_arg("/C:/My Docs/it's", &ShellType::Pwsh), r"'C:\My Docs\it''s'");
+        assert_eq!(terminal_cd_line("/C:/My Docs", &ShellType::Cmd), r#"cd /d "C:\My Docs""#.to_string() + "\r");
+        assert_eq!(terminal_cd_line("/C:/src", &ShellType::Pwsh), r" cd 'C:\src'".to_string() + "\r");
+        assert_eq!(terminal_cd_line("/var/log", &ShellType::PosixSsh), " cd '/var/log'\r");
         assert_eq!(terminal_path_arg("/D:", &ShellType::Cmd), r"D:\");
         assert_eq!(terminal_path_arg("/D:/a b", &ShellType::Cmd), r#""D:\a b""#);
         assert_eq!(terminal_path_arg("/C:/src", &ShellType::Bash), "'C:/src'");

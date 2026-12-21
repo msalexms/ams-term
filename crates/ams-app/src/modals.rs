@@ -239,7 +239,7 @@ fn style_modal_scrollbars(ui: &mut Ui, theme: &AppTheme) {
     vis.widgets.active.bg_fill = theme.accent;
 }
 
-fn editor_modal_frame(theme: &AppTheme) -> egui::Frame {
+pub(crate) fn editor_modal_frame(theme: &AppTheme) -> egui::Frame {
     egui::Frame::new()
         .fill(theme.bg_surface)
         .stroke(Stroke::new(1.0, theme.border))

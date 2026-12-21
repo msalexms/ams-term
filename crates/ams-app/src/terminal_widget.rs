@@ -2461,6 +2461,39 @@ fn keyboard_select(
     }
 }
 
+/// The keys that erase a selection made on the line being typed: the cursor moves to the end
+/// of the selection and erases back to its start, the way the shell's own editing does.
+/// `None` unless the selection sits on the cursor's row, outside full-screen programs.
+fn erase_input_selection(term: &mut alacritty_terminal::Term<ams_core::terminal::TermEventProxy>, mode: TermMode, app_cursor: bool) -> Option<Vec<u8>> {
+    if mode.contains(TermMode::ALT_SCREEN) {
+        return None;
+    }
+    let range = term.selection.as_ref()?.to_range(term)?;
+    let cursor = term.grid().cursor.point;
+    if range.is_block || range.start.line != cursor.line || range.end.line != cursor.line {
+        return None;
+    }
+    // Blank cells after the typed text aren't characters the shell knows about.
+    let row = &term.grid()[cursor.line];
+    let cols = term.columns();
+    let typed_end = (0..cols).rev().find(|&c| row[Column(c)].c != ' ').map_or(0, |c| c + 1).max(cursor.column.0);
+    let (start, end) = (range.start.column.0, (range.end.column.0 + 1).min(typed_end));
+    if start >= end {
+        return None;
+    }
+    // Wide characters take two cells but one key press.
+    let chars = |from: usize, to: usize| (from..to).filter(|&c| !row[Column(c)].flags.contains(Flags::WIDE_CHAR_SPACER)).count();
+    let here = cursor.column.0;
+    let mut out = Vec::new();
+    let (key, steps) = if end >= here { (Key::ArrowRight, chars(here, end)) } else { (Key::ArrowLeft, chars(end, here)) };
+    for _ in 0..steps {
+        out.extend(encode_egui_key(key, Modifiers::NONE, app_cursor)?);
+    }
+    out.extend(std::iter::repeat_n(0x7F, chars(start, end)));
+    term.selection = None;
+    Some(out)
+}
+
 fn process_terminal_events(
     session: &Arc<SessionHandle>,
     term_mode: TermMode,
@@ -2499,7 +2532,14 @@ fn process_terminal_events(
                 }
             }
             egui::Event::Cut => {
-                result.bytes_to_send.push(0x18);
+                let mut term = session.terminal.term.lock();
+                let text = term.selection_to_string();
+                if let Some(bytes) = erase_input_selection(&mut term, term_mode, app_cursor) {
+                    result.copied_text = text;
+                    result.bytes_to_send.extend_from_slice(&bytes);
+                } else {
+                    result.bytes_to_send.push(0x18);
+                }
             }
             egui::Event::Paste(text) => {
                 if !text.is_empty() {
@@ -2548,6 +2588,14 @@ fn process_terminal_events(
 
                 if is_kb_select_key(*key, *modifiers, term_mode) {
                     // Handled by `keyboard_select`: extends the on-screen selection.
+                    continue;
+                }
+
+                if matches!(key, Key::Backspace | Key::Delete)
+                    && modifiers.is_none()
+                    && let Some(bytes) = erase_input_selection(&mut session.terminal.term.lock(), term_mode, app_cursor)
+                {
+                    result.bytes_to_send.extend_from_slice(&bytes);
                     continue;
                 }
 
@@ -2943,6 +2991,39 @@ mod tests {
         assert_eq!(res_with_sel.copied_text.as_deref(), Some("hello"));
         assert!(res_with_sel.bytes_to_send.is_empty());
         assert!(session.terminal.term.lock().selection.is_none());
+    }
+
+    #[test]
+    fn deleting_a_selection_on_the_typed_line_moves_and_erases() {
+        let session = test_session();
+        session.terminal.feed_bytes(b"PS> git status --short");
+        let select = |from: usize, to: usize| {
+            let mut term = session.terminal.term.lock();
+            let mut sel = Selection::new(SelectionType::Simple, Point::new(Line(0), Column(from)), Side::Left);
+            sel.update(Point::new(Line(0), Column(to)), Side::Right);
+            term.selection = Some(sel);
+        };
+        // "status " (columns 8..=14) with the cursor at the end (22): 7 left, 7 erased.
+        select(8, 14);
+        let mut res = TerminalWidgetResult::default();
+        process_terminal_events(&session, TermMode::empty(), 24, Modifiers::NONE, &[press(Key::Backspace, Modifiers::NONE)], &mut res);
+        let mut want = b"[D".repeat(7);
+        want.extend([0x7F; 7]);
+        assert_eq!(res.bytes_to_send, want);
+        assert!(session.terminal.term.lock().selection.is_none());
+
+        // A selection past the typed text only erases what was typed.
+        select(18, 40);
+        let mut res = TerminalWidgetResult::default();
+        process_terminal_events(&session, TermMode::empty(), 24, Modifiers::NONE, &[egui::Event::Cut], &mut res);
+        assert_eq!(res.bytes_to_send, vec![0x7F; 4]);
+        assert!(res.copied_text.is_some());
+
+        // Full-screen programs get the key itself.
+        select(8, 14);
+        let mut res = TerminalWidgetResult::default();
+        process_terminal_events(&session, TermMode::ALT_SCREEN, 24, Modifiers::NONE, &[press(Key::Delete, Modifiers::NONE)], &mut res);
+        assert_eq!(res.bytes_to_send, b"[3~");
     }
 
     fn press(key: Key, mods: Modifiers) -> egui::Event {

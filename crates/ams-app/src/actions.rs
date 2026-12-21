@@ -374,6 +374,11 @@ pub enum AppAction {
         session_id: SessionId,
         path: String,
     },
+    /// Types a `cd` to `path` into the session's terminal (Files shows `path` too).
+    SftpCdTerminal {
+        session_id: SessionId,
+        path: String,
+    },
     SftpRefresh(SessionId),
     /// Upload already-chosen local files (e.g. dropped on the window) to a remote folder.
     SftpUploadPaths {
