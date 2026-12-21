@@ -28,6 +28,9 @@ impl RuntimeInfo {
 }
 
 pub fn runtime_file_path() -> Option<PathBuf> {
+    if let Some(dir) = crate::storage::config_dir_override() {
+        return Some(dir.join("runtime.json"));
+    }
     ProjectDirs::from("com", "amstech", "ams-term")
         .map(|d| d.data_local_dir().join("runtime.json"))
 }

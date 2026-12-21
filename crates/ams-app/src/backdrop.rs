@@ -32,6 +32,14 @@ pub fn blob_at(cb: &CustomBackdrop, i: usize, rect: Rect, t: f64) -> (Pos2, f32)
     (base + wobble + rise, b.size * dim * 0.5 * breathe)
 }
 
+/// How long a frame of the moving backdrop can stay: each step moves a glow by about 0.15 % of
+/// the window, too little to see on such soft gradients. Every step repaints the whole window.
+pub fn frame_time(cb: &CustomBackdrop) -> std::time::Duration {
+    let m = cb.motion.clamp(0.001, 1.0);
+    let window_per_sec = (0.12 + m * 0.55) * m * 0.115;
+    std::time::Duration::from_secs_f32((0.0015 / window_per_sec).clamp(0.066, 0.125))
+}
+
 /// Paints the backdrop in `rect` at time `t`, `alpha` scaling everything (window tint).
 pub fn paint(painter: &Painter, rect: Rect, cb: &CustomBackdrop, t: f64, alpha: f32) {
     let [r, g, b] = cb.base;

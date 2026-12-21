@@ -64,6 +64,7 @@ async fn read_head(sftp: Option<&Arc<dyn ams_core::SftpClient>>, path: &str, max
 }
 
 pub enum BgMessage {
+    ShellsDetected(Vec<ams_core::DetectedShell>),
     UpdateChecked {
         manual: bool,
         result: Result<ams_core::update::Release, String>,
@@ -1016,12 +1017,35 @@ impl AmsTermApp {
         theme.apply_egui_visuals(&cc.egui_ctx);
 
         let ctx_wakeup = cc.egui_ctx.clone();
-        manager.set_ui_wakeup(Arc::new(move || {
-            ctx_wakeup.request_repaint();
+        // `request_repaint()` paints two frames, so that widgets settle; terminal output needs
+        // one. A busy terminal is painted at most 60 times a second, and one that is off
+        // screen 4 times (its tab's activity mark).
+        let started = Instant::now();
+        let output_frame = std::sync::atomic::AtomicU64::new(0);
+        manager.set_ui_wakeup(Arc::new(move |wake| match wake {
+            ams_core::terminal::Wake::State => ctx_wakeup.request_repaint(),
+            ams_core::terminal::Wake::Output => {
+                use std::sync::atomic::Ordering::Relaxed;
+                let now = started.elapsed().as_micros() as u64;
+                let last = output_frame.load(Relaxed);
+                // A frame still ahead is shared by every terminal that prints before it.
+                let at = if last > now { last } else { (last + 16_000).max(now + 1) };
+                output_frame.store(at, Relaxed);
+                ctx_wakeup.request_repaint_after(Duration::from_micros(at - now));
+            }
+            ams_core::terminal::Wake::HiddenOutput => ctx_wakeup.request_repaint_after(Duration::from_millis(250)),
         }));
 
-        let shells = manager.detect_shells();
         let (bg_tx, bg_rx) = mpsc::unbounded_channel();
+        // WSL distros join the list a moment later: asking for them would delay the window.
+        let shells = ams_pty::detect_windows_shells();
+        {
+            let (manager, tx, ctx) = (manager.clone(), bg_tx.clone(), cc.egui_ctx.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(BgMessage::ShellsDetected(manager.detect_shells()));
+                ctx.request_repaint();
+            });
+        }
 
         let hk_tx = bg_tx.clone();
         let hk_ctx = cc.egui_ctx.clone();
@@ -1249,7 +1273,8 @@ impl AmsTermApp {
         if known.iter().any(|k| s.eq_ignore_ascii_case(k)) || s.to_ascii_lowercase().starts_with("wsl:") {
             return s.to_string();
         }
-        match self.shells.iter().find_map(|d| match &d.shell_type {
+        // Asked again because the startup list has no WSL distros yet.
+        match self.manager.detect_shells().iter().find_map(|d| match &d.shell_type {
             ShellType::Wsl(name) if name.eq_ignore_ascii_case(s) => Some(name.clone()),
             _ => None,
         }) {
@@ -2054,6 +2079,7 @@ impl AmsTermApp {
                     self.recordings.remove(&sid);
                     self.set_error_toast(m);
                 }
+                BgMessage::ShellsDetected(shells) => self.shells = shells,
                 BgMessage::UpdateChecked { manual, result } => {
                     use crate::modals::UpdateUi;
                     match result {
@@ -6181,11 +6207,14 @@ impl AmsTermApp {
         self.sync_external_sessions();
         self.prune_gone_panes();
 
-        for tab in &self.tabs {
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        for (idx, tab) in self.tabs.iter().enumerate() {
+            let hidden = minimized || self.show_home || idx != self.active_tab_idx;
             let mut sids = Vec::new();
             tab.collect_session_ids(&mut sids);
             for sid in sids {
                 if let Some(s) = self.manager.get_session(&sid) {
+                    s.terminal.set_hidden(hidden);
                     s.terminal.clear_wakeup_pending();
                 }
             }
@@ -6303,13 +6332,13 @@ impl AmsTermApp {
                 t,
                 backdrop_alpha,
             );
-            // Lava-lamp motion: a gentle 15 fps, and only while the window is in front.
+            // Lava-lamp motion, only while the window is in front.
             let (focused, minimized) = ctx.input(|i| {
                 let v = i.viewport();
                 (v.focused.unwrap_or(true), v.minimized.unwrap_or(false))
             });
             if cb.motion > 0.001 && focused && !minimized {
-                ctx.request_repaint_after(Duration::from_millis(66));
+                ctx.request_repaint_after(crate::backdrop::frame_time(cb));
             }
         } else if has_ambient {
             let need_tex = self.backdrop_tex.as_ref().is_none_or(|(st, dark, _)| {

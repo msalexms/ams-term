@@ -15,7 +15,7 @@ This is the whole verification, and CI runs the same (`.github/workflows/ci.yml`
 ## Rules
 
 - Don't run `cargo fmt` on the workspace or on a crate. The code is not rustfmt-formatted (long lines are deliberate), and a run rewrites about 1,200 hunks across unrelated files. Match the surrounding style by hand.
-- Running the app (`cargo run -p ams-app`) uses the user's real settings and sessions under `%APPDATA%\amstech\ams-term\config`, and an MCP server on port 7878 that the user's own agents may be connected to. Ask before starting or closing `ams-term.exe`.
+- Running the app (`cargo run -p ams-app`) uses the user's real settings and sessions under `%APPDATA%\amstech\ams-term\config`, and an MCP server on port 7878 that the user's own agents may be connected to. Ask before starting or closing `ams-term.exe`. To measure or try something without touching any of that, set `AMS_CONFIG_DIR` to an empty folder with a `settings.toml` that has another `agent_port`, and close only the instance you started.
 - Keep changes to what was asked. Don't refactor or reformat code you aren't changing: the big files (`crates/ams-app/src/app.rs` is about 10,000 lines) make unrelated diffs hard to review.
 - Code, comments, commits and these docs are in English. Answer the user in the language they write in.
 

@@ -731,7 +731,7 @@ async fn events_handler(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<AgentEvent>>, ApiError> {
     ensure_permission(&state.manager, false)?;
-    Ok(Json(state.manager.recent_agent_events()))
+    Ok(Json(state.manager.recent_agent_events().iter().map(|ev| (**ev).clone()).collect()))
 }
 
 async fn mcp_config_handler(
@@ -761,7 +761,7 @@ async fn ws_handler(State(state): State<AppState>, ws: WebSocketUpgrade) -> Resp
     ws.on_upgrade(move |socket| ws_stream(socket, rx))
 }
 
-async fn ws_stream(mut socket: WebSocket, mut rx: broadcast::Receiver<AgentEvent>) {
+async fn ws_stream(mut socket: WebSocket, mut rx: broadcast::Receiver<Arc<AgentEvent>>) {
     let mut ping = tokio::time::interval(Duration::from_secs(30));
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Skip the first immediate tick so we only start pinging after 30s.
@@ -772,7 +772,7 @@ async fn ws_stream(mut socket: WebSocket, mut rx: broadcast::Receiver<AgentEvent
             event = rx.recv() => {
                 match event {
                     Ok(ev) => {
-                        let Ok(text) = serde_json::to_string(&ev) else {
+                        let Ok(text) = serde_json::to_string(&*ev) else {
                             continue;
                         };
                         if socket.send(Message::Text(text.into())).await.is_err() {

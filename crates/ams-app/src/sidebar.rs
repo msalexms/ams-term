@@ -4395,6 +4395,7 @@ fn render_agent_activity(ui: &mut Ui, state: &mut SidebarState, manager: &Arc<Se
     let needle = state.agent_filter.trim().to_lowercase();
     let shown: Vec<&ams_core::AgentEvent> = events
         .iter()
+        .map(|ev| &**ev)
         .rev()
         .filter(|ev| !state.agent_issues_only || !ev.allowed || ev.failed)
         .filter(|ev| {

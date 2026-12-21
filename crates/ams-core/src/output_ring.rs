@@ -101,12 +101,7 @@ impl OutputRing {
         let take = avail.min(max_bytes);
         let truncated = avail > take;
 
-        let mut raw = Vec::with_capacity(take);
-        for i in start_idx..(start_idx + take) {
-            if let Some(&b) = self.buf.get(i) {
-                raw.push(b);
-            }
-        }
+        let mut raw: Vec<u8> = self.buf.range(start_idx..start_idx + take).copied().collect();
 
         // Avoid splitting a multi-byte UTF-8 sequence at the end when truncated
         let mut actual_take = raw.len();

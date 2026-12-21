@@ -1237,8 +1237,17 @@ impl Drop for SettingsWriter {
     }
 }
 
+/// Where settings and sessions live. `AMS_CONFIG_DIR` points a second instance (benchmarks,
+/// live tests) at its own folder, so it never touches the user's.
 pub fn config_dir() -> Option<PathBuf> {
+    if let Some(dir) = config_dir_override() {
+        return Some(dir);
+    }
     ProjectDirs::from("com", "amstech", "ams-term").map(|d| d.config_dir().to_path_buf())
+}
+
+pub(crate) fn config_dir_override() -> Option<PathBuf> {
+    std::env::var_os("AMS_CONFIG_DIR").filter(|d| !d.is_empty()).map(PathBuf::from)
 }
 
 /// Returns a unique sibling path in the same directory as `path`, so a later `rename` stays

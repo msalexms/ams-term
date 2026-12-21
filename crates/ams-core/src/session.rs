@@ -15,7 +15,7 @@ use crate::output_ring::{OutputRing, OutputSlice};
 use crate::sftp::SftpClient;
 use crate::snippets::{SavedSnippet, SnippetStore};
 use crate::storage::{AppSettings, AuthMethod, SavedProtocol, SavedSession, SessionStore};
-use crate::terminal::{ScreenSnapshot, TerminalState, WakeupHook};
+use crate::terminal::{ScreenSnapshot, TerminalState, Wake, WakeupHook};
 use crate::tunnel::TunnelController;
 
 pub type SessionId = String;
@@ -907,8 +907,9 @@ pub struct SessionManager {
     settings_writer: crate::storage::SettingsWriter,
     spawner: RwLock<Option<Arc<dyn SessionSpawner>>>,
     permission_mode: RwLock<AgentPermissionMode>,
-    agent_events: RwLock<VecDeque<AgentEvent>>,
-    event_tx: broadcast::Sender<AgentEvent>,
+    /// Shared, not copied: the Agent panel reads the list every frame and a call can hold 128 KB.
+    agent_events: RwLock<VecDeque<Arc<AgentEvent>>>,
+    event_tx: broadcast::Sender<Arc<AgentEvent>>,
     ui_wakeup: RwLock<Option<WakeupHook>>,
     active_session_id: RwLock<Option<SessionId>>,
     #[cfg(test)]
@@ -965,7 +966,7 @@ impl SessionManager {
 
     pub fn wakeup_ui(&self) {
         if let Some(hook) = self.ui_wakeup.read().as_ref() {
-            hook();
+            hook(Wake::State);
         }
     }
 
@@ -1125,7 +1126,7 @@ impl SessionManager {
         session_id: Option<String>,
         summary: impl Into<String>,
         allowed: bool,
-    ) -> AgentEvent {
+    ) -> Arc<AgentEvent> {
         self.record_agent_call(source, tool, session_id, summary, allowed, AgentCallDetail::default())
     }
 
@@ -1138,8 +1139,8 @@ impl SessionManager {
         summary: impl Into<String>,
         allowed: bool,
         detail: AgentCallDetail,
-    ) -> AgentEvent {
-        let ev = AgentEvent {
+    ) -> Arc<AgentEvent> {
+        let ev = Arc::new(AgentEvent {
             id: Uuid::new_v4().simple().to_string()[..10].to_string(),
             timestamp: Utc::now(),
             source: source.into(),
@@ -1151,7 +1152,7 @@ impl SessionManager {
             request: detail.request.map(cut_detail),
             response: detail.response.map(cut_detail),
             duration_ms: detail.duration_ms,
-        };
+        });
         if let Some(ref sid) = session_id
             && let Some(sess) = self.get_session(sid)
         {
@@ -1169,7 +1170,7 @@ impl SessionManager {
         ev
     }
 
-    pub fn recent_agent_events(&self) -> Vec<AgentEvent> {
+    pub fn recent_agent_events(&self) -> Vec<Arc<AgentEvent>> {
         self.agent_events.read().iter().cloned().collect()
     }
 
@@ -1178,7 +1179,7 @@ impl SessionManager {
         self.wakeup_ui();
     }
 
-    pub fn subscribe_events(&self) -> broadcast::Receiver<AgentEvent> {
+    pub fn subscribe_events(&self) -> broadcast::Receiver<Arc<AgentEvent>> {
         self.event_tx.subscribe()
     }
 

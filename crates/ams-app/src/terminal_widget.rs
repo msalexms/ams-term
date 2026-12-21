@@ -56,11 +56,14 @@ struct TermRender {
 
 #[derive(Default)]
 pub struct TerminalViewState {
-    cached_rows: Vec<(u64, Arc<Galley>)>,
+    /// Text rows on screen last frame, by content: scrolling only lays out the new ones.
+    cached_rows: HashMap<u64, Arc<Galley>>,
     output: highlight::OutputCache,
     /// Reusable per-frame cell snapshot (rows × cols), so we avoid reallocating each frame.
     snapshot: Vec<CellSnap>,
     cached_font_size: f32,
+    /// Pixels per point and how full the font texture was.
+    cached_fonts: (f32, f32),
     cached_theme: Option<ThemeName>,
     cached_cols: usize,
     last_resize_dims: (u16, u16),
@@ -74,6 +77,9 @@ pub struct TerminalViewState {
     cursor_pos: Option<Pos2>,
     cursor_target: Pos2,
     last_cursor_move: Option<Instant>,
+    /// The cursor only glides and pulses after a key press: following a program's output would
+    /// keep the whole window painting at full speed.
+    typed_at: Option<Instant>,
     last_cursor_anim: Option<Instant>,
     /// Keyboard selection in progress (Shift/Ctrl+Shift+arrows): fixed end and moving end.
     kb_sel: Option<(Point, Point)>,
@@ -914,18 +920,20 @@ pub fn render_terminal_pane(
         cursor_zw,
     } = render;
 
-    // Row cache: invalidate on font/theme/column change, then resize to `rows`.
+    // Row cache: invalidate on font/theme/column change, and when the glyphs' place in the font
+    // texture may have moved (display scale, or egui starting a full texture again).
+    let fonts_now = (ui.ctx().pixels_per_point(), ui.fonts(|f| f.font_atlas_fill_ratio()));
+    let fonts_moved = view_state.cached_fonts.0 != fonts_now.0 || fonts_now.1 < view_state.cached_fonts.1;
+    view_state.cached_fonts = fonts_now;
     if (view_state.cached_font_size - opts.font_size).abs() > f32::EPSILON
         || view_state.cached_theme != Some(theme.kind)
         || view_state.cached_cols != cols
+        || fonts_moved
     {
         view_state.cached_rows.clear();
         view_state.cached_font_size = opts.font_size;
         view_state.cached_theme = Some(theme.kind);
         view_state.cached_cols = cols;
-    }
-    if view_state.cached_rows.len() != rows {
-        view_state.cached_rows.resize_with(rows, || (0, empty_galley(ui)));
     }
 
     // ── Row hashing, glyph layout and painting (no PTY lock held). ──
@@ -936,24 +944,21 @@ pub fn render_terminal_pane(
     } else {
         view_state.output = Default::default();
     }
+    let mut rows_now: HashMap<u64, Arc<Galley>> = HashMap::with_capacity(rows);
     for vis_row in 0..rows {
-        let slice = &mut view_state.snapshot[vis_row * cols..(vis_row + 1) * cols];
+        let slice = &view_state.snapshot[vis_row * cols..(vis_row + 1) * cols];
 
-        let mut hash: u64 = 14695981039346656037;
+        let mut hash: u64 = 0;
+        let mut mix = |v: u64| hash = (hash.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
         let mut has_non_space = false;
         let mut has_decor = false;
         for cell in slice.iter() {
-            hash ^= cell.ch as u64;
-            hash = hash.wrapping_mul(1099511628211);
+            // Character, colour and flags fit in one word without overlapping.
+            let rgb = u64::from(cell.fg.r()) << 16 | u64::from(cell.fg.g()) << 8 | u64::from(cell.fg.b());
+            mix(u64::from(u32::from(cell.ch)) | rgb << 21 | u64::from(cell.flags.bits()) << 45);
             for &zw in &cell.zw {
-                hash ^= zw as u64;
-                hash = hash.wrapping_mul(1099511628211);
+                mix(u64::from(u32::from(zw)) | 1 << 63);
             }
-            hash ^= ((cell.fg.r() as u64) << 24)
-                | ((cell.fg.g() as u64) << 16)
-                | ((cell.fg.b() as u64) << 8)
-                | (cell.flags.bits() as u64);
-            hash = hash.wrapping_mul(1099511628211);
             if cell.ch != ' ' || !cell.zw.is_empty() {
                 has_non_space = true;
             }
@@ -981,8 +986,8 @@ pub fn render_terminal_pane(
         }
 
         if has_non_space || has_decor {
-            let cache_slot = &mut view_state.cached_rows[vis_row];
-            if cache_slot.0 != hash {
+            let known = rows_now.get(&hash).cloned().or_else(|| view_state.cached_rows.remove(&hash));
+            let galley = known.or_else(|| tinted_row(ui, slice, &font_id)).unwrap_or_else(|| {
                 let mut job = LayoutJob::default();
                 job.wrap.max_width = f32::INFINITY;
 
@@ -1042,18 +1047,18 @@ pub fn render_terminal_pane(
                     }
                 }
 
-                let galley = ui.fonts_mut(|f| f.layout_job(job));
-                cache_slot.0 = hash;
-                cache_slot.1 = galley;
-            }
+                ui.fonts_mut(|f| f.layout_job(job))
+            });
+            rows_now.insert(hash, galley.clone());
 
             painter.galley(
                 Pos2::new(inner.min.x, y),
-                cache_slot.1.clone(),
+                galley,
                 Color32::TRANSPARENT,
             );
         }
     }
+    view_state.cached_rows = rows_now;
 
     // Cursor.
     let cur_row = cursor_point.line.0 + display_offset as i32;
@@ -1063,13 +1068,18 @@ pub fn render_terminal_pane(
         let cy = inner.min.y + cur_row as f32 * cell_h;
         let now = Instant::now();
         let target = Pos2::new(cx, cy);
+        let typing = view_state.typed_at.is_some_and(|t| now.duration_since(t) < Duration::from_millis(500));
         if view_state.cursor_target != target {
             view_state.cursor_target = target;
-            view_state.last_cursor_move = Some(now);
+            if typing {
+                view_state.last_cursor_move = Some(now);
+            }
         }
         // Glide toward the target (snap for big jumps like clear-screen or a new prompt).
         let mut pos = target;
-        if opts.cursor_smooth {
+        if !typing {
+            view_state.cursor_pos = Some(target);
+        } else if opts.cursor_smooth {
             let prev = view_state.cursor_pos.unwrap_or(target);
             let dt = view_state
                 .last_cursor_anim
@@ -1097,7 +1107,7 @@ pub fn render_terminal_pane(
             let since = view_state
                 .last_cursor_move
                 .map(|t| now.duration_since(t).as_secs_f32())
-                .unwrap_or(0.0);
+                .unwrap_or(f32::INFINITY);
             if (0.6..6.0).contains(&since) {
                 let phase = ((since - 0.6) / 1.1).fract();
                 let wave = 0.5 + 0.5 * (phase * std::f32::consts::TAU).cos();
@@ -1475,8 +1485,11 @@ pub fn render_terminal_pane(
             process_terminal_events(session, term_mode, rows, mods, &events, &mut result);
         }
 
-        if !result.bytes_to_send.is_empty() && display_offset > 0 {
-            session.terminal.scroll_display(Scroll::Bottom);
+        if !result.bytes_to_send.is_empty() {
+            view_state.typed_at = Some(Instant::now());
+            if display_offset > 0 {
+                session.terminal.scroll_display(Scroll::Bottom);
+            }
         }
     }
 
@@ -1930,8 +1943,40 @@ fn map_char_range_to_columns(cells: &[(bool, usize)], s: usize, e: usize) -> Opt
     col_start.map(|cs| (cs, col_end))
 }
 
-fn empty_galley(ui: &egui::Ui) -> Arc<Galley> {
-    ui.fonts_mut(|f| f.layout_no_wrap(String::new(), FontId::monospace(14.0), Color32::TRANSPARENT))
+/// Lays out a row as one run of text and colours its glyphs afterwards. epaint prepares the
+/// font's shaping rules again for every coloured section, which was most of the cost of a busy
+/// terminal. `None` for rows with italics or lines, which need their own sections.
+fn tinted_row(ui: &egui::Ui, cells: &[CellSnap], font_id: &FontId) -> Option<Arc<Galley>> {
+    if cells.iter().any(|c| c.flags.intersects(Flags::ITALIC | Flags::ALL_UNDERLINES | Flags::STRIKEOUT)) {
+        return None;
+    }
+    let len = cells.iter().rposition(|c| c.ch != ' ' || !c.zw.is_empty())? + 1;
+    let mut text = String::with_capacity(len + 8);
+    for cell in &cells[..len] {
+        text.push(cell.ch);
+        text.extend(&cell.zw);
+    }
+    let chars = text.chars().count();
+    let job = LayoutJob::simple(text, font_id.clone(), Color32::WHITE, f32::INFINITY);
+    let mut galley = Arc::unwrap_or_clone(ui.fonts_mut(|f| f.layout_job(job)));
+    let [placed] = galley.rows.as_mut_slice() else { return None };
+    let row = Arc::make_mut(&mut placed.row);
+    // One glyph per character, each owning the vertices up to the next one's.
+    if row.glyphs.len() != chars {
+        return None;
+    }
+    let end = row.visuals.glyph_vertex_range.end;
+    let mut glyphs = row.glyphs.iter().map(|g| g.first_vertex as usize).chain([end]).peekable();
+    for cell in &cells[..len] {
+        let color = if cell.flags.contains(Flags::BOLD) { brighten(cell.fg) } else { cell.fg };
+        for _ in 0..1 + cell.zw.len() {
+            let (Some(from), Some(&to)) = (glyphs.next(), glyphs.peek()) else { return None };
+            for v in row.visuals.mesh.vertices.get_mut(from..to)? {
+                v.color = color;
+            }
+        }
+    }
+    Some(Arc::new(galley))
 }
 
 fn brighten(c: Color32) -> Color32 {
@@ -2731,6 +2776,80 @@ mod tests {
         });
         output.textures_delta.clear();
         out_res.expect("terminal frame produced result")
+    }
+
+    /// Dev benchmark: cost of one terminal frame in the cases that matter.
+    /// `cargo test --release -p ams-app frame_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn frame_cost() {
+        let theme = AppTheme::mono_ice();
+        let log = |i: usize| format!("2026-01-01 12:00:00 INFO request id={i} status=200 path=/api/v1/items/{i} took=12.5ms user=\"ana\"\r\n");
+        let code: String = std::iter::once("PS C:/w> cat main.rs\r\n".to_string())
+            .chain((0..40).map(|i| format!("    let value_{i}: Option<&str> = map.get(\"key {i}\").copied(); // note {i}\r\n")))
+            .chain(std::iter::once("PS C:/w> ".to_string()))
+            .collect();
+        let run = |label: &str, setup: &str, step: &dyn Fn(usize) -> String| {
+            let ctx = egui::Context::default();
+            let mut atlas = PixelIconAtlas::default();
+            let session = test_session();
+            session.terminal.resize(200, 50);
+            let mut view = TerminalViewState::default();
+            session.feed_output(setup.as_bytes());
+            let mut ms = Vec::new();
+            for i in 0..230 {
+                session.feed_output(step(i).as_bytes());
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1700.0, 900.0))),
+                    time: Some(i as f64 / 60.0),
+                    ..Default::default()
+                };
+                let t = Instant::now();
+                run_term_frame(&ctx, &mut atlas, &session, &mut view, &theme, raw, None, false);
+                ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            let mut v = ms.split_off(30);
+            v.sort_by(f64::total_cmp);
+            eprintln!("{label:<34} p50 {:.3} ms  p95 {:.3} ms", v[v.len() / 2], v[v.len() * 95 / 100]);
+        };
+        let screen: String = (0..60).map(log).collect();
+        run("idle repaint", &screen, &|_| String::new());
+        run("log, one new line per frame", &screen, &|i| log(i + 100));
+        run("log flood, a new screen per frame", &screen, &|i| (0..60).map(|k| log(i * 60 + k)).collect());
+        run("typing under a cat'ed source file", &code, &|i| if i % 40 == 39 { "\u{8} \u{8}".repeat(39) } else { "x".into() });
+    }
+
+    #[test]
+    fn a_row_laid_out_in_one_run_looks_like_one_laid_out_per_color() {
+        let theme = AppTheme::moba_graphite();
+        let font = FontId::monospace(14.0);
+        let ctx = egui::Context::default();
+        // Accents as combining marks, a wide character with its spacer, and gaps between colours.
+        let mut cells: Vec<CellSnap> = "ab => e\u{301} != 日 x_y 12".chars().fold(Vec::new(), |mut v, ch| {
+            if ch == '\u{301}' {
+                v.last_mut().unwrap().zw.push(ch);
+            } else {
+                let i = v.len();
+                v.push(CellSnap { ch, fg: theme.ansi[i / 3 % 6 + 1], plain: false, bg: None, flags: Flags::empty(), zw: Vec::new() });
+            }
+            v
+        });
+        cells[4].flags = Flags::BOLD;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let one = tinted_row(ui, &cells, &font).expect("plain row");
+            let mut job = LayoutJob::default();
+            job.wrap.max_width = f32::INFINITY;
+            for c in &cells {
+                let color = if c.flags.contains(Flags::BOLD) { brighten(c.fg) } else { c.fg };
+                let text: String = std::iter::once(c.ch).chain(c.zw.iter().copied()).collect();
+                job.append(&text, 0.0, TextFormat { font_id: font.clone(), color, ..Default::default() });
+            }
+            let many = ui.fonts_mut(|f| f.layout_job(job));
+            assert_eq!(one.rows[0].visuals.mesh.vertices, many.rows[0].visuals.mesh.vertices);
+            cells[0].flags = Flags::ITALIC;
+            assert!(tinted_row(ui, &cells, &font).is_none());
+        });
+        out.textures_delta.clear();
     }
 
     #[test]

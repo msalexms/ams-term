@@ -183,6 +183,26 @@ fn list_wsl_distros(wsl: &Path) -> Vec<String> {
 
 /// Detects shells available on the local Windows machine.
 pub fn detect_local_shells() -> Vec<DetectedShell> {
+    let mut shells = detect_windows_shells();
+    if let Some(wsl_path) = find_wsl_path() {
+        for name in list_wsl_distros(&wsl_path) {
+            let shell_type = ShellType::Wsl(name.clone());
+            let label = shell_type.display_name();
+            shells.push(DetectedShell {
+                id: format!("wsl:{name}"),
+                label,
+                shell_type,
+                command: "wsl.exe".to_string(),
+                args: vec!["-d".to_string(), name],
+            });
+        }
+    }
+    shells
+}
+
+/// The shells found by looking at paths alone. Listing WSL distros runs `wsl.exe`, which takes
+/// half a second and much longer when its service is asleep.
+pub fn detect_windows_shells() -> Vec<DetectedShell> {
     let mut shells = Vec::new();
 
     if find_in_path("pwsh.exe").is_some() {
@@ -227,20 +247,6 @@ pub fn detect_local_shells() -> Vec<DetectedShell> {
             command: bash_path.to_string_lossy().into_owned(),
             args: vec!["--login".to_string(), "-i".to_string()],
         });
-    }
-
-    if let Some(wsl_path) = find_wsl_path() {
-        for name in list_wsl_distros(&wsl_path) {
-            let shell_type = ShellType::Wsl(name.clone());
-            let label = shell_type.display_name();
-            shells.push(DetectedShell {
-                id: format!("wsl:{name}"),
-                label,
-                shell_type,
-                command: "wsl.exe".to_string(),
-                args: vec!["-d".to_string(), name],
-            });
-        }
     }
 
     shells

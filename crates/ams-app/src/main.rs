@@ -163,6 +163,8 @@ fn main() -> eframe::Result<()> {
 
     let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
+            // Network and pipes, not computing: a worker per core only adds idle threads.
+            .worker_threads(std::thread::available_parallelism().map_or(4, |n| n.get().min(4)))
             .enable_all()
             .thread_name("ams-term-rt")
             .build()
@@ -243,6 +245,18 @@ fn main() -> eframe::Result<()> {
 fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup};
     let mut config = WgpuConfiguration::default();
+    if let WgpuSetup::CreateNew(create) = &mut config.wgpu_setup {
+        // wgpu's defaults are sized for games: GPU memory in blocks of hundreds of MB, and a
+        // table of a million bindings (61 MB on DirectX 12). A terminal needs a few MB of
+        // glyphs and triangles, and a couple of bindings per texture.
+        let base = create.device_descriptor.clone();
+        create.device_descriptor = Arc::new(move |adapter| {
+            let mut desc = base(adapter);
+            desc.memory_hints = eframe::wgpu::MemoryHints::MemoryUsage;
+            desc.required_limits.max_non_sampler_bindings = 16_384;
+            desc
+        });
+    }
     if cfg!(windows)
         && std::env::var_os("WGPU_BACKEND").is_none()
         && let WgpuSetup::CreateNew(create) = &mut config.wgpu_setup

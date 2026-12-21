@@ -12,7 +12,18 @@ use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
 pub type PtyWriteHook = Arc<dyn Fn(&[u8]) + Send + Sync>;
-pub type WakeupHook = Arc<dyn Fn() + Send + Sync>;
+pub type WakeupHook = Arc<dyn Fn(Wake) + Send + Sync>;
+
+/// Why the UI should repaint, so it can tell how soon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wake {
+    /// App state changed.
+    State,
+    /// A terminal on screen printed something.
+    Output,
+    /// A terminal nobody is looking at printed something: only its tab's activity mark changes.
+    HiddenOutput,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CursorSnapshot {
@@ -50,6 +61,7 @@ pub struct TermEventProxy {
     dirty_gen: Arc<AtomicU64>,
     wakeup: Arc<RwLock<Option<WakeupHook>>>,
     wakeup_pending: Arc<AtomicBool>,
+    hidden: Arc<AtomicBool>,
 }
 
 impl TermEventProxy {
@@ -58,7 +70,7 @@ impl TermEventProxy {
         if !self.wakeup_pending.swap(true, Ordering::AcqRel)
             && let Some(cb) = self.wakeup.read().as_ref()
         {
-            cb();
+            cb(if self.hidden.load(Ordering::Relaxed) { Wake::HiddenOutput } else { Wake::Output });
         }
     }
 }
@@ -117,6 +129,7 @@ impl TerminalState {
             dirty_gen,
             wakeup,
             wakeup_pending,
+            hidden: Arc::new(AtomicBool::new(false)),
         };
 
         let mut cfg = Config::default();
@@ -145,6 +158,11 @@ impl TerminalState {
 
     pub fn clear_wakeup_pending(&self) {
         self.proxy.wakeup_pending.store(false, Ordering::Release);
+    }
+
+    /// Whether the terminal is off screen (another tab, a minimized window).
+    pub fn set_hidden(&self, hidden: bool) {
+        self.proxy.hidden.store(hidden, Ordering::Relaxed);
     }
 
     pub fn dirty_generation(&self) -> u64 {
@@ -394,7 +412,15 @@ struct Osc7Scanner {
 
 impl Osc7Scanner {
     fn feed(&mut self, bytes: &[u8], out_cwd: &Arc<RwLock<Option<String>>>) {
-        for &b in bytes {
+        let mut rest = bytes;
+        loop {
+            // Plain output, nearly all of it: jump to the next escape.
+            if matches!(self.state, Osc7State::Idle) {
+                let Some(esc) = rest.iter().position(|&b| b == 0x1B) else { return };
+                rest = &rest[esc..];
+            }
+            let Some((&b, tail)) = rest.split_first() else { return };
+            rest = tail;
             let state = std::mem::take(&mut self.state);
             self.state = match state {
                 Osc7State::Idle => {

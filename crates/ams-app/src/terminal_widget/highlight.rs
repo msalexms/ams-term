@@ -1,4 +1,5 @@
 //! Color rendered output without changing the terminal grid, copied text or recordings.
+use std::collections::HashMap;
 use std::sync::LazyLock;
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
@@ -16,6 +17,9 @@ pub(super) struct OutputCache {
     colors: Vec<Color32>,
     parser: Option<SyntectCache>,
     last_file: Option<String>,
+    /// Colours of the rows on screen last time, by content, so scrolling only colours new ones.
+    row_colors: HashMap<u64, Box<[Color32]>>,
+    old_row_colors: HashMap<u64, Box<[Color32]>>,
 }
 
 // Use only the echoed command. Never capture input or open paths printed by the shell.
@@ -94,6 +98,8 @@ impl OutputCache {
             return;
         }
         if self.rules != settings.editor_rules { self.rules.clone_from(&settings.editor_rules); }
+        self.old_row_colors = std::mem::take(&mut self.row_colors);
+        if self.key.is_none_or(|k| k.4 != theme.kind) { self.old_row_colors.clear(); }
         let mut file = None;
         let mut need_history = true;
         let mut start = 0;
@@ -129,6 +135,23 @@ impl OutputCache {
         self.key = Some(key);
     }
 
+    fn color_row_cached(&mut self, row: &mut [CellSnap], theme: &AppTheme) {
+        let key = row.iter().fold(0u64, |h, c| {
+            (h.rotate_left(5) ^ (u64::from(u32::from(c.ch)) << 1 | u64::from(c.plain))).wrapping_mul(0x517c_c1b7_2722_0a95)
+        });
+        if !self.row_colors.contains_key(&key) && let Some(old) = self.old_row_colors.remove(&key) {
+            self.row_colors.insert(key, old);
+        }
+        if let Some(colors) = self.row_colors.get(&key) {
+            for (cell, &color) in row.iter_mut().zip(colors) {
+                if cell.plain { cell.fg = color; }
+            }
+            return;
+        }
+        color_row(row, theme);
+        self.row_colors.insert(key, row.iter().map(|c| c.fg).collect());
+    }
+
     fn paint_block(&mut self, cells: &mut [CellSnap], cols: usize, file: Option<&str>, settings: &AppSettings, theme: &AppTheme) {
         if cells.is_empty() { return; }
         let mut text = String::new();
@@ -150,7 +173,7 @@ impl OutputCache {
         let lang = syntax::detect(name, &rule.syntax, &text);
         if lang.id == "log" || (file.is_none() && matches!(lang.id, "generic" | "json"))
             || (lang.id == "plain" && rule.syntax == "auto") {
-            for row in cells.chunks_mut(cols) { color_row(row, theme); }
+            for row in cells.chunks_mut(cols) { self.color_row_cached(row, theme); }
             return;
         }
         if lang.id == "plain" { return; }
@@ -171,11 +194,11 @@ static LOG: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!(
 )).unwrap());
 
 static TOKENS: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!(
-    r#"(?P<quoted>"(?:[^"\\]|\\.)*")"#,
-    r"|(?P<time>\b(?:\d{4}-\d\d-\d\d[T ])?\d\d:\d\d:\d\d(?:[.,]\d+)?Z?)",
-    r"|(?P<field>\b[\w.-]+=)",
-    r"|(?i:\b(?:(?P<error>error|fatal|critical|panic|failed)|(?P<warn>warn(?:ing)?)|(?P<ok>success|info|notice)|(?P<debug>trace|debug)|(?P<literal>true|false|null))\b)",
-    r"|(?P<number>-?\b[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\b)",
+    r#""(?:[^"\\]|\\.)*""#,
+    r"|\b(?:\d{4}-\d\d-\d\d[T ])?\d\d:\d\d:\d\d(?:[.,]\d+)?Z?",
+    r"|\b[\w.-]+=",
+    r"|(?i:\b(?:error|fatal|critical|panic|failed|warn(?:ing)?|success|info|notice|trace|debug|true|false|null)\b)",
+    r"|-?\b[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\b",
 )).unwrap());
 
 pub(super) fn color_row(cells: &mut [CellSnap], theme: &AppTheme) {
@@ -191,15 +214,20 @@ pub(super) fn color_row(cells: &mut [CellSnap], theme: &AppTheme) {
     if !json && !LOG.is_match(line) { return; }
 
     let mut columns = text.char_indices().zip(cells).peekable();
-    for caps in TOKENS.captures_iter(&text) {
-        let token = caps.get(0).unwrap();
-        let color = if caps.name("quoted").is_some() {
+    // The token's shape tells its kind: capture groups would cost several times the search.
+    for token in TOKENS.find_iter(&text) {
+        let word = token.as_str();
+        let is_word = |list: &[&str]| list.iter().any(|w| word.eq_ignore_ascii_case(w));
+        let color = if word.starts_with('"') {
             if text[token.end()..].trim_start().starts_with(':') { theme.ansi[6] } else { theme.ansi[2] }
-        } else if caps.name("time").is_some() || caps.name("debug").is_some() { theme.ansi[4] }
-        else if caps.name("error").is_some() { theme.ansi[1] }
-        else if caps.name("warn").is_some() || caps.name("number").is_some() { theme.ansi[3] }
-        else if caps.name("ok").is_some() { theme.ansi[2] }
-        else if caps.name("field").is_some() { theme.ansi[6] }
+        } else if word.ends_with('=') { theme.ansi[6] }
+        else if word.starts_with(|c: char| c == '-' || c.is_numeric()) {
+            if word.contains(':') { theme.ansi[4] } else { theme.ansi[3] }
+        }
+        else if is_word(&["trace", "debug"]) { theme.ansi[4] }
+        else if is_word(&["error", "fatal", "critical", "panic", "failed"]) { theme.ansi[1] }
+        else if is_word(&["warn", "warning"]) { theme.ansi[3] }
+        else if is_word(&["success", "info", "notice"]) { theme.ansi[2] }
         else { theme.ansi[5] };
         while let Some(((byte, _), cell)) = columns.next_if(|((byte, _), _)| *byte < token.end()) {
             if byte >= token.start() && cell.plain { cell.fg = color; }
