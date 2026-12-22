@@ -28,11 +28,12 @@ impl GuideState {
 
 /// Highlights of the current version, shown once after an update.
 pub const WHATS_NEW: &[(&str, &str)] = &[
-    ("New look", "The tab bar is now the window's title bar, with its own minimize, maximize and close buttons. New 3D icon. The home button sits where the logo was."),
-    ("WSL files", "A WSL tab shows its distro's files in the Files panel (F8): browse, open, edit, upload and download, with no SSH server needed."),
-    ("Your settings are kept", "Appearance, backdrop, sessions, snippets and open tabs survive updates. Tabs are saved as you go, and a settings file from another version keeps everything it can."),
-    ("Editor", "F6 hides and shows the editor without losing your place in the file. A followed log no longer takes the keyboard from the terminal you are typing in."),
-    ("Fixes", "Git Bash opens Git's bash. Splitting an SSH or WSL terminal opens another one on the same host or distro. Double-clicking a saved session connects once. Ctrl+K lists tabs by their real name."),
+    ("More files open in the editor", "PDFs, video, audio, more image formats and binaries (as a hex view), local or on a server. Markdown opens rendered; Ctrl+Shift+V switches to the text. The status bar changes the text encoding."),
+    ("Terminals", "Right-click a local shell to open it as administrator. Commands have some space around them (Settings → Terminal), and selected text on the line you are typing can be erased with Backspace."),
+    ("Files on every local terminal", "PowerShell, Command Prompt and Git Bash tabs have a Files panel too, and each kind of file has its own icon. Ctrl+click a bookmark takes the terminal to that folder."),
+    ("Back where you left off", "Tabs reopen in the folder they were in, with their open files. Session folders fold, and sessions can be dragged between them."),
+    ("AI agents", "Agents can run commands apart from your terminal, follow logs and sync folders. The AI Hub shows each request and its answer, and you choose which tools they get."),
+    ("Lighter", "Less than half the memory and CPU of the previous version, and smoother with busy terminals."),
 ];
 
 struct Page {

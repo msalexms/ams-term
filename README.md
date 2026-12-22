@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/workspace.png" alt="ams-term workspace: four SSH terminals tiled in rows and columns next to two editors, one following a live log" width="960">
+  <img src="docs/screenshots/workspace.png" alt="ams-term workspace: four SSH terminals tiled in rows and columns, one following a live log, next to a rendered Markdown file" width="960">
 </p>
 
 ams-term is a lightweight alternative to MobaXterm. It is GPU-rendered with `egui`/`wgpu`, starts instantly and uses no CPU while idle. It includes a built-in **MCP (Model Context Protocol)** server, so agents such as **Claude Code**, **OpenCode** and **Cursor** can open sessions, run commands, read the screen and move files, while you watch and set what they are allowed to do.
@@ -42,8 +42,17 @@ Syntax highlighting, two editors side by side, and saving straight back to the s
 
 <img src="docs/screenshots/editor.png" alt="Python file from the server open in the editor next to the terminal" width="900">
 
+### Markdown, PDFs, media and binaries
+Files open in the same tabs whatever they are, local or on a server. Markdown is rendered as
+you open it, and stays fast with documents of several megabytes; PDFs, images, video and audio
+have their own viewers, and anything else opens as a hex view.
+
+<img src="docs/screenshots/markdown.png" alt="A README from the server rendered with a table, a note, a task list and highlighted code" width="900">
+
+<img src="docs/screenshots/pdf.png" alt="A PDF from the server open next to the terminal, with zoom and fit to width" width="900">
+
 ### Log tailing in the editor
-Open a log and turn on **Live**: the file follows as the server writes to it, with levels and
+Open a log and turn on **Live** (**⋯ → Follow live changes**): the file follows as the server writes to it, with levels and
 timestamps highlighted. Filter it down to errors and warnings in a new read-only tab that keeps
 the original line numbers, jump to the next `ERROR` / `WARN`, or go to a time.
 
@@ -54,11 +63,11 @@ the original line numbers, jump to the next `ERROR` / `WARN`, or go to a time.
 ### Built for AI agents
 ams-term runs an **MCP server**, so Claude Code, Cursor, OpenCode and other agents can list your
 sessions, run commands, read the screen and read or write remote files. The **AI Hub** shows
-every call as it happens, and you choose in the settings which tools agents get and whether
+every call as it happens, with its request and its answer, and the jobs still running. You choose in the settings which tools agents get and whether
 they have full access, read only access or none. What they run shows in a terminal, and
 **Take control** lets you type in it too.
 
-<img src="docs/screenshots/ai-hub.png" alt="AI Hub listing recent agent calls (run_command, read_screen, sftp_list, sftp_read) beside the terminals they ran in" width="900">
+<img src="docs/screenshots/ai-hub.png" alt="AI Hub listing recent agent calls (run_command, exec_command, sync_directory, follow_log) and a running job, beside the terminals" width="900">
 
 ---
 
@@ -97,6 +106,7 @@ they have full access, read only access or none. What they run shows in a termin
   - The local display defaults to `:0` (127.0.0.1:6000). For a different display, set `DISPLAY` before starting ams-term, e.g. `localhost:1.0`. For cookie authentication, use `XAUTHORITY` or `%USERPROFILE%\.Xauthority`. Keep the X server inaccessible from the network.
 - Sessions can be organized with folders, colour labels, pins and fuzzy search. Click a folder to fold it down to its name (it stays folded after a restart); its **+** adds a new session to that folder. Drag a session onto another folder to move it there. Dropped connections reconnect automatically, and daily backups are made.
 - **Remote file browser** over the same connection:
+  - an icon for each kind of file: code, scripts, configuration, logs, documents, media, archives, keys…;
   - drag the divider down to 190 logical pixels; the toolbar wraps and the file list prioritizes names;
   - multi-select, drag and drop, cut/copy/paste;
   - whole-folder upload and download;
@@ -184,6 +194,7 @@ All of them can be rebound in **Settings → Shortcuts**.
 | `Ctrl+Shift+B` / `S` / `U` / `A` | Sessions / Snippets / Tunnels / AI Hub panel |
 | `Ctrl+F` | Find in terminal |
 | `Ctrl+O` | Open a local file in the editor |
+| `Ctrl+Shift+V` | Markdown: switch between the rendered view and the text (fixed) |
 | `Ctrl+,` | Settings |
 
 ---
