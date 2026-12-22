@@ -1286,7 +1286,7 @@ impl AmsTermApp {
     /// What to reopen for a live session, if it can be reopened at all.
     fn workspace_entry_for(&self, sid: &SessionId) -> Option<ams_core::WorkspaceEntry> {
         use ams_core::WorkspaceEntry;
-        let sess = self.manager.get_session(sid)?;
+        let sess = self.manager.get_session(sid).filter(|s| s.agent_view().is_none())?;
         let cwd = self.term_cwds.get(sid).cloned();
         Some(match &sess.kind {
             ams_core::SessionKind::Local { shell, .. } => WorkspaceEntry::Local { shell: shell.hint(), cwd },
@@ -1360,7 +1360,7 @@ impl AmsTermApp {
         }
         f.path == path
             && self.manager.get_session(&sid.to_string()).is_some_and(
-                |s| matches!(&s.kind, ams_core::SessionKind::Ssh { saved_id: Some(id), .. } if *id == f.saved_id),
+                |s| s.agent_view().is_none() && matches!(&s.kind, ams_core::SessionKind::Ssh { saved_id: Some(id), .. } if *id == f.saved_id),
             )
     }
 
@@ -4041,7 +4041,7 @@ impl AmsTermApp {
             if let Some(sess) = self.manager.get_session(&sid) {
                 let bytes = payload.as_bytes().to_vec();
                 self.runtime.spawn(async move {
-                    let _ = sess.send_bytes(&bytes).await;
+                    let _ = sess.send_user_bytes(&bytes).await;
                 });
             }
         }
@@ -4175,7 +4175,7 @@ impl AmsTermApp {
                     // Already connected? Go straight to that terminal instead of dialling again.
                     let open = self.manager.session_ids().into_iter().find(|sid| {
                         self.manager.get_session(sid).is_some_and(|h| {
-                            matches!(&h.kind, ams_core::SessionKind::Ssh { saved_id: Some(id), .. } if *id == saved_id)
+                            h.agent_view().is_none() && matches!(&h.kind, ams_core::SessionKind::Ssh { saved_id: Some(id), .. } if *id == saved_id)
                                 && !matches!(
                                     h.status(),
                                     ams_core::SessionStatus::Exited(_) | ams_core::SessionStatus::Error(_)
@@ -4274,6 +4274,10 @@ impl AmsTermApp {
                         }
                     });
                 }
+                AppAction::RemoveSessionFolder(folder) => match self.manager.rename_session_folder(&folder, "") {
+                    Ok(_) => self.set_toast(format!("Folder {folder} removed")),
+                    Err(e) => self.set_error_toast(e.to_string()),
+                },
                 AppAction::NewSessionInFolder(folder) => {
                     self.sidebar.sftp.has_focus = false;
                     let mut editor = SessionEditorState::new_ssh();
@@ -4586,7 +4590,7 @@ impl AmsTermApp {
                     self.trigger_sftp_list(session_id, path);
                 }
                 AppAction::SftpCdTerminal { session_id, path } => {
-                    if let Some(sess) = self.manager.get_session(&session_id) {
+                    if let Some(sess) = self.manager.get_session(&session_id).filter(|s| !s.agent_only()) {
                         let line = terminal_cd_line(&path, &sess.shell_type);
                         self.runtime.spawn(async move {
                             let _ = sess.send_input(&line).await;
@@ -5366,6 +5370,15 @@ impl AmsTermApp {
                         }
                     }
                 }
+                AppAction::TakeControl(sid) => {
+                    let (manager, tx, ctx) = (self.manager.clone(), self.bg_tx.clone(), ctx.clone());
+                    self.runtime.spawn(async move {
+                        if let Err(err) = manager.take_control(&sid).await {
+                            let _ = tx.send(BgMessage::ErrorToast(err.to_string()));
+                            ctx.request_repaint();
+                        }
+                    });
+                }
                 AppAction::ClearTerminal(sid) => {
                     if let Some(sess) = self.manager.get_session(&sid) {
                         let clear_cmd = match sess.shell_type {
@@ -5375,7 +5388,7 @@ impl AmsTermApp {
                         };
                         let bytes = clear_cmd.to_vec();
                         self.runtime.spawn(async move {
-                            let _ = sess.send_bytes(&bytes).await;
+                            let _ = sess.send_user_bytes(&bytes).await;
                         });
                     }
                 }
@@ -5623,6 +5636,17 @@ impl AmsTermApp {
                     self.sidebar.sftp.has_focus = false;
                     self.settings_modal.open = true;
                 }
+                AppAction::OpenAgentSettings => {
+                    self.sidebar.sftp.has_focus = false;
+                    self.settings_modal.open = true;
+                    self.settings_modal.tab = crate::modals::SettingsTab::Agents;
+                    self.settings_modal.search.clear();
+                }
+                AppAction::ReloadConfig => match self.manager.reload_config() {
+                    Ok(r) if r.partly_read.is_empty() => self.set_toast(format!("Reloaded settings, {} sessions and {} snippets", r.saved_sessions, r.snippets)),
+                    Ok(r) => self.set_error_toast(format!("Reloaded, but some values could not be read in {}", r.partly_read.join(", "))),
+                    Err(e) => self.set_error_toast(e.to_string()),
+                },
                 AppAction::OpenCommandPalette => {
                     self.sidebar.sftp.has_focus = false;
                     self.command_palette.open = !self.command_palette.open;
@@ -7760,6 +7784,10 @@ impl AmsTermApp {
                                 actions.push(AppAction::SelectSidebarTab(SidebarTab::AiHub));
                                 ui.close();
                             }
+                            if menu_item(ui, &self.atlas, PixelIcon::Settings, "MCP settings", None, &theme) {
+                                actions.push(AppAction::OpenAgentSettings);
+                                ui.close();
+                            }
                         });
                     });
                 });
@@ -8368,7 +8396,7 @@ impl AmsTermApp {
                                     if let Some(ts) = self.manager.get_session(&target_sid) {
                                         let bytes = clip.as_bytes().to_vec();
                                         self.runtime.spawn(async move {
-                                            let _ = ts.send_bytes(&bytes).await;
+                                            let _ = ts.send_user_bytes(&bytes).await;
                                         });
                                     }
                                 }
@@ -8387,7 +8415,7 @@ impl AmsTermApp {
                                     if let Some(ts) = self.manager.get_session(&target_sid) {
                                         let bytes = wres.bytes_to_send.clone();
                                         self.runtime.spawn(async move {
-                                            let _ = ts.send_bytes(&bytes).await;
+                                            let _ = ts.send_user_bytes(&bytes).await;
                                         });
                                     }
                                 }
@@ -8488,7 +8516,7 @@ impl AmsTermApp {
                                         .join(" ");
                                     let bytes = format!("{text} ").into_bytes();
                                     self.runtime.spawn(async move {
-                                        let _ = ts.send_bytes(&bytes).await;
+                                        let _ = ts.send_user_bytes(&bytes).await;
                                     });
                                     self.tabs[tab_idx].active_pane = pid;
                                     self.tabs[tab_idx].focused_tile = kind;
@@ -8940,6 +8968,7 @@ impl AmsTermApp {
             &solid_theme,
             &mut actions,
         );
+        self.settings_modal.agent_port = self.agent_port;
         render_settings_modal(
             &ctx,
             &mut self.settings_modal,

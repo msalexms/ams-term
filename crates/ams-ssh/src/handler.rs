@@ -30,6 +30,12 @@ impl SshHandler {
             known_hosts: KnownHostsStore::load_default(),
         }
     }
+
+    /// Accepts any server and leaves the user's known hosts alone.
+    #[cfg(test)]
+    pub(crate) fn for_tests() -> Self {
+        Self { host: "test".into(), port: 22, strict_host_key: false, agent_forwarding: false, x11: Default::default(), known_hosts: KnownHostsStore::in_memory() }
+    }
 }
 
 impl Handler for SshHandler {

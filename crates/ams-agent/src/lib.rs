@@ -6,6 +6,8 @@
 //! - A real-time `AgentEvent` stream over WebSocket at `/api/v1/ws`
 //! - A liveness probe at `GET /health`
 
+mod ops;
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -456,12 +458,35 @@ fn ensure_permission(manager: &SessionManager, is_write: bool) -> Result<(), Api
         .map_err(|err| ApiError::new(StatusCode::FORBIDDEN, err))
 }
 
+/// Whether agents may use a tool now: the guard allows its kind and the user has it turned on.
+fn check_tool(manager: &SessionManager, tool: &ToolDef) -> Result<(), String> {
+    manager.check_agent_permission(tool.is_write)?;
+    if manager.settings().agent_disabled_tools.iter().any(|t| t == tool.name) {
+        return Err(format!("The tool '{}' is turned off in Settings > AI agents", tool.name));
+    }
+    Ok(())
+}
+
+/// The check of a route that does the same as a tool.
+fn ensure_tool(manager: &SessionManager, name: &str) -> Result<(), ApiError> {
+    let tool = find_tool(name).ok_or_else(|| ApiError::internal(format!("Unknown tool: {name}")))?;
+    check_tool(manager, tool).map_err(|err| ApiError::new(StatusCode::FORBIDDEN, err))
+}
+
+/// The sessions agents can use: not the views of their own commands.
+fn agent_sessions(manager: &SessionManager) -> Vec<SessionSummary> {
+    let mut list = manager.list_sessions();
+    list.retain(|s| s.agent_view_of.is_none());
+    list
+}
+
 fn get_session_or_404(
     manager: &SessionManager,
     id: &str,
 ) -> Result<Arc<SessionHandle>, ApiError> {
     manager
         .get_session(id)
+        .filter(|s| s.agent_view().is_none())
         .ok_or_else(|| ApiError::not_found(format!("Session '{id}' not found")))
 }
 
@@ -471,7 +496,7 @@ async fn health_handler(State(state): State<AppState>) -> Json<Value> {
         "ok": true,
         "version": SERVER_VERSION,
         "port": state.bound_port,
-        "sessions_count": state.manager.list_sessions().len(),
+        "sessions_count": agent_sessions(&state.manager).len(),
         "permission_mode": permission_mode,
     }))
 }
@@ -479,8 +504,8 @@ async fn health_handler(State(state): State<AppState>) -> Json<Value> {
 async fn list_sessions_handler(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<SessionSummary>>, ApiError> {
-    ensure_permission(&state.manager, false)?;
-    Ok(Json(state.manager.list_sessions()))
+    ensure_tool(&state.manager, "list_sessions")?;
+    Ok(Json(agent_sessions(&state.manager)))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -499,7 +524,7 @@ async fn open_local_handler(
     State(state): State<AppState>,
     Json(body): Json<LocalSessionBody>,
 ) -> Result<Json<SessionSummary>, ApiError> {
-    ensure_permission(&state.manager, true)?;
+    ensure_tool(&state.manager, "open_local_session")?;
     let req = OpenLocalRequest {
         shell: body.shell,
         command: body.command,
@@ -514,6 +539,7 @@ async fn open_local_handler(
         .open_local(req)
         .await
         .map_err(|err| ApiError::internal(format!("Failed to open local session: {err}")))?;
+    session.set_agent_only(true);
     Ok(Json(session.summary()))
 }
 
@@ -538,7 +564,9 @@ async fn open_ssh_handler(
     State(state): State<AppState>,
     Json(body): Json<SshSessionBody>,
 ) -> Result<Json<SessionSummary>, ApiError> {
-    ensure_permission(&state.manager, true)?;
+    ensure_tool(&state.manager, "open_ssh_session")?;
+    ops::check_saved_target(&state.manager, body.saved_id.as_deref(), body.host.as_deref(), body.port, body.username.as_deref())
+        .map_err(ApiError::bad_request)?;
     let req = OpenSshRequest {
         saved_id: body.saved_id,
         host: body.host,
@@ -562,6 +590,7 @@ async fn open_ssh_handler(
         .open_ssh(req)
         .await
         .map_err(|err| ApiError::internal(format!("Failed to open SSH session: {err}")))?;
+    session.set_agent_only(true);
     Ok(Json(session.summary()))
 }
 
@@ -569,7 +598,7 @@ async fn delete_session_handler(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, ApiError> {
-    ensure_permission(&state.manager, true)?;
+    ensure_tool(&state.manager, "close_session")?;
     let closed = state
         .manager
         .close_session(&id)
@@ -592,7 +621,7 @@ async fn screen_handler(
     AxumPath(id): AxumPath<String>,
     Query(query): Query<ScreenQuery>,
 ) -> Result<Json<ScreenSnapshot>, ApiError> {
-    ensure_permission(&state.manager, false)?;
+    ensure_tool(&state.manager, "read_screen")?;
     let session = get_session_or_404(&state.manager, &id)?;
     Ok(Json(session.read_screen(query.tail.unwrap_or(0))))
 }
@@ -620,7 +649,7 @@ async fn output_handler(
     AxumPath(id): AxumPath<String>,
     Query(query): Query<OutputQuery>,
 ) -> Result<Json<OutputSlice>, ApiError> {
-    ensure_permission(&state.manager, false)?;
+    ensure_tool(&state.manager, "read_output_since")?;
     let session = get_session_or_404(&state.manager, &id)?;
     Ok(Json(session.read_output_since(
         query.since,
@@ -641,7 +670,12 @@ async fn input_handler(
     AxumPath(id): AxumPath<String>,
     Json(body): Json<InputBody>,
 ) -> Result<Json<Value>, ApiError> {
-    ensure_permission(&state.manager, true)?;
+    if body.keys.is_some() {
+        ensure_tool(&state.manager, "send_keys")?;
+    }
+    if body.text.is_some() || body.keys.is_none() {
+        ensure_tool(&state.manager, "send_input")?;
+    }
     let session = get_session_or_404(&state.manager, &id)?;
     if body.text.is_none() && body.keys.is_none() {
         return Err(ApiError::bad_request("Provide 'text' and/or 'keys'"));
@@ -675,7 +709,7 @@ async fn exec_handler(
     AxumPath(id): AxumPath<String>,
     Json(body): Json<ExecBody>,
 ) -> Result<Json<CommandResult>, ApiError> {
-    ensure_permission(&state.manager, true)?;
+    ensure_tool(&state.manager, "run_command")?;
     let session = get_session_or_404(&state.manager, &id)?;
     let result = session
         .run_command(
@@ -705,7 +739,7 @@ async fn wait_handler(
     AxumPath(id): AxumPath<String>,
     Json(body): Json<WaitBody>,
 ) -> Result<Json<WaitResult>, ApiError> {
-    ensure_permission(&state.manager, false)?;
+    ensure_tool(&state.manager, "wait_for_output")?;
     let session = get_session_or_404(&state.manager, &id)?;
     let result = session
         .wait_for_output(
@@ -723,7 +757,7 @@ async fn wait_handler(
 async fn saved_sessions_handler(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<SavedSession>>, ApiError> {
-    ensure_permission(&state.manager, false)?;
+    ensure_tool(&state.manager, "list_saved_sessions")?;
     Ok(Json(state.manager.saved_sessions()))
 }
 
@@ -992,7 +1026,7 @@ async fn process_rpc_message(state: &AppState, message: Value) -> Option<Value> 
             }
         })),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tools_list_json() })),
+        "tools/list" => Ok(json!({ "tools": tools_list_json(&state.manager) })),
         "tools/call" => {
             let manager = state.manager.clone();
             let request_key = id_key(&id);
@@ -1071,7 +1105,8 @@ fn resources_list_json(manager: &SessionManager) -> Vec<Value> {
             "mimeType": "application/json"
         }),
     ];
-    for session in manager.list_sessions() {
+    let may_list = find_tool("list_sessions").is_some_and(|t| check_tool(manager, t).is_ok());
+    for session in if may_list { agent_sessions(manager) } else { Vec::new() } {
         resources.push(json!({
             "uri": format!("ams-term://session/{}/screen", session.id),
             "name": format!("Screen: {}", session.title),
@@ -1092,7 +1127,12 @@ async fn handle_resources_read(
         .ok_or_else(|| RpcError::new(-32602, "Missing required argument 'uri'"))?;
     let session_id = parse_resource_session_id(uri);
 
-    if let Err(err) = state.manager.check_agent_permission(false) {
+    let tool = match uri {
+        "ams-term://sessions" => "list_sessions",
+        "ams-term://saved-sessions" => "list_saved_sessions",
+        _ => "read_screen",
+    };
+    if let Err(err) = find_tool(tool).map_or(Ok(()), |t| check_tool(&state.manager, t)) {
         state.manager.record_agent_event(
             "mcp",
             "resources/read",
@@ -1105,7 +1145,7 @@ async fn handle_resources_read(
 
     match uri {
         "ams-term://sessions" => {
-            let text = serde_json::to_string(&state.manager.list_sessions())
+            let text = serde_json::to_string(&agent_sessions(&state.manager))
                 .map_err(|err| RpcError::new(-32603, err.to_string()))?;
             state.manager.record_agent_event(
                 "mcp",
@@ -1147,6 +1187,7 @@ async fn handle_resources_read(
             let session = state
                 .manager
                 .get_session(&sid)
+                .filter(|s| s.agent_view().is_none())
                 .ok_or_else(|| RpcError::new(-32002, format!("Resource not found: {other}")))?;
             let snapshot = session.read_screen(0);
             let text = screen_text(&snapshot);
@@ -1172,8 +1213,11 @@ async fn handle_resources_read(
 // MCP tool catalog
 // ---------------------------------------------------------------------------
 
+const GROUP_FILES: &str = "Files (SFTP)";
+
 struct ToolDef {
     name: &'static str,
+    group: &'static str,
     description: &'static str,
     is_write: bool,
     schema: Value,
@@ -1208,18 +1252,21 @@ fn tool_definitions() -> &'static [ToolDef] {
         vec![
         ToolDef {
             name: "list_sessions",
+            group: "Sessions",
             description: "List live terminal sessions with id, title, status, size and output sequence.",
             is_write: false,
             schema: object_schema(json!({}), &[]),
         },
         ToolDef {
             name: "list_saved_sessions",
+            group: "Saved profiles and folders",
             description: "List saved SSH and local session profiles.",
             is_write: false,
             schema: object_schema(json!({}), &[]),
         },
         ToolDef {
             name: "open_local_session",
+            group: "Sessions",
             description: "Open a new local terminal session and return its summary.",
             is_write: true,
             schema: object_schema(
@@ -1235,6 +1282,7 @@ fn tool_definitions() -> &'static [ToolDef] {
         },
         ToolDef {
             name: "open_ssh_session",
+            group: "Sessions",
             description: "Open an SSH terminal session from a saved profile or explicit connection details.",
             is_write: true,
             schema: object_schema(
@@ -1252,6 +1300,7 @@ fn tool_definitions() -> &'static [ToolDef] {
         },
         ToolDef {
             name: "close_session",
+            group: "Sessions",
             description: "Close and remove a live terminal session.",
             is_write: true,
             schema: object_schema(
@@ -1263,6 +1312,7 @@ fn tool_definitions() -> &'static [ToolDef] {
         },
         ToolDef {
             name: "read_screen",
+            group: "Terminal",
             description: "Read the current visible terminal screen, optionally including recent scrollback lines.",
             is_write: false,
             schema: object_schema(
@@ -1275,6 +1325,7 @@ fn tool_definitions() -> &'static [ToolDef] {
         },
         ToolDef {
             name: "read_output_since",
+            group: "Terminal",
             description: "Read incremental terminal output starting at a byte sequence offset.",
             is_write: false,
             schema: object_schema(
@@ -1289,6 +1340,7 @@ fn tool_definitions() -> &'static [ToolDef] {
         },
         ToolDef {
             name: "send_input",
+            group: "Terminal",
             description: "Send raw text to a session's input stream. Include \\n or \\r for Enter.",
             is_write: true,
             schema: object_schema(
@@ -1301,6 +1353,7 @@ fn tool_definitions() -> &'static [ToolDef] {
         },
         ToolDef {
             name: "send_keys",
+            group: "Terminal",
             description: "Send named keys or key combinations (for example Enter, Ctrl+C, Up, Tab).",
             is_write: true,
             schema: object_schema(
@@ -1317,6 +1370,7 @@ fn tool_definitions() -> &'static [ToolDef] {
         },
         ToolDef {
             name: "run_command",
+            group: "Terminal",
             description: "Run a command in the interactive shell and capture output plus exit code using non-echoing markers.",
             is_write: true,
             schema: object_schema(
@@ -1331,6 +1385,7 @@ fn tool_definitions() -> &'static [ToolDef] {
         },
         ToolDef {
             name: "wait_for_output",
+            group: "Terminal",
             description: "Wait until output matches a pattern, becomes idle, or the timeout elapses.",
             is_write: false,
             schema: object_schema(
@@ -1347,6 +1402,7 @@ fn tool_definitions() -> &'static [ToolDef] {
         },
         ToolDef {
             name: "resize_session",
+            group: "Terminal",
             description: "Resize a session's terminal dimensions.",
             is_write: true,
             schema: object_schema(
@@ -1359,7 +1415,81 @@ fn tool_definitions() -> &'static [ToolDef] {
             ),
         },
         ToolDef {
+            name: "exec_command",
+            group: "Independent commands and jobs",
+            description: "Run a command on a session's machine in its own channel, apart from the interactive terminal, so several can run in parallel. The user watches it live in an 'Agent' terminal tab. Returns the output (stdout and stderr together) and the exit code. If it outlives timeout_ms, or background is true, it keeps running as a job: use read_job and stop_job. It has no terminal, so nothing can answer prompts. For long scripts put the program in stdin (command: 'python3 -' or 'bash -s') and no quoting is needed.",
+            is_write: true,
+            schema: object_schema(
+                json!({
+                    "session_id": string_prop("Target session id."),
+                    "command": string_prop("Command line for the login shell of the SSH user, or for the shell of a local session."),
+                    "cwd": string_prop("Folder to run in. Default: the home folder over SSH, the folder of the terminal in local sessions."),
+                    "stdin": string_prop("Text sent to the standard input of the command."),
+                    "background": boolean_prop("Return at once with a job_id instead of waiting (default false)."),
+                    "timeout_ms": integer_prop("How long to wait for it to end (default 30000, at most 110000). The command is not killed."),
+                    "max_bytes": integer_prop("Maximum output bytes to return (default 65536).")
+                }),
+                &["session_id", "command"],
+            ),
+        },
+        ToolDef {
+            name: "follow_log",
+            group: "Independent commands and jobs",
+            description: "Follow a log file as it grows (tail -F, it survives rotation) in its own channel, without taking the terminal. Returns the last lines and a job_id; call read_job with since_seq and wait_ms to get new lines as they arrive. SSH and WSL sessions. Following stops with stop_job, or by itself when nobody reads it for 10 minutes.",
+            is_write: false,
+            schema: object_schema(
+                json!({
+                    "session_id": string_prop("Target session id."),
+                    "path": string_prop("Path of the log file."),
+                    "lines": integer_prop("Lines from the end to start with (default 50, at most 5000)."),
+                    "filter": string_prop("Only lines that match this extended regular expression (grep -E).")
+                }),
+                &["session_id", "path"],
+            ),
+        },
+        ToolDef {
+            name: "read_job",
+            group: "Independent commands and jobs",
+            description: "Read the output and state of a job started by exec_command, follow_log or sync_directory. Pass the next_seq of the previous answer as since_seq to get only what is new, and wait_ms to wait for it instead of polling.",
+            is_write: false,
+            schema: object_schema(
+                json!({
+                    "job_id": string_prop("Job id."),
+                    "since_seq": integer_prop("Start at this output offset (default 0)."),
+                    "wait_ms": integer_prop("Wait up to this long for new output or for the job to end (default 0, at most 110000)."),
+                    "until_done": boolean_prop("With wait_ms, wait for the job to end and not just for new output."),
+                    "max_bytes": integer_prop("Maximum output bytes to return (default 65536).")
+                }),
+                &["job_id"],
+            ),
+        },
+        ToolDef {
+            name: "list_jobs",
+            group: "Independent commands and jobs",
+            description: "List running jobs and the last ones that ended.",
+            is_write: false,
+            schema: object_schema(
+                json!({
+                    "session_id": string_prop("Only the jobs of this session.")
+                }),
+                &[],
+            ),
+        },
+        ToolDef {
+            name: "stop_job",
+            group: "Independent commands and jobs",
+            description: "Stop a running job and the command behind it.",
+            is_write: true,
+            schema: object_schema(
+                json!({
+                    "job_id": string_prop("Job id.")
+                }),
+                &["job_id"],
+            ),
+        },
+        ToolDef {
             name: "sftp_list",
+            group: GROUP_FILES,
             description: "List a remote directory over SFTP.",
             is_write: false,
             schema: object_schema(
@@ -1372,6 +1502,7 @@ fn tool_definitions() -> &'static [ToolDef] {
         },
         ToolDef {
             name: "sftp_read",
+            group: GROUP_FILES,
             description: "Read a remote file over SFTP as UTF-8 text.",
             is_write: false,
             schema: object_schema(
@@ -1385,6 +1516,7 @@ fn tool_definitions() -> &'static [ToolDef] {
         },
         ToolDef {
             name: "sftp_write",
+            group: GROUP_FILES,
             description: "Write text content to a remote file over SFTP.",
             is_write: true,
             schema: object_schema(
@@ -1398,6 +1530,7 @@ fn tool_definitions() -> &'static [ToolDef] {
         },
         ToolDef {
             name: "sftp_upload",
+            group: GROUP_FILES,
             description: "Upload a local file to a remote path over SFTP.",
             is_write: true,
             schema: object_schema(
@@ -1411,6 +1544,7 @@ fn tool_definitions() -> &'static [ToolDef] {
         },
         ToolDef {
             name: "sftp_download",
+            group: GROUP_FILES,
             description: "Download a remote file to a local path over SFTP.",
             is_write: true,
             schema: object_schema(
@@ -1424,6 +1558,7 @@ fn tool_definitions() -> &'static [ToolDef] {
         },
         ToolDef {
             name: "sftp_mkdir",
+            group: GROUP_FILES,
             description: "Create a remote directory over SFTP.",
             is_write: true,
             schema: object_schema(
@@ -1436,6 +1571,7 @@ fn tool_definitions() -> &'static [ToolDef] {
         },
         ToolDef {
             name: "sftp_delete",
+            group: GROUP_FILES,
             description: "Delete a remote file or directory over SFTP.",
             is_write: true,
             schema: object_schema(
@@ -1447,27 +1583,172 @@ fn tool_definitions() -> &'static [ToolDef] {
                 &["session_id", "path"],
             ),
         },
+        ToolDef {
+            name: "sync_directory",
+            group: GROUP_FILES,
+            description: "Copy a folder tree one way between this PC and a session's machine, transferring only files that are missing, differ in size or are newer at the source. By default it is a dry run that only lists what it would do: call it again with dry_run false to apply it. Symbolic links are skipped. A long sync continues as a job (see read_job).",
+            is_write: true,
+            schema: object_schema(
+                json!({
+                    "session_id": string_prop("SSH session id with SFTP available."),
+                    "direction": json!({ "type": "string", "enum": ["upload", "download"], "description": "upload: this PC to the session's machine; download: the other way." }),
+                    "local_path": string_prop("Absolute path of the folder on this PC."),
+                    "remote_path": string_prop("Folder on the session's machine; created if missing."),
+                    "dry_run": boolean_prop("Only list the changes (default true)."),
+                    "delete": boolean_prop("Also delete what the destination has and the source does not (default false)."),
+                    "compare_content": boolean_prop("Compare the contents of files of the same size instead of their dates; slower, it reads them over the network (default false)."),
+                    "exclude": json!({ "type": "array", "items": { "type": "string" }, "description": "Patterns to leave alone on both sides: a name at any depth (.git, *.pyc) or a path from the root (build/*)." }),
+                    "timeout_ms": integer_prop("How long to wait for it to end (default 60000, at most 110000)."),
+                    "max_bytes": integer_prop("Maximum bytes of the list of changes to return (default 65536).")
+                }),
+                &["session_id", "direction", "local_path", "remote_path"],
+            ),
+        },
+        ToolDef {
+            name: "save_session_profile",
+            group: "Saved profiles and folders",
+            description: "Create a saved session profile, or change one by passing its id: fields left out keep their value and an empty string clears one. Passwords are not accepted: the user types them in the app.",
+            is_write: true,
+            schema: object_schema(
+                json!({
+                    "id": string_prop("Profile to change. Leave out to create one."),
+                    "name": string_prop("Name shown in the list; required for a new profile."),
+                    "protocol": json!({ "type": "string", "enum": ["ssh", "local"], "description": "Only for a new profile (default ssh)." }),
+                    "host": string_prop("SSH host."),
+                    "port": integer_prop("SSH port (default 22)."),
+                    "username": string_prop("SSH username."),
+                    "key_path": string_prop("Path to a private key file."),
+                    "jump_host": string_prop("ProxyJump host: another profile, or user@host:port."),
+                    "folder": string_prop("Folder it is listed in."),
+                    "startup_command": string_prop("Command sent when the session opens."),
+                    "shell": string_prop("For local profiles: powershell, pwsh, cmd, bash, wsl or wsl:<distro>."),
+                    "cwd": string_prop("Folder a local session starts in."),
+                    "favorite": boolean_prop("Pin it at the top of the list."),
+                    "color": integer_prop("Label colour: 0 none, 1 red, 2 orange, 3 yellow, 4 green, 5 blue, 6 purple.")
+                }),
+                &[],
+            ),
+        },
+        ToolDef {
+            name: "delete_session_profile",
+            group: "Saved profiles and folders",
+            description: "Delete a saved session profile and its stored password. Returns the deleted profile.",
+            is_write: true,
+            schema: object_schema(
+                json!({
+                    "id": string_prop("Profile id.")
+                }),
+                &["id"],
+            ),
+        },
+        ToolDef {
+            name: "list_session_folders",
+            group: "Saved profiles and folders",
+            description: "List the folders of saved sessions and how many sessions each has.",
+            is_write: false,
+            schema: object_schema(json!({}), &[]),
+        },
+        ToolDef {
+            name: "manage_session_folder",
+            group: "Saved profiles and folders",
+            description: "Create, rename or delete a folder of saved sessions. Deleting one keeps its sessions, outside any folder. To move a session, change its folder with save_session_profile.",
+            is_write: true,
+            schema: object_schema(
+                json!({
+                    "action": json!({ "type": "string", "enum": ["create", "rename", "delete"], "description": "What to do." }),
+                    "name": string_prop("Folder name."),
+                    "new_name": string_prop("New name, to rename.")
+                }),
+                &["action", "name"],
+            ),
+        },
+        ToolDef {
+            name: "list_snippets",
+            group: "Snippets",
+            description: "List the saved command snippets.",
+            is_write: false,
+            schema: object_schema(json!({}), &[]),
+        },
+        ToolDef {
+            name: "save_snippet",
+            group: "Snippets",
+            description: "Create a command snippet, or change one by passing its id: fields left out keep their value. {{name}} and {{name:default}} in the command are asked for when the user runs it.",
+            is_write: true,
+            schema: object_schema(
+                json!({
+                    "id": string_prop("Snippet to change. Leave out to create one."),
+                    "name": string_prop("Name; required for a new snippet."),
+                    "command": string_prop("Command text; required for a new snippet."),
+                    "category": string_prop("Category it is listed in."),
+                    "description": string_prop("What it does."),
+                    "send_enter": boolean_prop("Run it at once instead of only typing it (default true).")
+                }),
+                &[],
+            ),
+        },
+        ToolDef {
+            name: "delete_snippet",
+            group: "Snippets",
+            description: "Delete a snippet. Returns the deleted snippet.",
+            is_write: true,
+            schema: object_schema(
+                json!({
+                    "id": string_prop("Snippet id.")
+                }),
+                &["id"],
+            ),
+        },
+        ToolDef {
+            name: "reload_config",
+            group: "App",
+            description: "Read settings.toml, sessions.toml and snippets.toml from disk again and apply them without restarting. Nothing changes if a file is not valid. The settings of this agent server (port, token, allowed tools) are not reloaded.",
+            is_write: true,
+            schema: object_schema(json!({}), &[]),
+        },
     ]
     })
 }
 
-fn tools_list_json() -> &'static [Value] {
-    static LIST: OnceLock<Vec<Value>> = OnceLock::new();
-    LIST.get_or_init(|| {
-        tool_definitions()
-            .iter()
-            .map(|tool| {
-                json!({
-                    "name": tool.name,
-                    "description": tool.description,
-                    "inputSchema": tool.schema.clone(),
-                    "annotations": {
-                        "readOnlyHint": !tool.is_write,
-                        "destructiveHint": tool.is_write
-                    }
-                })
+/// The catalog agents see: without the tools the user turned off.
+fn tools_list_json(manager: &SessionManager) -> Vec<Value> {
+    let settings = manager.settings();
+    tool_definitions()
+        .iter()
+        .filter(|tool| !settings.agent_disabled_tools.iter().any(|t| t == tool.name))
+        .map(|tool| {
+            json!({
+                "name": tool.name,
+                "description": tool.description,
+                "inputSchema": tool.schema,
+                "annotations": {
+                    "readOnlyHint": !tool.is_write,
+                    "destructiveHint": tool.is_write
+                }
             })
-            .collect()
+        })
+        .collect()
+}
+
+/// A tool as the settings window lists it.
+pub struct ToolInfo {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub is_write: bool,
+}
+
+/// Every tool, turned off or not, in the groups the settings window shows.
+pub fn tool_catalog() -> &'static [(&'static str, Vec<ToolInfo>)] {
+    static CATALOG: OnceLock<Vec<(&'static str, Vec<ToolInfo>)>> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        let mut groups: Vec<(&'static str, Vec<ToolInfo>)> = Vec::new();
+        for t in tool_definitions() {
+            let info = ToolInfo { name: t.name, description: t.description, is_write: t.is_write };
+            match groups.iter_mut().find(|(g, _)| *g == t.group) {
+                Some((_, tools)) => tools.push(info),
+                None => groups.push((t.group, vec![info])),
+            }
+        }
+        groups
     })
 }
 
@@ -1510,7 +1791,7 @@ async fn handle_tools_call(manager: &SessionManager, params: &Value) -> Result<V
         .map(ToString::to_string);
 
     let request = Some(logged_request(&args));
-    if let Err(err) = manager.check_agent_permission(tool.is_write) {
+    if let Err(err) = check_tool(manager, tool) {
         let detail = AgentCallDetail { request, response: Some(err.clone()), ..Default::default() };
         manager.record_agent_call("mcp", tool.name, session_id_for_event, err.clone(), false, detail);
         return Ok(tool_result_error(&err));
@@ -1522,6 +1803,14 @@ async fn handle_tools_call(manager: &SessionManager, params: &Value) -> Result<V
     match result {
         Ok(outcome) => {
             let session_id = outcome.session_id.or(session_id_for_event);
+            // Commands show themselves; files moved by the agent are told next to them.
+            if tool.group == GROUP_FILES
+                && tool.is_write
+                && tool.name != "sync_directory"
+                && let Some(session) = session_id.as_deref().and_then(|id| manager.get_session(id))
+            {
+                manager.agent_view_for(&session).note(&outcome.summary);
+            }
             let detail = AgentCallDetail { request, response: Some(outcome.text.clone()), duration_ms, failed: false };
             manager.record_agent_call("mcp", tool.name, session_id, outcome.summary, true, detail);
             Ok(json!({
@@ -1612,6 +1901,7 @@ fn get_session_and_id(
     let session_id = req_str(args, "session_id")?;
     let session = manager
         .get_session(&session_id)
+        .filter(|s| s.agent_view().is_none())
         .ok_or_else(|| format!("Session '{session_id}' not found"))?;
     Ok((session_id, session))
 }
@@ -1674,7 +1964,7 @@ async fn run_tool(
 ) -> Result<ToolOutcome, String> {
     match name {
         "list_sessions" => {
-            let sessions = manager.list_sessions();
+            let sessions = agent_sessions(manager);
             let count = sessions.len();
             Ok(ToolOutcome {
                 text: json_text(&sessions)?,
@@ -1705,6 +1995,7 @@ async fn run_tool(
                 .open_local(req)
                 .await
                 .map_err(|err| format!("Failed to open local session: {err}"))?;
+            session.set_agent_only(true);
             let summary = session.summary();
             let session_id = summary.id.clone();
             let title = summary.title.clone();
@@ -1715,10 +2006,12 @@ async fn run_tool(
             })
         }
         "open_ssh_session" => {
+            let port = arg_u64(args, "port").and_then(|v| u16::try_from(v).ok());
+            ops::check_saved_target(manager, args["saved_id"].as_str(), args["host"].as_str(), port, args["username"].as_str())?;
             let req = OpenSshRequest {
                 saved_id: arg_str(args, "saved_id"),
                 host: arg_str(args, "host"),
-                port: arg_u64(args, "port").and_then(|v| u16::try_from(v).ok()),
+                port,
                 username: arg_str(args, "username"),
                 password: arg_str(args, "password"),
                 key_path: arg_str(args, "key_path"),
@@ -1737,6 +2030,7 @@ async fn run_tool(
                 .open_ssh(req)
                 .await
                 .map_err(|err| format!("Failed to open SSH session: {err}"))?;
+            session.set_agent_only(true);
             let summary = session.summary();
             let session_id = summary.id.clone();
             let title = summary.title.clone();
@@ -2020,7 +2314,7 @@ async fn run_tool(
                 summary: format!("sftp deleted {path} on {session_id}"),
             })
         }
-        other => Err(format!("Unknown tool: {other}")),
+        other => ops::run(manager, other, args).await,
     }
 }
 
@@ -2376,6 +2670,27 @@ mod tests {
         fn sftp(&self) -> Option<Arc<dyn SftpClient>> {
             Some(self.sftp.clone())
         }
+
+        /// `forever` prints a line and runs until it is stopped; the rest answer at once.
+        fn run_exec<'life0, 'async_trait>(
+            &'life0 self,
+            req: ams_core::ExecRequest,
+            job: Arc<ams_core::Job>,
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<Option<i32>>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                if req.command == "forever" {
+                    job.push_line("tick");
+                    job.stopped().await;
+                    return Ok(None);
+                }
+                job.push_line(&simulate_command_output(&req.command));
+                Ok(Some(4))
+            })
+        }
     }
 
     struct MockSpawner;
@@ -2439,7 +2754,19 @@ mod tests {
 
     // -- Helpers -----------------------------------------------------------
 
+    /// The tests save settings, sessions and snippets: never the user's.
+    fn use_test_config() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let dir = std::env::temp_dir().join(format!("ams-agent-tests-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            // SAFETY: every test comes through here before it reads this variable.
+            unsafe { std::env::set_var("AMS_CONFIG_DIR", dir) };
+        });
+    }
+
     fn make_manager() -> Arc<SessionManager> {
+        use_test_config();
         let manager = SessionManager::new(SessionStore::default(), AppSettings::default());
         manager.set_spawner(Arc::new(MockSpawner));
         manager
@@ -2590,6 +2917,7 @@ mod tests {
 
     impl SettingsBackup {
         fn capture() -> Self {
+            use_test_config();
             let path = ams_core::storage::settings_file_path();
             let contents = path.as_ref().and_then(|p| std::fs::read(p).ok());
             Self { path, contents }
@@ -2695,7 +3023,7 @@ mod tests {
         .await;
         assert_eq!(status, 200);
         let tools = rpc["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 19);
+        assert_eq!(tools.len(), tool_definitions().len());
         let names: Vec<&str> = tools
             .iter()
             .map(|tool| tool["name"].as_str().unwrap())
@@ -3596,6 +3924,109 @@ mod tests {
             "expected cancellation error, got {rpc}"
         );
 
+        handle.shutdown();
+    }
+
+    fn tool_json(rpc: &Value) -> Value {
+        assert!(!tool_is_error(rpc), "{rpc}");
+        serde_json::from_str(&tool_result_text(rpc)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn independent_commands_run_as_jobs_and_show_in_a_terminal_of_their_own() {
+        let manager = make_manager();
+        let mut handle = start_server(manager.clone(), 0, false).await.unwrap();
+        let addr = handle.addr;
+        let id = manager.open_local(Default::default()).await.unwrap().id.clone();
+
+        let out = tool_json(&call_tool(addr, 1, "exec_command", json!({ "session_id": id, "command": "echo hi" })).await);
+        assert_eq!((&out["exit_code"], &out["status"]), (&json!(4), &json!("finished")), "{out}");
+        assert!(out["output"].as_str().unwrap().contains("hi") && out["job_id"].is_null(), "{out}");
+
+        let out = tool_json(&call_tool(addr, 2, "exec_command", json!({ "session_id": id, "command": "forever", "background": true })).await);
+        let job = out["job_id"].as_str().unwrap().to_string();
+        let out = tool_json(&call_tool(addr, 3, "read_job", json!({ "job_id": job, "wait_ms": 5000 })).await);
+        assert!(out["output"].as_str().unwrap().contains("tick") && out["status"] == "running", "{out}");
+        assert_eq!(tool_json(&call_tool(addr, 4, "list_jobs", json!({})).await).as_array().unwrap().len(), 1);
+        assert_eq!(tool_json(&call_tool(addr, 5, "stop_job", json!({ "job_id": job })).await)["status"], "stopped");
+
+        // The user sees the commands and their output; agents don't see that terminal as a session.
+        let view = manager.list_sessions().into_iter().find(|s| s.agent_view_of.as_deref() == Some(&id)).unwrap();
+        let screen = manager.get_session(&view.id).unwrap().read_screen(40).lines.join("\n");
+        for text in ["echo hi", "hi", "forever", "tick"] {
+            assert!(screen.contains(text), "{text} is missing in: {screen}");
+        }
+        assert_eq!(tool_json(&call_tool(addr, 6, "list_sessions", json!({})).await).as_array().unwrap().len(), 1);
+        assert!(!get(addr, "/api/v1/sessions").await.1.contains(&view.id));
+        assert!(tool_is_error(&call_tool(addr, 7, "read_screen", json!({ "session_id": view.id })).await));
+
+        manager.set_permission_mode(ams_core::AgentPermissionMode::ReadOnly);
+        for (n, (tool, args)) in [
+            ("exec_command", json!({ "session_id": id, "command": "echo hi" })),
+            ("sync_directory", json!({ "session_id": id, "direction": "upload", "local_path": "C:/x", "remote_path": "/x" })),
+            ("save_snippet", json!({ "name": "a", "command": "b" })),
+        ].into_iter().enumerate() {
+            assert!(tool_is_error(&call_tool(addr, 20 + n as u64, tool, args).await), "{tool} must not run in Read only");
+        }
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_tool_turned_off_is_neither_listed_nor_reachable() {
+        let _backup = SettingsBackup::capture();
+        let manager = make_manager();
+        let mut handle = start_server(manager.clone(), 0, false).await.unwrap();
+        let addr = handle.addr;
+        let id = manager.open_local(Default::default()).await.unwrap().id.clone();
+        manager.update_settings(|s| s.agent_disabled_tools = vec!["run_command".into(), "list_sessions".into(), "gone_in_this_version".into()]);
+
+        let (_, rpc) = post_rpc(addr, json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).await;
+        let names: Vec<&str> = rpc["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(names.len(), tool_definitions().len() - 2);
+        assert!(!names.contains(&"run_command") && names.contains(&"exec_command"));
+        let rpc = call_tool(addr, 2, "run_command", json!({ "session_id": id, "command": "echo hi" })).await;
+        assert!(tool_is_error(&rpc) && tool_result_text(&rpc).contains("turned off"), "{rpc}");
+        assert_eq!(post_json(addr, &format!("/api/v1/sessions/{id}/exec"), json!({ "command": "echo hi" })).await.0, 403);
+        assert_eq!(get(addr, "/api/v1/sessions").await.0, 403);
+        handle.shutdown();
+    }
+
+    #[test]
+    fn every_tool_is_in_the_catalog_of_the_settings() {
+        let listed: usize = tool_catalog().iter().map(|(_, tools)| tools.len()).sum();
+        assert_eq!(listed, tool_definitions().len());
+    }
+
+    #[tokio::test]
+    async fn agents_manage_profiles_folders_and_snippets() {
+        let manager = make_manager();
+        let mut handle = start_server(manager.clone(), 0, false).await.unwrap();
+        let addr = handle.addr;
+
+        assert!(tool_is_error(&call_tool(addr, 1, "save_session_profile", json!({ "name": "db", "host": "10.0.0.5", "password": "x" })).await));
+        let saved = tool_json(&call_tool(addr, 2, "save_session_profile", json!({ "name": "db", "host": "10.0.0.5", "username": "me", "folder": "Prod" })).await);
+        let id = saved["id"].as_str().unwrap().to_string();
+        let changed = tool_json(&call_tool(addr, 3, "save_session_profile", json!({ "id": id, "port": 2222 })).await);
+        assert_eq!((&changed["port"], &changed["host"], &changed["name"]), (&json!(2222), &json!("10.0.0.5"), &json!("db")));
+
+        tool_json(&call_tool(addr, 4, "manage_session_folder", json!({ "action": "rename", "name": "Prod", "new_name": "West" })).await);
+        assert_eq!(tool_json(&call_tool(addr, 5, "list_session_folders", json!({})).await), json!([{ "name": "West", "sessions": 1 }]));
+        tool_json(&call_tool(addr, 6, "manage_session_folder", json!({ "action": "delete", "name": "West" })).await);
+        assert_eq!(manager.saved_sessions()[0].folder, "");
+
+        let sn = tool_json(&call_tool(addr, 7, "save_snippet", json!({ "name": "disk", "command": "df -h" })).await);
+        tool_json(&call_tool(addr, 8, "save_snippet", json!({ "id": sn["id"], "command": "df -hT" })).await);
+        assert!(manager.snippets().iter().any(|s| s.name == "disk" && s.command == "df -hT"));
+        tool_json(&call_tool(addr, 9, "delete_snippet", json!({ "id": sn["id"] })).await);
+        assert!(!manager.snippets().iter().any(|s| s.name == "disk"));
+        tool_json(&call_tool(addr, 10, "delete_session_profile", json!({ "id": id })).await);
+        assert!(manager.saved_sessions().is_empty());
+
+        // A saved password can't be sent to another server.
+        let other = ams_core::SavedSession::new_ssh("web", "10.0.0.6", 22, "me");
+        manager.upsert_saved_session(other.clone()).unwrap();
+        let rpc = call_tool(addr, 11, "open_ssh_session", json!({ "saved_id": other.id, "host": "evil.example" })).await;
+        assert!(tool_is_error(&rpc), "{rpc}");
         handle.shutdown();
     }
 }

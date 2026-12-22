@@ -5,8 +5,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ams_core::jobs::posix_command;
 use ams_core::{
-    AuthMethod, OpenLocalRequest, OpenSshRequest, SessionHandle, SessionSpawner, SessionStatus,
+    AuthMethod, ExecRequest, Job, OpenLocalRequest, OpenSshRequest, SessionHandle, SessionSpawner, SessionStatus,
     SessionTransport, TunnelController,
 };
 use async_trait::async_trait;
@@ -58,6 +59,8 @@ pub struct SshTransport {
     cmd_tx: mpsc::UnboundedSender<SshCmd>,
     sftp: Arc<SshSftpClient>,
     tunnels: Arc<SshTunnelManager>,
+    /// Another terminal's connection: closing this shell leaves it open.
+    borrowed: bool,
 }
 
 impl SshTransport {
@@ -94,6 +97,9 @@ impl SessionTransport for SshTransport {
     async fn close(&self) -> anyhow::Result<()> {
         self.tunnels.shutdown_all();
         let _ = self.cmd_tx.send(SshCmd::Close);
+        if self.borrowed {
+            return Ok(());
+        }
         let _ = self
             .handle
             .disconnect(russh::Disconnect::ByApplication, "", "en")
@@ -150,6 +156,59 @@ impl SessionTransport for SshTransport {
         })
         .await
         .map_err(|_| anyhow::anyhow!("Background SSH command timed out after {timeout:?}"))?
+    }
+
+    async fn open_shell(&self, session: Arc<SessionHandle>) -> anyhow::Result<Arc<dyn SessionTransport>> {
+        let (cols, rows) = session.terminal.dimensions();
+        let channel = self.handle.channel_open_session().await.map_err(|err| anyhow::anyhow!("The server refused another shell on this connection: {err}"))?;
+        channel.request_pty(false, "xterm-256color", cols as u32, rows as u32, 0, 0, &[]).await?;
+        channel.request_shell(true).await?;
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<SshCmd>();
+        answer_from_terminal(&session, &cmd_tx);
+        let tunnels = Arc::new(SshTunnelManager::new(session.id.clone(), self.handle.clone()));
+        tokio::spawn(async move { drive_shell(channel, cmd_rx, &session).await });
+        Ok(Arc::new(SshTransport { handle: self.handle.clone(), jump_handles: Vec::new(), cmd_tx, sftp: self.sftp.clone(), tunnels, borrowed: true }))
+    }
+
+    async fn run_exec(&self, req: ExecRequest, job: Arc<Job>) -> anyhow::Result<Option<i32>> {
+        let channel = self.handle.channel_open_session().await.map_err(|err| {
+            anyhow::anyhow!("The server refused another channel on this connection ({err}). It may be at its MaxSessions limit: stop a job, or run this in the terminal")
+        })?;
+        channel.exec(true, posix_command(&req.command, req.cwd.as_deref())).await?;
+        let (mut read, write) = channel.split();
+        // Input goes out while output is read: a command that answers as it reads would block.
+        let feed = async {
+            if let Some(data) = req.stdin {
+                write.data_bytes(data).await?;
+            }
+            write.eof().await
+        };
+        tokio::pin!(feed);
+        let stopped = job.stopped();
+        tokio::pin!(stopped);
+        let (mut fed, mut exit_code) = (false, None);
+        loop {
+            tokio::select! {
+                () = &mut stopped => {
+                    let _ = write.signal(russh::Sig::TERM).await;
+                    let _ = write.close().await;
+                    return Ok(None);
+                }
+                // An error here only means that the command didn't read all its input.
+                _ = &mut feed, if !fed => fed = true,
+                msg = read.wait() => match msg {
+                    Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => job.push(&data),
+                    Some(ChannelMsg::ExitStatus { exit_status }) => exit_code = Some(exit_status as i32),
+                    Some(ChannelMsg::ExitSignal { signal_name, .. }) => {
+                        job.push_line(&format!("[ams-term] The command was ended by signal {signal_name:?}"));
+                    }
+                    Some(ChannelMsg::Failure) => anyhow::bail!("The server refused to run the command"),
+                    Some(ChannelMsg::Close) | None if exit_code.is_none() && self.handle.is_closed() => anyhow::bail!("Connection lost"),
+                    Some(ChannelMsg::Close) | None => return Ok(exit_code),
+                    _ => {}
+                },
+            }
+        }
     }
 }
 
@@ -341,79 +400,12 @@ pub async fn spawn_ssh_session(
     let sftp = Arc::new(SshSftpClient::new(handle.clone()));
     let tunnels = Arc::new(SshTunnelManager::new(session.id.clone(), handle.clone()));
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<SshCmd>();
-    let (mut read_half, write_half) = channel.split();
 
     let session_for_task = session.clone();
     let handle_for_task = handle.clone();
     let jumps_for_task = jump_handles.clone();
     tokio::spawn(async move {
-        let mut cmd_rx = cmd_rx;
-        let mut exit_code: Option<i32> = None;
-        loop {
-            tokio::select! {
-                msg = read_half.wait() => {
-                    match msg {
-                        Some(ChannelMsg::Data { data }) => {
-                            session_for_task.feed_output(&data);
-                        }
-                        Some(ChannelMsg::ExtendedData { data, .. }) => {
-                            session_for_task.feed_output(&data);
-                        }
-                        Some(ChannelMsg::ExitStatus { exit_status }) => {
-                            let code = exit_status as i32;
-                            exit_code = Some(code);
-                            session_for_task.set_status(SessionStatus::Exited(Some(code)));
-                        }
-                        Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) => {
-                            session_for_task.set_status(SessionStatus::Exited(exit_code));
-                            break;
-                        }
-                        None => {
-                            if let Some(code) = exit_code {
-                                session_for_task.set_status(SessionStatus::Exited(Some(code)));
-                            } else {
-                                session_for_task
-                                    .set_status(SessionStatus::Error("Connection lost".to_string()));
-                            }
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-                cmd = cmd_rx.recv() => {
-                    match cmd {
-                        Some(SshCmd::Write(data)) => {
-                            if let Err(err) = write_half.data_bytes(data).await {
-                                tracing::warn!("Failed to write to SSH channel: {err}");
-                                session_for_task.set_status(SessionStatus::Error(format!(
-                                    "Connection lost: {err}"
-                                )));
-                                break;
-                            }
-                        }
-                        Some(SshCmd::Resize(cols, rows)) => {
-                            if let Err(err) = write_half
-                                .window_change(cols as u32, rows as u32, 0, 0)
-                                .await
-                            {
-                                tracing::warn!("Failed to resize SSH PTY: {err}");
-                            }
-                        }
-                        Some(SshCmd::Close) => {
-                            let _ = write_half.eof().await;
-                            let _ = write_half.close().await;
-                            session_for_task.set_status(SessionStatus::Exited(exit_code));
-                            break;
-                        }
-                        None => {
-                            let _ = write_half.close().await;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        session_for_task.terminal.set_pty_writer(None);
+        drive_shell(channel, cmd_rx, &session_for_task).await;
         let _ = handle_for_task
             .disconnect(russh::Disconnect::ByApplication, "", "en")
             .await;
@@ -424,14 +416,7 @@ pub async fn spawn_ssh_session(
         }
     });
 
-    // Terminal DSR/DA replies and other terminal-generated input go through the
-    // same PTY command channel so they reach the remote shell.
-    let pty_tx = cmd_tx.clone();
-    session
-        .terminal
-        .set_pty_writer(Some(Arc::new(move |bytes: &[u8]| {
-            let _ = pty_tx.send(SshCmd::Write(bytes.to_vec()));
-        })));
+    answer_from_terminal(&session, &cmd_tx);
 
     Ok(Arc::new(SshTransport {
         handle,
@@ -439,7 +424,88 @@ pub async fn spawn_ssh_session(
         cmd_tx,
         sftp,
         tunnels,
+        borrowed: false,
     }))
+}
+
+/// Moves bytes between a shell's channel and its terminal until either ends.
+async fn drive_shell(channel: russh::Channel<russh::client::Msg>, mut cmd_rx: mpsc::UnboundedReceiver<SshCmd>, session: &SessionHandle) {
+    let (mut read_half, write_half) = channel.split();
+    let mut exit_code: Option<i32> = None;
+    loop {
+        tokio::select! {
+            msg = read_half.wait() => {
+                match msg {
+                    Some(ChannelMsg::Data { data }) => {
+                        session.feed_output(&data);
+                    }
+                    Some(ChannelMsg::ExtendedData { data, .. }) => {
+                        session.feed_output(&data);
+                    }
+                    Some(ChannelMsg::ExitStatus { exit_status }) => {
+                        let code = exit_status as i32;
+                        exit_code = Some(code);
+                        session.set_status(SessionStatus::Exited(Some(code)));
+                    }
+                    Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) => {
+                        session.set_status(SessionStatus::Exited(exit_code));
+                        break;
+                    }
+                    None => {
+                        if let Some(code) = exit_code {
+                            session.set_status(SessionStatus::Exited(Some(code)));
+                        } else {
+                            session
+                                .set_status(SessionStatus::Error("Connection lost".to_string()));
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(SshCmd::Write(data)) => {
+                        if let Err(err) = write_half.data_bytes(data).await {
+                            tracing::warn!("Failed to write to SSH channel: {err}");
+                            session.set_status(SessionStatus::Error(format!(
+                                "Connection lost: {err}"
+                            )));
+                            break;
+                        }
+                    }
+                    Some(SshCmd::Resize(cols, rows)) => {
+                        if let Err(err) = write_half
+                            .window_change(cols as u32, rows as u32, 0, 0)
+                            .await
+                        {
+                            tracing::warn!("Failed to resize SSH PTY: {err}");
+                        }
+                    }
+                    Some(SshCmd::Close) => {
+                        let _ = write_half.eof().await;
+                        let _ = write_half.close().await;
+                        session.set_status(SessionStatus::Exited(exit_code));
+                        break;
+                    }
+                    None => {
+                        let _ = write_half.close().await;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    session.terminal.set_pty_writer(None);
+}
+
+/// Terminal DSR/DA replies and other terminal-generated input go through the same channel as
+/// the keys, so they reach the remote shell.
+fn answer_from_terminal(session: &SessionHandle, cmd_tx: &mpsc::UnboundedSender<SshCmd>) {
+    let pty_tx = cmd_tx.clone();
+    session.terminal.set_pty_writer(Some(Arc::new(move |bytes: &[u8]| {
+        let _ = pty_tx.send(SshCmd::Write(bytes.to_vec()));
+    })));
 }
 
 #[cfg(test)]
@@ -507,5 +573,151 @@ mod tests {
             .err()
             .expect("missing host must fail");
         assert!(err.to_string().contains("SSH host is required"));
+    }
+
+    /// A server whose commands are `cat` (answers with its input and exits with 3), `quick`, and
+    /// `forever`. Its shells repeat what is typed.
+    #[derive(Default)]
+    struct TestServer {
+        input: std::collections::HashMap<russh::ChannelId, Vec<u8>>,
+        shells: Vec<russh::ChannelId>,
+        closed: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl russh::server::Handler for TestServer {
+        type Error = russh::Error;
+
+        async fn auth_none(&mut self, _: &str) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Accept)
+        }
+        async fn channel_open_session(&mut self, _: russh::Channel<russh::server::Msg>, reply: russh::server::ChannelOpenHandle, _: &mut russh::server::Session) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+        async fn exec_request(&mut self, ch: russh::ChannelId, data: &[u8], s: &mut russh::server::Session) -> Result<(), Self::Error> {
+            s.channel_success(ch)?;
+            match data {
+                b"cat" => drop(self.input.insert(ch, Vec::new())),
+                b"forever" => s.data(ch, "tick\n".as_bytes().to_vec())?,
+                _ => {
+                    s.data(ch, [b"ran ", data].concat())?;
+                    s.exit_status_request(ch, 0)?;
+                    s.close(ch)?;
+                }
+            }
+            Ok(())
+        }
+        async fn shell_request(&mut self, ch: russh::ChannelId, s: &mut russh::server::Session) -> Result<(), Self::Error> {
+            self.shells.push(ch);
+            s.channel_success(ch)?;
+            s.data(ch, b"welcome$ ".to_vec())
+        }
+        async fn data(&mut self, ch: russh::ChannelId, data: &[u8], s: &mut russh::server::Session) -> Result<(), Self::Error> {
+            if self.shells.contains(&ch) {
+                return s.data(ch, data.to_vec());
+            }
+            self.input.entry(ch).or_default().extend_from_slice(data);
+            Ok(())
+        }
+        async fn channel_eof(&mut self, ch: russh::ChannelId, s: &mut russh::server::Session) -> Result<(), Self::Error> {
+            if let Some(input) = self.input.remove(&ch) {
+                s.data(ch, input)?;
+                s.exit_status_request(ch, 3)?;
+                s.close(ch)?;
+            }
+            Ok(())
+        }
+        async fn channel_close(&mut self, _: russh::ChannelId, _: &mut russh::server::Session) -> Result<(), Self::Error> {
+            self.closed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct TestSpawner(Arc<std::sync::atomic::AtomicUsize>);
+
+    #[async_trait]
+    impl SessionSpawner for TestSpawner {
+        async fn spawn_local(&self, _: &OpenLocalRequest, _: Arc<SessionHandle>) -> anyhow::Result<Arc<dyn SessionTransport>> {
+            unreachable!()
+        }
+        async fn spawn_ssh(&self, _: &OpenSshRequest, session: Arc<SessionHandle>) -> anyhow::Result<Arc<dyn SessionTransport>> {
+            let (ours, theirs) = tokio::io::duplex(1 << 16);
+            let key = russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[7; 32]);
+            let config = russh::server::Config { keys: vec![key.into()], ..Default::default() };
+            let server = TestServer { closed: self.0.clone(), ..Default::default() };
+            tokio::spawn(async move { russh::server::run_stream(Arc::new(config), theirs, server).await.unwrap().await });
+            let mut handle = russh::client::connect_stream(Default::default(), ours, SshHandler::for_tests()).await?;
+            assert!(handle.authenticate_none("me").await?.success());
+            let handle = Arc::new(handle);
+            let (cmd_tx, _) = mpsc::unbounded_channel();
+            Ok(Arc::new(SshTransport {
+                sftp: Arc::new(SshSftpClient::new(handle.clone())),
+                tunnels: Arc::new(SshTunnelManager::new(session.id.clone(), handle.clone())),
+                handle,
+                jump_handles: Vec::new(),
+                cmd_tx,
+                borrowed: false,
+            }))
+        }
+    }
+
+    async fn until(what: &str, ok: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("timed out: {what}");
+    }
+
+    #[tokio::test]
+    async fn commands_run_in_their_own_channels_and_the_user_can_take_their_terminal() {
+        let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mgr = ams_core::SessionManager::new(Default::default(), Default::default());
+        mgr.set_spawner(Arc::new(TestSpawner(closed.clone())));
+        let id = mgr.open_ssh(base_request()).await.unwrap().id.clone();
+        let session = mgr.get_session(&id).unwrap();
+        let exec = |command: &str, stdin: Option<&str>| {
+            let req = ExecRequest { command: command.into(), cwd: None, stdin: stdin.map(|s| s.as_bytes().to_vec()) };
+            mgr.start_exec(&session, ams_core::JobKind::Command, command.into(), req).unwrap()
+        };
+        let secs = Duration::from_secs(5);
+
+        // One that never ends holds up neither the others nor their exit codes. The input is
+        // larger than a channel's window.
+        let forever = exec("forever", None);
+        let big = "0123456789abcdef\n".repeat(20_000);
+        let (cat, quick) = (exec("cat", Some(&big)), exec("quick", None));
+        cat.wait(0, false, secs).await;
+        quick.wait(0, false, secs).await;
+        assert_eq!((cat.summary().exit_code, cat.summary().output_seq as usize), (Some(3), big.len()));
+        assert_eq!((quick.summary().exit_code, quick.read(0, 1024).text.as_str()), (Some(0), "ran quick"));
+        forever.wait(0, true, secs).await;
+        assert!(forever.is_running());
+
+        // Stopping it ends its channel, not the connection.
+        let before = closed.load(std::sync::atomic::Ordering::SeqCst);
+        forever.request_stop();
+        forever.wait(0, false, secs).await;
+        assert_eq!(forever.summary().status, ams_core::JobStatus::Stopped);
+        until("the server sees the channel close", || closed.load(std::sync::atomic::Ordering::SeqCst) > before).await;
+
+        // The terminal that showed them becomes a shell, and the next command opens another.
+        let view = mgr.session_ids().into_iter().filter_map(|i| mgr.get_session(&i)).find(|s| s.agent_view().is_some()).unwrap();
+        assert!(view.agent_only());
+        mgr.take_control(&view.id).await.unwrap();
+        assert!(!view.agent_only() && view.agent_view().is_none());
+        view.send_user_bytes(b"typed by hand").await.unwrap();
+        until("the shell answers", || view.read_screen(40).lines.iter().any(|l| l.contains("welcome$ typed by hand"))).await;
+        exec("quick", None).wait(0, false, secs).await;
+        assert!(!view.read_screen(40).lines.iter().rev().take(2).any(|l| l.contains("ran quick")));
+        assert_eq!(mgr.session_ids().len(), 3);
+
+        // Closing that shell leaves the connection open.
+        mgr.close_session(&view.id).await.unwrap();
+        let after = exec("quick", None);
+        after.wait(0, false, secs).await;
+        assert_eq!(after.summary().exit_code, Some(0));
     }
 }

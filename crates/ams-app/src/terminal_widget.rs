@@ -1835,8 +1835,57 @@ pub fn render_terminal_pane(
         }
     }
 
+    if session.agent_only() && !dead {
+        let ignored = !result.bytes_to_send.is_empty() || result.paste_requested;
+        result.bytes_to_send.clear();
+        result.paste_requested = false;
+        if agent_only_bar(ui, session, term_rect, ignored, atlas, theme) {
+            result.clicked = true;
+            actions.push(AppAction::TakeControl(session.id.clone()));
+        }
+    }
+
     let _ = cols;
     result
+}
+
+/// Says that the terminal is the agent's, with the button to type in it too. It lights up
+/// when the user types. Returns true when the button is pressed.
+fn agent_only_bar(ui: &mut egui::Ui, session: &SessionHandle, term_rect: Rect, typed: bool, atlas: &PixelIconAtlas, theme: &AppTheme) -> bool {
+    let id = egui::Id::NULL.with(("ams_agent_only", &session.id));
+    let now = ui.input(|i| i.time);
+    if typed {
+        ui.ctx().data_mut(|d| d.insert_temp(id, now));
+    }
+    let lit = ui.ctx().data(|d| d.get_temp::<f64>(id)).is_some_and(|t| now - t < 0.8);
+    if lit {
+        ui.ctx().request_repaint_after(Duration::from_millis(850));
+    }
+    let (text, button) = ui.fonts_mut(|f| {
+        (
+            f.layout_no_wrap("Only the AI types here".to_owned(), FontId::proportional(11.5), theme.fg_muted),
+            f.layout_no_wrap("Take control".to_owned(), FontId::proportional(11.5), theme.on_accent()),
+        )
+    });
+    let btn_w = button.size().x + 20.0;
+    // The button is what matters in a narrow pane.
+    let roomy = term_rect.width() > btn_w + text.size().x + 70.0;
+    let w = btn_w + 8.0 + if roomy { text.size().x + 38.0 } else { 0.0 };
+    let bar = Rect::from_min_size(Pos2::new(term_rect.right() - w - 10.0, term_rect.top() + 8.0), Vec2::new(w, 32.0));
+    let btn = Rect::from_min_size(Pos2::new(bar.right() - btn_w - 4.0, bar.top() + 4.0), Vec2::new(btn_w, 24.0));
+    // Over the terminal: clicks on the bar don't start a selection under it.
+    ui.interact(bar, id.with("bar"), Sense::click_and_drag());
+    let resp = ui.interact(btn, id.with("take"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Type here too. The agent keeps its access");
+    let p = ui.painter();
+    p.rect_filled(bar, CornerRadius::same(9), theme.bg_surface);
+    p.rect_stroke(bar, CornerRadius::same(9), Stroke::new(1.0, if lit { theme.accent } else { theme.border }), egui::StrokeKind::Inside);
+    if roomy {
+        atlas.paint_colored(p, PixelIcon::AiRobot, Rect::from_center_size(Pos2::new(bar.left() + 16.0, bar.center().y), Vec2::splat(14.0)), theme.accent);
+        p.galley_with_override_text_color(Pos2::new(bar.left() + 29.0, bar.center().y - text.size().y * 0.5), text, if lit { theme.fg_primary } else { theme.fg_muted });
+    }
+    p.rect_filled(btn, CornerRadius::same(7), if resp.hovered() { theme.accent.gamma_multiply(0.88) } else { theme.accent });
+    p.galley(btn.center() - button.size() * 0.5, button, theme.on_accent());
+    resp.clicked()
 }
 
 /// Handles keyboard shortcuts while a terminal session is disconnected/exited:

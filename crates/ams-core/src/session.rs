@@ -1,5 +1,6 @@
-use std::collections::{HashSet, VecDeque};
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -11,6 +12,7 @@ use tokio::sync::{Notify, broadcast};
 use uuid::Uuid;
 
 use crate::ansi::strip_ansi;
+use crate::jobs::{AgentView, ExecRequest, Job, JobKind, JobList};
 use crate::output_ring::{OutputRing, OutputSlice};
 use crate::sftp::SftpClient;
 use crate::snippets::{SavedSnippet, SnippetStore};
@@ -130,6 +132,9 @@ pub struct SessionSummary {
     pub output_seq: u64,
     pub has_sftp: bool,
     pub ai_active_recently: bool,
+    /// The session whose agent commands this one shows. Not a session agents can use.
+    #[serde(skip)]
+    pub agent_view_of: Option<SessionId>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -282,6 +287,15 @@ pub trait SessionTransport: Send + Sync {
     async fn exec_command(&self, _command: &str, _timeout: Duration) -> anyhow::Result<String> {
         anyhow::bail!("Background command execution is not supported by this session")
     }
+    /// Opens another interactive shell on the same connection, writing to `session`.
+    async fn open_shell(&self, _session: Arc<SessionHandle>) -> anyhow::Result<Arc<dyn SessionTransport>> {
+        anyhow::bail!("This session cannot open another shell")
+    }
+    /// Runs a command outside the interactive shell, writing its output to `job` until it ends
+    /// or `job.stopped()` resolves. Returns its exit code, when there is one.
+    async fn run_exec(&self, _req: ExecRequest, _job: Arc<Job>) -> anyhow::Result<Option<i32>> {
+        anyhow::bail!("This session cannot run commands outside its terminal")
+    }
 }
 
 #[async_trait]
@@ -317,6 +331,9 @@ pub struct SessionHandle {
     transport: RwLock<Option<Arc<dyn SessionTransport>>>,
     last_ai_activity: RwLock<Option<Instant>>,
     pub created_at: DateTime<Utc>,
+    agent_view: OnceLock<Arc<AgentView>>,
+    /// Opened by an agent and not taken over: what the user types isn't sent.
+    agent_only: AtomicBool,
 }
 
 impl SessionHandle {
@@ -345,7 +362,30 @@ impl SessionHandle {
             transport: RwLock::new(None),
             last_ai_activity: RwLock::new(None),
             created_at: Utc::now(),
+            agent_view: OnceLock::new(),
+            agent_only: AtomicBool::new(false),
         })
+    }
+
+    /// Set when this terminal only shows what agents run on another session.
+    pub fn agent_view(&self) -> Option<&Arc<AgentView>> {
+        self.agent_view.get().filter(|v| !v.is_released())
+    }
+
+    pub fn agent_only(&self) -> bool {
+        self.agent_only.load(Ordering::Relaxed)
+    }
+
+    pub fn set_agent_only(&self, on: bool) {
+        self.agent_only.store(on, Ordering::Relaxed);
+    }
+
+    /// Input from the user: dropped while the terminal is the agent's.
+    pub async fn send_user_bytes(&self, bytes: &[u8]) -> anyhow::Result<()> {
+        if self.agent_only() {
+            return Ok(());
+        }
+        self.send_bytes(bytes).await
     }
 
     pub fn set_transport(&self, transport: Arc<dyn SessionTransport>) {
@@ -461,6 +501,10 @@ impl SessionHandle {
         transport.exec_command(command, timeout).await
     }
 
+    fn connected_transport(&self) -> anyhow::Result<Arc<dyn SessionTransport>> {
+        self.transport.read().clone().ok_or_else(|| anyhow::anyhow!("Session transport is not connected"))
+    }
+
     pub fn touch_ai_activity(&self) {
         *self.last_ai_activity.write() = Some(Instant::now());
         self.terminal.bump_dirty();
@@ -486,6 +530,7 @@ impl SessionHandle {
             // What the `sftp_*` tools can use, which is what agents read this for.
             has_sftp: self.agent_sftp().is_some(),
             ai_active_recently: self.is_ai_active_recently(),
+            agent_view_of: self.agent_view().map(|v| v.of.clone()),
             created_at: self.created_at,
         }
     }
@@ -899,6 +944,40 @@ pub fn encode_keys(keys: &[String]) -> Vec<u8> {
     out
 }
 
+/// Behind an agent view there is no program: nothing is sent anywhere. Its files and server
+/// facts are those of the session it belongs to.
+struct ViewTransport {
+    of: Weak<SessionHandle>,
+}
+
+#[async_trait]
+impl SessionTransport for ViewTransport {
+    fn sftp(&self) -> Option<Arc<dyn SftpClient>> {
+        self.of.upgrade().and_then(|s| s.sftp())
+    }
+    async fn exec_command(&self, command: &str, timeout: Duration) -> anyhow::Result<String> {
+        self.of.upgrade().ok_or_else(|| anyhow::anyhow!("The session is closed"))?.exec_background(command, timeout).await
+    }
+    async fn write(&self, _data: &[u8]) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn resize(&self, _cols: u16, _rows: u16) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn close(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// What `SessionManager::reload_config` read.
+#[derive(Debug, Clone, Serialize)]
+pub struct ReloadReport {
+    pub saved_sessions: usize,
+    pub snippets: usize,
+    /// Files with values this version couldn't read (kept as they were, or skipped).
+    pub partly_read: Vec<String>,
+}
+
 pub struct SessionManager {
     sessions: RwLock<Vec<Arc<SessionHandle>>>,
     saved_store: RwLock<SessionStore>,
@@ -912,6 +991,7 @@ pub struct SessionManager {
     event_tx: broadcast::Sender<Arc<AgentEvent>>,
     ui_wakeup: RwLock<Option<WakeupHook>>,
     active_session_id: RwLock<Option<SessionId>>,
+    jobs: JobList,
     #[cfg(test)]
     saved_store_path: RwLock<Option<std::path::PathBuf>>,
 }
@@ -934,6 +1014,7 @@ impl SessionManager {
             event_tx,
             ui_wakeup: RwLock::new(None),
             active_session_id: RwLock::new(None),
+            jobs: JobList::default(),
             #[cfg(test)]
             saved_store_path: RwLock::new(None),
         })
@@ -1020,14 +1101,14 @@ impl SessionManager {
     pub fn upsert_saved_session(&self, session: SavedSession) -> anyhow::Result<()> {
         let mut store = self.saved_store.write();
         store.upsert(session);
-        store.save_default()
+        self.persist_saved_store(&store)
     }
 
     pub fn delete_saved_session(&self, id: &str) -> anyhow::Result<bool> {
         let mut store = self.saved_store.write();
         let removed = store.remove(id);
         if removed {
-            store.save_default()?;
+            self.persist_saved_store(&store)?;
         }
         Ok(removed)
     }
@@ -1052,6 +1133,195 @@ impl SessionManager {
             store.save_default()?;
         }
         Ok(added)
+    }
+
+    /// Folders of saved sessions with how many sessions each has, empty ones included.
+    pub fn session_folders(&self) -> BTreeMap<String, usize> {
+        let store = self.saved_store.read();
+        let mut out: BTreeMap<String, usize> = store.folders.iter().map(|f| (f.clone(), 0)).collect();
+        for s in store.sessions.iter().filter(|s| !s.folder.trim().is_empty()) {
+            *out.entry(s.folder.trim().to_string()).or_default() += 1;
+        }
+        out
+    }
+
+    pub fn create_session_folder(&self, name: &str) -> anyhow::Result<()> {
+        let name = name.trim();
+        if name.is_empty() {
+            anyhow::bail!("A folder needs a name");
+        }
+        if self.session_folders().contains_key(name) {
+            anyhow::bail!("There is already a folder named '{name}'");
+        }
+        let mut store = self.saved_store.write();
+        store.folders.push(name.to_string());
+        self.persist_saved_store(&store)
+    }
+
+    /// Renames a folder, or with `to` empty removes it leaving its sessions ungrouped. Returns
+    /// how many sessions moved.
+    pub fn rename_session_folder(&self, from: &str, to: &str) -> anyhow::Result<usize> {
+        let (from, to) = (from.trim(), to.trim());
+        let folders = self.session_folders();
+        if from.is_empty() || !folders.contains_key(from) {
+            anyhow::bail!("There is no folder named '{from}'");
+        }
+        if folders.contains_key(to) {
+            anyhow::bail!("There is already a folder named '{to}'");
+        }
+        let mut store = self.saved_store.write();
+        store.folders.retain(|f| f != from);
+        let mut moved = 0;
+        for s in store.sessions.iter_mut().filter(|s| s.folder.trim() == from) {
+            s.folder = to.to_string();
+            moved += 1;
+        }
+        if moved == 0 && !to.is_empty() {
+            store.folders.push(to.to_string());
+        }
+        self.persist_saved_store(&store)?;
+        Ok(moved)
+    }
+
+    /// Reads settings, saved sessions and snippets from disk again and applies them. Nothing
+    /// changes if one of the files can't be read. The agent server's own settings (port, token,
+    /// allowed tools) keep their value: an agent that can write files can call this.
+    pub fn reload_config(&self) -> anyhow::Result<ReloadReport> {
+        use crate::storage::{parse_lenient, preserve_unreadable, sessions_file_path, settings_file_path, snippets_file_path};
+        fn read<T: Serialize + serde::de::DeserializeOwned>(path: Option<std::path::PathBuf>, base: T, lossy: &mut Vec<String>) -> anyhow::Result<Option<T>> {
+            let path = path.ok_or_else(|| anyhow::anyhow!("Could not resolve configuration directory"))?;
+            let text = match std::fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => anyhow::bail!("Cannot read {}: {err}", path.display()),
+            };
+            let (value, dropped) = parse_lenient(&text, base).ok_or_else(|| anyhow::anyhow!("{} is not valid TOML; nothing was reloaded", path.display()))?;
+            if dropped {
+                preserve_unreadable(&path);
+                lossy.push(path.file_name().unwrap_or_default().to_string_lossy().into_owned());
+            }
+            Ok(Some(value))
+        }
+        let mut partly_read = Vec::new();
+        let current = self.settings();
+        let settings = read(settings_file_path(), (*current).clone(), &mut partly_read)?;
+        let sessions = read(sessions_file_path(), SessionStore::default(), &mut partly_read)?;
+        let snippets = read(snippets_file_path(), SnippetStore::default(), &mut partly_read)?;
+        if let Some(mut s) = settings {
+            s.agent_port = current.agent_port;
+            s.agent_enabled = current.agent_enabled;
+            s.agent_require_token = current.agent_require_token;
+            s.agent_token = current.agent_token.clone();
+            s.agent_disabled_tools = current.agent_disabled_tools.clone();
+            *self.settings.write() = Arc::new(s);
+        }
+        if let Some(s) = sessions {
+            *self.saved_store.write() = s;
+        }
+        if let Some(s) = snippets {
+            *self.snippet_store.write() = s;
+        }
+        self.wakeup_ui();
+        Ok(ReloadReport {
+            saved_sessions: self.saved_store.read().sessions.len(),
+            snippets: self.snippet_store.read().snippets.len(),
+            partly_read,
+        })
+    }
+
+    /// Runs a command in its own channel of a session, apart from its terminal.
+    pub fn start_exec(&self, session: &Arc<SessionHandle>, kind: JobKind, title: String, req: ExecRequest) -> anyhow::Result<Arc<Job>> {
+        let transport = session.connected_transport()?;
+        self.start_job(session, kind, title, |job| {
+            job.announce(&req.command, req.stdin.as_deref());
+            async move { transport.run_exec(req, job).await }
+        })
+    }
+
+    /// The terminal that shows what agents run on `session` apart from its shell. The UI gives
+    /// it a tab like to any new session; closing it only hides what was printed.
+    pub fn agent_view_for(&self, session: &Arc<SessionHandle>) -> Arc<AgentView> {
+        let mut sessions = self.sessions.write();
+        if let Some(view) = sessions.iter().filter_map(|s| s.agent_view()).find(|v| v.of == session.id) {
+            return view.clone();
+        }
+        let handle = SessionHandle::new(
+            format!("agt-{}", &Uuid::new_v4().simple().to_string()[..6]),
+            format!("Agent \u{b7} {}", session.base_title()),
+            session.kind.clone(),
+            session.shell_type.clone(),
+            120,
+            36,
+            self.settings.read().scrollback_lines,
+            self.ui_wakeup.read().clone(),
+        );
+        handle.set_transport(Arc::new(ViewTransport { of: Arc::downgrade(session) }));
+        handle.set_agent_only(true);
+        let view = Arc::new(AgentView::new(session.id.clone(), handle.terminal.clone()));
+        let _ = handle.agent_view.set(view.clone());
+        sessions.push(handle);
+        view
+    }
+
+    /// Gives the user control of a terminal an agent opened. One that only showed the agent's
+    /// commands gets a shell of its own, on the same connection.
+    pub async fn take_control(&self, id: &str) -> anyhow::Result<()> {
+        let session = self.get_session(id).ok_or_else(|| anyhow::anyhow!("This terminal is closed"))?;
+        if !session.agent_only.swap(false, Ordering::Relaxed) {
+            return Ok(());
+        }
+        let Some(view) = session.agent_view().cloned() else {
+            self.wakeup_ui();
+            return Ok(());
+        };
+        view.note("Taken over by the user. What the agent runs next opens another tab");
+        view.set_released(true);
+        let shell = match &session.kind {
+            SessionKind::Ssh { .. } => match self.get_session(&view.of).and_then(|s| s.connected_transport().ok()) {
+                Some(connection) => connection.open_shell(session.clone()).await,
+                None => Err(anyhow::anyhow!("The connection this terminal showed is closed")),
+            },
+            SessionKind::Local { shell, .. } => {
+                let (cols, rows) = session.terminal.dimensions();
+                let cwd = self.get_session(&view.of).and_then(|s| s.detected_cwd());
+                let req = OpenLocalRequest { shell: Some(shell.hint()), cwd, cols: Some(cols), rows: Some(rows), ..Default::default() };
+                let spawner = self.spawner.read().clone();
+                match spawner {
+                    Some(s) => s.spawn_local(&req, session.clone()).await,
+                    None => Err(anyhow::anyhow!("No SessionSpawner registered")),
+                }
+            }
+        };
+        match shell {
+            Ok(transport) => session.set_transport(transport),
+            Err(err) => {
+                view.set_released(false);
+                session.set_agent_only(true);
+                self.wakeup_ui();
+                return Err(err);
+            }
+        }
+        self.wakeup_ui();
+        Ok(())
+    }
+
+    pub fn start_job<F>(&self, session: &Arc<SessionHandle>, kind: JobKind, title: String, work: impl FnOnce(Arc<Job>) -> F) -> anyhow::Result<Arc<Job>>
+    where
+        F: Future<Output = anyhow::Result<Option<i32>>> + Send + 'static,
+    {
+        let hook = self.ui_wakeup.read().clone();
+        let wake = move || {
+            if let Some(hook) = &hook {
+                hook(Wake::State);
+            }
+        };
+        let job = self.jobs.start(&session.id, kind, title, Some(self.agent_view_for(session)), work, wake)?;
+        self.wakeup_ui();
+        Ok(job)
+    }
+
+    pub fn jobs(&self) -> &JobList {
+        &self.jobs
     }
 
     pub fn snippets(&self) -> Vec<SavedSnippet> {
@@ -1601,6 +1871,7 @@ impl SessionManager {
             }
         };
         if let Some(sess) = removed {
+            self.jobs.stop_all(Some(id));
             let _ = sess.close().await;
             let mut active = self.active_session_id.write();
             if active.as_deref() == Some(id) {
@@ -1615,12 +1886,17 @@ impl SessionManager {
     }
 
     pub async fn close_all_sessions(&self) {
+        self.jobs.stop_all(None);
         let list = {
             let mut guard = self.sessions.write();
             std::mem::take(&mut *guard)
         };
         for sess in list {
             let _ = sess.close().await;
+        }
+        // Local commands are ended by their jobs: leave none behind when the app closes.
+        for job in self.jobs.all() {
+            job.wait(0, false, Duration::from_millis(500)).await;
         }
     }
 }
@@ -1660,6 +1936,30 @@ mod tests {
         assert_eq!(mgr.session_ids(), vec![tab.id.clone()]);
         assert!(mgr.close_session(&tab.id).await.unwrap());
         assert!(mgr.session_ids().is_empty());
+    }
+
+    #[test]
+    fn session_folders_can_be_empty_renamed_and_removed() {
+        let path = std::env::temp_dir().join(format!("ams-folders-{}.toml", Uuid::new_v4().simple()));
+        let mut store = SessionStore::default();
+        let mut s = SavedSession::new_ssh("db", "10.0.0.5", 22, "me");
+        s.folder = "Prod".into();
+        store.upsert(s);
+        let mgr = SessionManager::new(store, AppSettings::default());
+        *mgr.saved_store_path.write() = Some(path.clone());
+
+        mgr.create_session_folder(" Lab ").unwrap();
+        assert!(mgr.create_session_folder("Prod").is_err());
+        assert_eq!(mgr.rename_session_folder("Prod", "West").unwrap(), 1);
+        assert_eq!(mgr.rename_session_folder("Lab", "Test").unwrap(), 0);
+        assert!(mgr.rename_session_folder("West", "Test").is_err());
+        let on_disk = SessionStore::load_from_path(&path).unwrap();
+        assert_eq!((on_disk.folders, on_disk.sessions[0].folder.as_str()), (vec!["Test".to_string()], "West"));
+
+        assert_eq!(mgr.rename_session_folder("West", "").unwrap(), 1);
+        assert_eq!(mgr.session_folders(), BTreeMap::from([("Test".to_string(), 0)]));
+        assert_eq!(mgr.saved_sessions().len(), 1);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

@@ -392,6 +392,9 @@ pub fn load_lenient<T: Serialize + serde::de::DeserializeOwned>(path: &Path, bas
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SessionStore {
+    /// Folders created on their own: one with sessions exists because they name it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<String>,
     #[serde(default)]
     pub sessions: Vec<SavedSession>,
 }
@@ -777,6 +780,8 @@ pub struct AppSettings {
     pub agent_enabled: bool,
     pub agent_require_token: bool,
     pub agent_token: String,
+    /// MCP tools the user turned off, by name.
+    pub agent_disabled_tools: Vec<String>,
     pub right_click_paste: bool,
     pub copy_on_select: bool,
     pub highlight_output: bool,
@@ -969,6 +974,7 @@ impl Default for AppSettings {
             agent_enabled: true,
             agent_require_token: false,
             agent_token: Uuid::new_v4().simple().to_string(),
+            agent_disabled_tools: Vec::new(),
             right_click_paste: true,
             copy_on_select: false,
             highlight_output: true,
@@ -1464,6 +1470,13 @@ frosted_glass = false
     }
 
     #[test]
+    fn a_sessions_file_without_folders_still_loads() {
+        let old = "[[sessions]]\nid = \"a\"\nname = \"db\"\nfolder = \"Prod\"\n";
+        let (store, lossy) = parse_lenient(old, SessionStore::default()).unwrap();
+        assert!(!lossy && store.folders.is_empty() && store.sessions.len() == 1);
+    }
+
+    #[test]
     fn one_bad_saved_session_does_not_lose_the_others() {
         let text = r#"
 [[sessions]]
@@ -1635,6 +1648,7 @@ font_size = 13.0
         assert!(parsed.ssh_telemetry);
         assert!(parsed.highlight_output);
         assert!(parsed.collapsed_session_folders.is_empty());
+        assert!(parsed.agent_disabled_tools.is_empty());
 
         let mut custom = AppSettings::default();
         custom.explorer_density = ExplorerDensity::Comfortable;

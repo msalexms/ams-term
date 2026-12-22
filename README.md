@@ -54,8 +54,9 @@ the original line numbers, jump to the next `ERROR` / `WARN`, or go to a time.
 ### Built for AI agents
 ams-term runs an **MCP server**, so Claude Code, Cursor, OpenCode and other agents can list your
 sessions, run commands, read the screen and read or write remote files. The **AI Hub** shows
-every call as it happens and lets you switch the agents between full access, read only and
-paused.
+every call as it happens, and you choose in the settings which tools agents get and whether
+they have full access, read only access or none. What they run shows in a terminal, and
+**Take control** lets you type in it too.
 
 <img src="docs/screenshots/ai-hub.png" alt="AI Hub listing recent agent calls (run_command, read_screen, sftp_list, sftp_read) beside the terminals they ran in" width="900">
 
@@ -119,17 +120,19 @@ paused.
 
 ### AI agents (MCP)
 - An **MCP Streamable HTTP** endpoint at `http://127.0.0.1:7878/mcp`, plus an `ams-term-mcp.exe` stdio bridge and CLI.
-- **19 tools**, including:
-  - `list_sessions`, `open_local_session`, `open_ssh_session`;
-  - `run_command`, `read_screen`, `read_output_since`;
-  - `send_input`, `send_keys`, `wait_for_output`;
-  - `sftp_list/read/write/upload/download/mkdir/delete`.
+- **33 tools**. You choose which ones agents get, by group or one by one:
+  - sessions: `list_sessions`, `open_local_session`, `open_ssh_session`, `close_session`;
+  - the terminal: `run_command`, `read_screen`, `read_output_since`, `send_input`, `send_keys`, `wait_for_output`, `resize_session`;
+  - independent commands: `exec_command`, `follow_log`, `read_job`, `list_jobs`, `stop_job`;
+  - files: `sftp_list/read/write/upload/download/mkdir/delete` and `sync_directory`;
+  - saved profiles and folders: `list_saved_sessions`, `save_session_profile`, `delete_session_profile`, `list_session_folders`, `manage_session_folder`;
+  - snippets and settings: `list_snippets`, `save_snippet`, `delete_snippet`, `reload_config`.
 - `run_command` wraps each command in a shell-aware sentinel. That gives exact exit codes and clean, ANSI-stripped output. On SSH sessions the wrapper is hidden from the terminal you watch: you see the plain command and its output.
-- The **AI Hub** panel has:
-  - a live permission guard (`Full`, `Read only`, `Paused`);
-  - an optional Bearer token;
-  - copy-ready client configs;
-  - an activity feed of agent calls: status, duration and session at a glance, a filter, and "Issues" for blocked or failed calls. Click a call to see its request (passwords masked) and the response the agent got.
+- `exec_command` runs apart from the terminal, on another channel of the same SSH connection, so several commands can run at once. With `background` it returns a job id to read or stop later. It has no TTY: interactive programs need `run_command` or `send_input`.
+- `sync_directory` compares a local and a remote folder and copies only what changed. It only reports what it would do unless called with `dry_run: false`, and deletes extra files only with `delete: true`.
+- Independent commands and their output show live in an "Agent" tab. Terminals an agent opens are its own until you press **Take control**.
+- The **AI Hub** panel lists running jobs, with their live output and a stop button, and the agents' calls: status, duration, a filter, and "Issues" for blocked or failed calls. Click a call to see its request (passwords masked) and the response the agent got.
+- **Settings > AI agents** has the permission guard (`Full`, `Read only`, `Paused`), an optional Bearer token, copy-ready client configs and the list of tools.
 
 ### Look & feel
 - **21 themes** and **8 icon styles**.
@@ -184,7 +187,7 @@ All of them can be rebound in **Settings → Shortcuts**.
 
 ## Connecting AI agents (MCP)
 
-Start `ams-term.exe` first. It serves MCP on `http://127.0.0.1:7878/mcp`. If that port is busy it uses the next free one, which `ams-term-mcp.exe` finds through `%LOCALAPPDATA%\amstech\ams-term\data\runtime.json`. The **AI Hub** panel has copy-ready configs for each client.
+Start `ams-term.exe` first. It serves MCP on `http://127.0.0.1:7878/mcp`. If that port is busy it uses the next free one, which `ams-term-mcp.exe` finds through `%LOCALAPPDATA%\amstech\ams-term\data\runtime.json`. **Settings > AI agents** has copy-ready configs for each client.
 
 **Claude Code / Cursor (HTTP)**
 

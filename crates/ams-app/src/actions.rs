@@ -345,11 +345,15 @@ pub enum AppAction {
     },
     DuplicateSavedSession(String),
     ToggleFavorite(String),
+    /// Lets the user type in a terminal an agent opened.
+    TakeControl(SessionId),
     SetSessionColor { id: String, color: u8 },
     MoveSessionToFolder { id: String, folder: String },
     OpenSessionEditor(Option<SavedSession>),
     /// Folds or unfolds a group of saved sessions (`""` is the ungrouped one).
     ToggleSessionFolder(String),
+    /// Removes a folder of saved sessions; they stay, ungrouped.
+    RemoveSessionFolder(String),
     /// Opens a new SSH session in this group.
     NewSessionInFolder(String),
     EditFailedSsh(SessionId),
@@ -550,6 +554,10 @@ pub enum AppAction {
     CheckForUpdates,
     OpenUrl(String),
     OpenFolder(String),
+    /// The settings window, on the page of the MCP server.
+    OpenAgentSettings,
+    /// Reads settings, sessions and snippets from disk again.
+    ReloadConfig,
 
     // Appearance / AI / Modals
     CopyText {

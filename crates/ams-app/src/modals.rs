@@ -47,6 +47,12 @@ pub struct SettingsModalState {
     pub update: UpdateUi,
     /// Text typed in the settings search box.
     pub search: String,
+    /// Port the MCP server listens on now; 0 when it is off.
+    pub agent_port: u16,
+    /// The client whose config is shown.
+    agent_client: usize,
+    /// The group of tools unfolded in the AI agents tab.
+    agent_group: Option<&'static str>,
 }
 
 /// Every setting (and card) by title, so the search box can jump to it:
@@ -94,6 +100,7 @@ const SETTINGS_INDEX: &[(&str, &str, SettingsTab)] = &[
     ("What's new", "Help & local data", SettingsTab::About),
     ("Backups folder", "Help & local data", SettingsTab::About),
     ("Settings folder", "Help & local data", SettingsTab::About),
+    ("Reload from disk", "Help & local data", SettingsTab::About),
     ("Enable local agent server", "Local MCP server", SettingsTab::Agents),
     ("Layout", "Layout", SettingsTab::Appearance),
     ("Theme", "Theme", SettingsTab::Appearance),
@@ -114,6 +121,10 @@ const SETTINGS_INDEX: &[(&str, &str, SettingsTab)] = &[
     ("Help & local data", "Help & local data", SettingsTab::About),
     ("Local MCP server", "Local MCP server", SettingsTab::Agents),
     ("Access control", "Access control", SettingsTab::Agents),
+    ("What agents can do", "Access control", SettingsTab::Agents),
+    ("Require Bearer token", "Access control", SettingsTab::Agents),
+    ("Connect a client", "Connect a client", SettingsTab::Agents),
+    ("Tools agents can use", "Tools agents can use", SettingsTab::Agents),
 ];
 
 /// Extra words people may search for, mapped to a setting's title.
@@ -146,6 +157,11 @@ const SETTINGS_ALIASES: &[(&str, &str)] = &[
     ("zoom", "Font size"),
     ("mcp", "Enable local agent server"),
     ("agent", "Enable local agent server"),
+    ("claude", "Connect a client"),
+    ("cursor ide", "Connect a client"),
+    ("opencode", "Connect a client"),
+    ("permission", "What agents can do"),
+    ("read only", "What agents can do"),
     ("update", "Check for updates on startup"),
     ("known hosts", "Trusted servers"),
     ("tabs", "Restore tabs on startup"),
@@ -3496,11 +3512,30 @@ fn settings_section_body(
                     ) {
                         actions.push(AppAction::OpenFolder(dir.to_string_lossy().into_owned()));
                     }
+                    card_divider(ui, theme);
+                    if settings_action_row(
+                        ui,
+                        "Reload from disk",
+                        Some("Applies settings, sessions and snippets edited outside the app, without restarting."),
+                        "Reload",
+                        theme,
+                    ) {
+                        actions.push(AppAction::ReloadConfig);
+                    }
                 }
             });
         }
         SettingsTab::Agents => {
             settings_card(ui, Some("Local MCP server"), theme, |ui| {
+                let port = modal.agent_port;
+                let url = format!("http://127.0.0.1:{port}/mcp");
+                let state = if port == 0 { "Not running".to_string() } else { format!("Running at {url}") };
+                if port == 0 {
+                    settings_row_layout(ui, "Status", Some(&state), 1.0, theme, |_| {});
+                } else if settings_action_row(ui, "Status", Some(&state), "Copy URL", theme) {
+                    actions.push(AppAction::CopyText { text: url, toast: "Copied the MCP address".to_string() });
+                }
+                card_divider(ui, theme);
                 if let Some(v) = settings_toggle_row(
                     ui,
                     "Enable local agent server",
@@ -3545,21 +3580,140 @@ fn settings_section_body(
                 }
             });
 
-            settings_card(ui, Some("Access control"), theme, |ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(
-                            "Permission level, bearer token and MCP client snippets live in the AI Hub \
-                             tab of the Sessions sidebar (robot icon in the dock).",
-                        )
-                        .size(11.5)
-                        .color(theme.fg_muted),
-                    )
-                    .wrap_mode(egui::TextWrapMode::Wrap),
-                );
-            });
+            agent_access_card(ui, settings, manager, theme, actions);
+            agent_client_card(ui, modal, settings, atlas, theme, actions);
+            agent_tools_card(ui, modal, settings, manager, theme);
         }
     }
+}
+
+fn agent_access_card(ui: &mut Ui, settings: &ams_core::AppSettings, manager: &Arc<SessionManager>, theme: &AppTheme, actions: &mut Vec<AppAction>) {
+    use ams_core::AgentPermissionMode::{FullAccess, Paused, ReadOnly};
+    settings_card(ui, Some("Access control"), theme, |ui| {
+        let modes = [FullAccess, ReadOnly, Paused];
+        let current = modes.iter().position(|m| *m == manager.permission_mode()).unwrap_or(0);
+        if let Some(i) = settings_choice_row(
+            ui,
+            "What agents can do",
+            Some("Read only lets them look but not act; Paused blocks everything. Also in the MCP menu of the status bar. Full again at each start."),
+            &["Full", "Read only", "Paused"],
+            current,
+            theme,
+        ) {
+            actions.push(AppAction::SetPermissionMode(modes[i]));
+        }
+        card_divider(ui, theme);
+        if let Some(v) = settings_toggle_row(
+            ui,
+            "Require Bearer token",
+            Some("Clients must send this app's token. The configs below include it."),
+            settings.agent_require_token,
+            theme,
+        ) {
+            actions.push(AppAction::SetRequireToken(v));
+        }
+        if settings.agent_require_token {
+            let shown: String = settings.agent_token.chars().take(8).collect();
+            if settings_action_row(ui, "Token", Some(&format!("{shown}\u{2026}")), "Copy token", theme) {
+                actions.push(AppAction::CopyText { text: settings.agent_token.clone(), toast: "Copied Bearer token".to_string() });
+            }
+        }
+    });
+}
+
+fn agent_client_card(ui: &mut Ui, modal: &mut SettingsModalState, settings: &ams_core::AppSettings, atlas: &PixelIconAtlas, theme: &AppTheme, actions: &mut Vec<AppAction>) {
+    settings_card(ui, Some("Connect a client"), theme, |ui| {
+        let token = settings.agent_require_token.then_some(settings.agent_token.as_str());
+        let port = if modal.agent_port == 0 { settings.agent_port } else { modal.agent_port };
+        let configs = ams_agent::mcp_config_snippets(port, token);
+        let clients = [("Claude Code", &configs.claude_code), ("Cursor", &configs.cursor), ("OpenCode", &configs.opencode), ("HTTP address", &configs.http_url)];
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            for (i, (label, _)) in clients.iter().enumerate() {
+                if choice_chip(ui, label, modal.agent_client == i, theme).clicked() {
+                    modal.agent_client = i;
+                }
+            }
+        });
+        ui.add_space(6.0);
+        let (label, text) = clients[modal.agent_client.min(clients.len() - 1)];
+        egui::Frame::new()
+            .fill(theme.bg_terminal)
+            .stroke(Stroke::new(1.0, theme.border))
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_top(|ui| {
+                    let w = ui.available_width() - 32.0;
+                    ui.allocate_ui(Vec2::new(w, 0.0), |ui| {
+                        ui.set_width(w);
+                        let color = if theme.is_dark_term { theme.term_fg } else { theme.fg_primary };
+                        ui.add(egui::Label::new(RichText::new(text.as_str()).size(11.0).monospace().color(color)).selectable(true));
+                    });
+                    if icon_button(ui, atlas, PixelIcon::Copy, 13.0, "Copy").clicked() {
+                        actions.push(AppAction::CopyText { text: text.clone(), toast: format!("Copied the {label} config") });
+                    }
+                });
+            });
+        ui.add_space(6.0);
+    });
+}
+
+/// Turns MCP tools on and off, by group or one by one.
+fn agent_tools_card(ui: &mut Ui, modal: &mut SettingsModalState, settings: &ams_core::AppSettings, manager: &Arc<SessionManager>, theme: &AppTheme) {
+    let off = &settings.agent_disabled_tools;
+    let set = |names: Vec<&'static str>, on: bool| {
+        manager.update_settings(|s| {
+            s.agent_disabled_tools.retain(|t| !names.contains(&t.as_str()));
+            if !on {
+                s.agent_disabled_tools.extend(names.iter().map(|n| n.to_string()));
+            }
+        });
+    };
+    settings_card(ui, Some("Tools agents can use"), theme, |ui| {
+        ui.add_space(4.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new("A tool that is off is blocked at once. Agents already connected see the new list when they reconnect; fewer tools also take less of their context.")
+                    .size(11.0)
+                    .color(theme.fg_muted),
+            )
+            .wrap_mode(egui::TextWrapMode::Wrap),
+        );
+        for (group, tools) in ams_agent::tool_catalog() {
+            card_divider(ui, theme);
+            let on = tools.iter().filter(|t| !off.iter().any(|o| o == t.name)).count();
+            let open = modal.agent_group == Some(group);
+            let (_, toggled) = settings_row_layout(ui, group, Some(&format!("{on} of {} on", tools.len())), 116.0, theme, |ui| {
+                if mini_button(ui, if open { "Hide" } else { "Choose" }, 70.0, open, theme).clicked() {
+                    modal.agent_group = (!open).then_some(*group);
+                }
+                ui.add_space(8.0);
+                toggle_switch(ui, on > 0, theme)
+            });
+            if toggled {
+                set(tools.iter().map(|t| t.name).collect(), on == 0);
+            }
+            if open {
+                for t in tools {
+                    let first = t.description.split_inclusive(['.', ':']).next().unwrap_or(t.description).trim_end_matches(':');
+                    let desc = format!("{}{first}", if t.is_write { "" } else { "Only reads. " });
+                    let is_on = !off.iter().any(|o| o == t.name);
+                    let v = ui
+                        .horizontal(|ui| {
+                            ui.add_space(14.0);
+                            ui.vertical(|ui| settings_toggle_row(ui, t.name, Some(&desc), is_on, theme)).inner
+                        })
+                        .inner;
+                    if let Some(v) = v {
+                        set(vec![t.name], v);
+                    }
+                }
+            }
+        }
+    });
 }
 
 fn shortcut_label(manager: &Arc<SessionManager>, id: &str) -> String {
@@ -4478,48 +4632,51 @@ fn settings_toggle_row(
     value: bool,
     theme: &AppTheme,
 ) -> Option<bool> {
-    let (_, clicked) = settings_row_layout(ui, title, desc, 38.0, theme, |ui| {
-        let sw = 38.0;
-        let sh = 22.0;
-        let (track, response) = ui.allocate_exact_size(Vec2::new(sw, sh), Sense::click());
-        let painter = ui.painter();
-        let track_fill = if value { theme.accent } else { theme.bg_rail };
-        painter.rect_filled(track, CornerRadius::same(11), track_fill);
-        painter.rect_stroke(
-            track,
-            CornerRadius::same(11),
-            Stroke::new(
-                1.0,
-                if value {
-                    theme.accent
-                } else if response.hovered() {
-                    theme.accent.gamma_multiply(0.6)
-                } else {
-                    theme.border
-                },
-            ),
-            StrokeKind::Inside,
-        );
-        let knob_x = if value {
-            track.right() - 11.0
-        } else {
-            track.left() + 11.0
-        };
-        // The knob must stand out from the track in either state, whatever the accent colour is.
-        let lum = |c: Color32| 0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32;
-        let knob = if value {
-            if lum(theme.accent) > 140.0 {
-                Color32::from_rgb(24, 24, 28)
-            } else {
-                Color32::WHITE
-            }
-        } else {
-            theme.fg_muted
-        };
-        painter.circle_filled(Pos2::new(knob_x, track.center().y), 8.0, knob);
-        response.on_hover_cursor(CursorIcon::PointingHand).clicked()
-    });
+    let (_, clicked) = settings_row_layout(ui, title, desc, 38.0, theme, |ui| toggle_switch(ui, value, theme));
     clicked.then_some(!value)
+}
+
+/// An on/off switch. Returns true when clicked.
+fn toggle_switch(ui: &mut Ui, value: bool, theme: &AppTheme) -> bool {
+    let sw = 38.0;
+    let sh = 22.0;
+    let (track, response) = ui.allocate_exact_size(Vec2::new(sw, sh), Sense::click());
+    let painter = ui.painter();
+    let track_fill = if value { theme.accent } else { theme.bg_rail };
+    painter.rect_filled(track, CornerRadius::same(11), track_fill);
+    painter.rect_stroke(
+        track,
+        CornerRadius::same(11),
+        Stroke::new(
+            1.0,
+            if value {
+                theme.accent
+            } else if response.hovered() {
+                theme.accent.gamma_multiply(0.6)
+            } else {
+                theme.border
+            },
+        ),
+        StrokeKind::Inside,
+    );
+    let knob_x = if value {
+        track.right() - 11.0
+    } else {
+        track.left() + 11.0
+    };
+    // The knob must stand out from the track in either state, whatever the accent colour is.
+    let lum = |c: Color32| 0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32;
+    let knob = if value {
+        if lum(theme.accent) > 140.0 {
+            Color32::from_rgb(24, 24, 28)
+        } else {
+            Color32::WHITE
+        }
+    } else {
+        theme.fg_muted
+    };
+    painter.circle_filled(Pos2::new(knob_x, track.center().y), 8.0, knob);
+    response.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
 /// A live sample of the terminal cursor: types a command in a loop so you can see the shape,

@@ -14,6 +14,7 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
+mod exec;
 mod windows_files;
 mod wsl_files;
 
@@ -331,6 +332,12 @@ pub struct PtyTransport {
 impl SessionTransport for PtyTransport {
     fn sftp(&self) -> Option<Arc<dyn ams_core::SftpClient>> {
         self.files.clone()
+    }
+
+    async fn run_exec(&self, req: ams_core::ExecRequest, job: Arc<ams_core::Job>) -> anyhow::Result<Option<i32>> {
+        let shell = self.session.shell_type.clone();
+        let cwd = req.cwd.clone().or_else(|| self.session.detected_cwd());
+        exec::run(&shell, cwd, req, &job).await
     }
 
     async fn write(&self, data: &[u8]) -> anyhow::Result<()> {
