@@ -1489,6 +1489,11 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         let _ = std::fs::remove_file(&path);
 
+        // MF_E_CANNOT_CREATE_SINK: Windows has nowhere to play the sound, as on GitHub's runners.
+        if error.as_deref().is_some_and(|e| e.contains("0xC00D36FA")) {
+            eprintln!("skipped: this machine has no audio output");
+            return;
+        }
         assert!(error.is_none(), "unexpected media error: {error:?} (status: {status})");
         assert!(loaded, "timed out waiting for WAV metadata (status: {status})");
         assert!(!has_video, "WAV should be audio-only");
