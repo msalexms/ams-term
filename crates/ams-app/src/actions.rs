@@ -148,6 +148,14 @@ pub struct SessionEditorState {
     /// Private keys found in `~/.ssh`, scanned lazily once per editor open so the
     /// filesystem isn't read on every frame. `None` = not scanned yet.
     pub discovered_ssh_keys: Option<Vec<(String, String)>>,
+    /// The key field is shown whatever the sign-in method, because there is a key.
+    pub key_in_use: bool,
+    /// The folder is being typed instead of chosen.
+    pub new_folder: bool,
+    pub show_more: bool,
+    /// Put the cursor in this field on the next frame.
+    pub focus_host: bool,
+    pub focus_folder: bool,
 }
 
 impl std::fmt::Debug for SessionEditorState {
@@ -214,6 +222,11 @@ impl SessionEditorState {
             test_result: None,
             testing: false,
             discovered_ssh_keys: None,
+            key_in_use: false,
+            new_folder: false,
+            show_more: false,
+            focus_host: true,
+            focus_folder: false,
         }
     }
 
@@ -259,8 +272,89 @@ impl SessionEditorState {
             test_result: None,
             testing: false,
             discovered_ssh_keys: None,
+            key_in_use: !s.key_path.as_deref().unwrap_or_default().trim().is_empty(),
+            new_folder: false,
+            show_more: false,
+            focus_host: false,
+            focus_folder: false,
         }
     }
+
+    /// Spreads what was pasted in the host field (`ssh user@host -p 2222`, `user@host:22`) over
+    /// the host, username and port.
+    pub fn split_host(&mut self) {
+        if self.wizard_proto != WizardProtocol::Ssh {
+            return;
+        }
+        if let Some((user, host, port)) = split_host_spec(&self.host) {
+            self.host = host;
+            if let Some(u) = user {
+                self.username = u;
+            }
+            if let Some(p) = port {
+                self.port_str = p.to_string();
+            }
+        }
+    }
+
+    /// What is set under "More options", for its closed row.
+    pub fn more_summary(&self) -> String {
+        let ssh = self.wizard_proto == WizardProtocol::Ssh;
+        let mut set = Vec::new();
+        if !self.startup_command.trim().is_empty() {
+            set.push(format!("runs {}", self.startup_command.trim()));
+        }
+        if ssh && !self.jump_host.trim().is_empty() {
+            set.push(format!("through {}", self.jump_host.trim()));
+        }
+        if ssh && self.agent_forwarding {
+            set.push("agent".to_string());
+        }
+        if ssh && self.x11_forwarding {
+            set.push("X11".to_string());
+        }
+        set.join("  ·  ")
+    }
+}
+
+/// `None` when it is a plain host, or something it can't take apart without losing part of it.
+fn split_host_spec(text: &str) -> Option<(Option<String>, String, Option<u16>)> {
+    let text = text.trim();
+    let text = text.strip_prefix("ssh://").map(|t| t.trim_end_matches('/')).unwrap_or(text);
+    let mut words = text.split_whitespace().peekable();
+    let command = words.next_if_eq(&"ssh").is_some();
+    let (mut user, mut port, mut target) = (None, None, None);
+    while let Some(w) = words.next() {
+        match w {
+            "-p" if command => port = Some(words.next()?.parse().ok()?),
+            "-l" if command => user = Some(words.next()?.to_string()),
+            _ if w.starts_with('-') || target.is_some() => return None,
+            _ => target = Some(w),
+        }
+    }
+    let mut host = target?;
+    if let Some((u, h)) = host.rsplit_once('@') {
+        user = Some(u.to_string()).filter(|u| !u.is_empty()).or(user);
+        host = h;
+    }
+    // An IPv6 address has colons of its own: with a port it comes in brackets.
+    if let Some((h, p)) = host.strip_prefix('[').and_then(|h| h.split_once(']')) {
+        host = h;
+        if let Some(p) = p.strip_prefix(':') {
+            port = Some(p.parse().ok()?);
+        } else if !p.is_empty() {
+            return None;
+        }
+    } else if let Some((h, p)) = host.split_once(':')
+        && !p.contains(':')
+    {
+        host = h;
+        port = Some(p.parse().ok()?);
+    }
+    if host.is_empty() || (user.is_none() && port.is_none() && host == text) {
+        return None;
+    }
+    Some((user, host.to_string(), port))
 }
 
 #[derive(Debug, Clone)]
@@ -601,5 +695,37 @@ mod tests {
         let empty = SessionEditorState::new_ssh();
         let dbg_empty = format!("{empty:?}");
         assert!(!dbg_empty.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn a_pasted_target_is_spread_over_the_fields() {
+        let split = |t: &str| split_host_spec(t).map(|(u, h, p)| (u.unwrap_or_default(), h, p.unwrap_or(0)));
+        let ok = |u: &str, h: &str, p| Some((u.to_string(), h.to_string(), p));
+        assert_eq!(split("deploy@web-01:2222"), ok("deploy", "web-01", 2222));
+        assert_eq!(split(" ssh deploy@web-01 -p 2222 "), ok("deploy", "web-01", 2222));
+        assert_eq!(split("ssh -l deploy web-01"), ok("deploy", "web-01", 0));
+        assert_eq!(split("ssh://deploy@web-01/"), ok("deploy", "web-01", 0));
+        assert_eq!(split("web-01:22"), ok("", "web-01", 22));
+        assert_eq!(split("root@[fe80::1]:22"), ok("root", "fe80::1", 22));
+        for left_alone in ["", "web-01", "fe80::1", "web-01:abc", "web 01", "ssh -i key web-01", "deploy@", "web-01:99999"] {
+            assert_eq!(split(left_alone), None, "{left_alone}");
+        }
+
+        let mut ed = SessionEditorState::new_ssh();
+        ed.host = "deploy@web-01".to_string();
+        ed.split_host();
+        assert_eq!((ed.host.as_str(), ed.username.as_str(), ed.port_str.as_str()), ("web-01", "deploy", "22"));
+    }
+
+    #[test]
+    fn hidden_options_that_are_set_are_named() {
+        let mut ed = SessionEditorState::new_ssh();
+        assert_eq!(ed.more_summary(), "");
+        ed.startup_command = "htop".to_string();
+        ed.jump_host = "bastion".to_string();
+        ed.x11_forwarding = true;
+        assert_eq!(ed.more_summary(), "runs htop  ·  through bastion  ·  X11");
+        ed.wizard_proto = WizardProtocol::LocalShell;
+        assert_eq!(ed.more_summary(), "runs htop");
     }
 }

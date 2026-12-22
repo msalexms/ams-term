@@ -23,10 +23,11 @@ use crate::fonts::install_fonts;
 use crate::home::{icon_for_shell_type, render_home_dashboard};
 use crate::modals::{
     CommandPaletteState, SearchOverlayState, SettingsModalState, render_command_palette,
-    render_host_key_modal, render_search_overlay, render_session_editor_modal,
-    render_settings_modal, render_snippet_editor_modal, render_snippet_prompt_modal,
+    render_host_key_modal, render_search_overlay, render_settings_modal,
+    render_snippet_editor_modal, render_snippet_prompt_modal,
 };
 use crate::pixel_icons::{PixelIcon, PixelIconAtlas};
+use crate::session_editor::{SessionEditorLists, render_session_editor_modal};
 use crate::sidebar::{SidebarState, render_sftp_island, render_sidebar_drawer};
 use crate::split_pane::{LayoutPreset, PaneId, SplitDir};
 use crate::terminal_widget::{TerminalPaneOpts, TerminalViewState, render_terminal_pane};
@@ -4454,7 +4455,8 @@ impl AmsTermApp {
                             }
                         };
 
-                        if ed.name.trim().is_empty() {
+                        let unnamed = ed.name.trim().is_empty();
+                        if unnamed {
                             ed.name = match ed.wizard_proto {
                                 WizardProtocol::Ssh => {
                                     format!("{}@{}", ed.username.trim(), ed.host.trim())
@@ -4503,6 +4505,10 @@ impl AmsTermApp {
                             }
                         }
                         if let Some(msg) = problem {
+                            // The name made from the fields would stick once they are corrected.
+                            if unnamed {
+                                ed.name.clear();
+                            }
                             ed.error = Some(msg);
                             self.session_editor = Some(ed);
                             continue;
@@ -5864,7 +5870,9 @@ impl AmsTermApp {
         {
             return;
         }
+        // An open menu takes the Escape for itself.
         let escape_closes = ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            && !egui::Popup::is_any_open(ctx)
             && (self.session_editor.is_some()
                 || self.snippet_editor.is_some()
                 || self.settings_modal.open
@@ -9005,16 +9013,18 @@ impl AmsTermApp {
         // ====================================================================
         // 6. Floating Modals
         // ====================================================================
-        let jump_candidates: Vec<String> = self
+        let editor_lists = self
             .session_editor
             .as_ref()
-            .map(|ed| {
-                self.manager
+            .map(|ed| SessionEditorLists {
+                folders: self.manager.session_folders().into_keys().collect(),
+                jump_hosts: self
+                    .manager
                     .saved_sessions()
                     .into_iter()
                     .filter(|s| s.protocol == SavedProtocol::Ssh && s.id != ed.id)
                     .map(|s| s.name)
-                    .collect()
+                    .collect(),
             })
             .unwrap_or_default();
         render_session_editor_modal(
@@ -9022,7 +9032,7 @@ impl AmsTermApp {
             &self.atlas,
             &mut self.session_editor,
             &self.shells,
-            &jump_candidates,
+            &editor_lists,
             &solid_theme,
             &mut actions,
         );

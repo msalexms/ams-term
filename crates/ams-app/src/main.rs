@@ -17,6 +17,7 @@ mod menu;
 mod modals;
 mod pixel_icons;
 mod signal_icons;
+mod session_editor;
 mod sidebar;
 mod split_pane;
 mod syntax;
