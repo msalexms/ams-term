@@ -86,6 +86,7 @@ const SETTINGS_INDEX: &[(&str, &str, SettingsTab)] = &[
     ("Line numbers", "Display", SettingsTab::Editor),
     ("Highlight current line", "Display", SettingsTab::Editor),
     ("Big-file minimap", "Display", SettingsTab::Editor),
+    ("Open Markdown rendered", "Display", SettingsTab::Editor),
     ("Word wrap by default", "Display", SettingsTab::Editor),
     ("Indent style", "Indentation & saving (default rule)", SettingsTab::Editor),
     ("Tab width", "Indentation & saving (default rule)", SettingsTab::Editor),
@@ -3175,6 +3176,16 @@ fn settings_section_body(
                     theme,
                 ) {
                     manager.update_settings(|s| s.editor_show_minimap = v);
+                }
+                card_divider(ui, theme);
+                if let Some(v) = settings_toggle_row(
+                    ui,
+                    "Open Markdown rendered",
+                    Some("Show .md files as they look instead of their text. Ctrl+Shift+V switches."),
+                    settings.editor_markdown_preview,
+                    theme,
+                ) {
+                    manager.update_settings(|s| s.editor_markdown_preview = v);
                 }
                 card_divider(ui, theme);
                 if let Some(v) = settings_toggle_row(

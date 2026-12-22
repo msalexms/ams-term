@@ -445,6 +445,9 @@ pub enum AppAction {
     EditorShow,
     EditorOpenLocalDialog,
     EditorOpenLocal(String),
+    /// A link clicked in rendered Markdown: a web page, or a file next to the document.
+    MarkdownLink { doc_id: u64, target: String },
+    MarkdownImage { doc_id: u64, src: String },
     EditorSetRule(ams_core::EditorRule),
     EditorToggleSplit,
     /// Maximize a tile over the workspace (None = the focused one), or restore.

@@ -113,6 +113,7 @@ they have full access, read only access or none. What they run shows in a termin
   - goes to a timestamp;
   - bookmarks lines;
   - filters by level.
+- **Markdown** opens rendered, local or remote: tables, task lists you can tick, notes and alerts, footnotes, highlighted code with a Copy button, pictures next to the file, collapsible sections and the usual HTML. `Ctrl+Shift+V` or **Edit** switches to the text, and **Rendered view to the side** follows what you type. Pictures on the web are shown as links, so opening a file never contacts another server; Mermaid diagrams and formulas show their source.
 - Text in any encoding: UTF-8 and UTF-16 (with or without BOM) and the common Windows and ISO code pages. The encoding is detected on open; the status bar can reopen or save the file in another one. A character the encoding can't hold stops the save instead of being replaced.
 - Other files open in the same tabs, local or remote:
   - PDFs, page by page with zoom (rendered by Windows);

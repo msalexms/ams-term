@@ -1,6 +1,7 @@
 //! Editor tabs that show a file instead of editing its text: PDF pages, audio/video and bytes.
 
 pub mod hex;
+pub mod markdown;
 pub mod media;
 pub mod pdf;
 

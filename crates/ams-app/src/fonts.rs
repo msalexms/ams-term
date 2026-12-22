@@ -156,3 +156,38 @@ pub fn install_fonts(ctx: &egui::Context, preferred_mono: &str) {
 
     ctx.set_fonts(fonts);
 }
+
+/// The bold face of the UI font. It is read the first time it is asked for, and until the next
+/// frame (or without one on this PC) the normal face is used.
+pub fn bold(ctx: &egui::Context) -> FontFamily {
+    static MISSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let family = FontFamily::Name("ams_bold".into());
+    let mut fonts = ctx.fonts(|f| f.definitions().clone());
+    if fonts.families.contains_key(&family) {
+        return family;
+    }
+    if MISSING.load(std::sync::atomic::Ordering::Relaxed) {
+        return FontFamily::Proportional;
+    }
+    let mut files = vec![Path::new(r"C:\Windows\Fonts\segoeuib.ttf").to_path_buf(), Path::new(r"C:\Windows\Fonts\arialbd.ttf").to_path_buf()];
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let user = Path::new(&local).join(r"Microsoft\Windows\Fonts");
+        // The same family as the normal face, which is picked in this order.
+        for (name, normal) in [("Geist-Bold.ttf", "Geist-Regular.ttf"), ("Inter-Bold.ttf", "Inter-Regular.ttf")] {
+            if user.join(normal).exists() {
+                files.insert(0, user.join(name));
+            }
+        }
+    }
+    let Some(bytes) = files.iter().find_map(|f| std::fs::read(f).ok()) else {
+        MISSING.store(true, std::sync::atomic::Ordering::Relaxed);
+        return FontFamily::Proportional;
+    };
+    fonts.font_data.insert("ams_bold".to_owned(), Arc::new(FontData::from_owned(bytes)));
+    let mut stack = vec!["ams_bold".to_owned()];
+    stack.extend(fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default());
+    fonts.families.insert(family, stack);
+    ctx.set_fonts(fonts);
+    ctx.request_repaint();
+    FontFamily::Proportional
+}

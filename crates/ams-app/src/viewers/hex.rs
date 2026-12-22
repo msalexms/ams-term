@@ -93,11 +93,11 @@ impl HexView {
             let visible = ui.available_height();
             area = area.vertical_scroll_offset((row as f32 * row_h - visible / 2.0).max(0.0));
         }
+        ui.spacing_mut().item_spacing.y = 0.0;
         area.show_rows(ui, row_h, rows, |ui, range| {
-            let top = ui.min_rect().top() + range.start as f32 * row_h;
-            let left = ui.min_rect().left() + 8.0;
+            // `show_rows` already starts at the first row of `range`.
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(width + 8.0, range.len() as f32 * row_h), Sense::click_and_drag());
-            let _ = rect;
+            let (top, left) = (rect.top(), rect.left() + 8.0);
             let (sel_a, sel_b) = self.selection();
             let sel_fill = theme.accent.gamma_multiply(0.35);
             let painter = ui.painter();
@@ -245,6 +245,25 @@ fn byte_color(v: u8, theme: &AppTheme) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrolled_down_the_rows_still_fill_the_view() {
+        let ctx = egui::Context::default();
+        let theme = AppTheme::mono_ice();
+        let mut v = HexView::new(vec![0x41; 64 * 1024], 64 * 1024);
+        v.scroll_to = Some(32 * 1024);
+        let input = || egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0))), ..Default::default() };
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(input(), |ui| v.show(ui, &theme));
+            out.textures_delta.clear();
+            let ys: Vec<f32> = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "41" => Some(t.pos.y),
+                _ => None,
+            }).collect();
+            let (lo, hi) = ys.iter().fold((f32::MAX, f32::MIN), |(a, b), y| (a.min(*y), b.max(*y)));
+            assert!(lo < 80.0 && hi > 560.0, "rows from {lo} to {hi}");
+        }
+    }
 
     #[test]
     fn offsets_parse_in_hex_or_decimal() {

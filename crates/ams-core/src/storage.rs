@@ -817,6 +817,9 @@ pub struct AppSettings {
     pub editor_highlight_current_line: bool,
     #[serde(default = "default_true")]
     pub editor_show_minimap: bool,
+    /// Markdown opens rendered instead of as text.
+    #[serde(default = "default_true")]
+    pub editor_markdown_preview: bool,
     #[serde(default = "default_editor_rules")]
     pub editor_rules: Vec<EditorRule>,
     /// Reopen the tabs and local files from the last session at startup.
@@ -1002,6 +1005,7 @@ impl Default for AppSettings {
             editor_line_numbers: true,
             editor_highlight_current_line: true,
             editor_show_minimap: true,
+            editor_markdown_preview: true,
             editor_rules: default_editor_rules(),
             restore_tabs: true,
             cursor_style: CursorStyle::Bar,
@@ -1708,6 +1712,7 @@ host = "10.0.0.1"
         assert!((parsed.terminal_opacity - 1.0).abs() < f32::EPSILON);
         assert!(parsed.editor_highlight_current_line);
         assert!(parsed.editor_show_minimap);
+        assert!(parsed.editor_markdown_preview);
 
         let mut custom = AppSettings::default();
         custom.backdrop_style = BackdropStyle::Nebula;

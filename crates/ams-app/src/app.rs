@@ -16,7 +16,7 @@ use crate::actions::{
     SnippetEditorState, SnippetPromptState, WindowMove, WizardProtocol,
 };
 use crate::editor::{
-    EditorState, MAX_EDIT_BYTES, MAX_IMAGE_BYTES, is_image_filename, paint_right_edge_fade,
+    EditorState, MAX_EDIT_BYTES, MAX_IMAGE_BYTES, THIS_PC, is_image_filename, paint_right_edge_fade,
     prepare_save, render_editor_group,
 };
 use crate::fonts::install_fonts;
@@ -121,6 +121,11 @@ pub enum BgMessage {
         height: u32,
     },
     /// A file to show in a viewer tab (PDF, audio/video, bytes). `replace`: in place of its text tab.
+    MarkdownImage {
+        doc_id: u64,
+        src: String,
+        result: Result<egui::ColorImage, String>,
+    },
     EditorViewerLoaded {
         session_id: SessionId,
         path: String,
@@ -2223,7 +2228,7 @@ impl AmsTermApp {
                     let path_cmp = path.clone();
                     if let Some(note) = self.editor.open_remote(
                         String::new(),
-                        ("This PC".to_string(), String::new()),
+                        (THIS_PC.to_string(), String::new()),
                         path,
                         file_name,
                         bytes,
@@ -2265,7 +2270,7 @@ impl AmsTermApp {
                     }
                     let (sid, path_cmp) = (session_id.clone(), path.clone());
                     let origin = if session_id.is_empty() {
-                        ("This PC".to_string(), String::new())
+                        (THIS_PC.to_string(), String::new())
                     } else {
                         self.session_origin(&session_id)
                     };
@@ -2284,6 +2289,11 @@ impl AmsTermApp {
                         c.request_repaint();
                     }
                 }
+                BgMessage::MarkdownImage { doc_id, src, result } => {
+                    if let (Some(d), Some(ctx)) = (self.editor.doc_mut(doc_id), &self.egui_ctx) {
+                        d.markdown_image(ctx, &src, result);
+                    }
+                }
                 BgMessage::EditorViewerLoaded { session_id, path, file_name, total, payload, replace } => {
                     self.sidebar.sftp.loading = false;
                     let Some(ctx) = self.egui_ctx.clone() else { continue };
@@ -2300,7 +2310,7 @@ impl AmsTermApp {
                             Viewer::Media(MediaView::new(file, ctx.clone()), copy)
                         }
                     };
-                    let origin = if session_id.is_empty() { ("This PC".to_string(), String::new()) } else { self.session_origin(&session_id) };
+                    let origin = if session_id.is_empty() { (THIS_PC.to_string(), String::new()) } else { self.session_origin(&session_id) };
                     self.editor.open_viewer(session_id.clone(), origin, path.clone(), file_name, total as usize, viewer, replace);
                     self.end_file_open(restoring, &session_id, &path);
                     ctx.request_repaint();
@@ -2509,17 +2519,15 @@ impl AmsTermApp {
 
     /// (display name, `user@host:port`) of the session a remote file was opened from.
     fn session_origin(&self, session_id: &str) -> (String, String) {
-        match self.manager.get_session(session_id) {
-            Some(s) => {
-                let detail = match &s.kind {
-                    ams_core::SessionKind::Ssh { host, port, username, .. } => {
-                        format!("{username}@{host}:{port}")
-                    }
-                    _ => String::new(),
-                };
-                (s.display_title(), detail)
-            }
-            None => ("remote host".to_string(), String::new()),
+        use ams_core::SessionKind;
+        let Some(s) = self.manager.get_session(session_id) else {
+            return ("remote host".to_string(), String::new());
+        };
+        match &s.kind {
+            SessionKind::Ssh { host, port, username, .. } => (s.base_title(), format!("{username}@{host}:{port}")),
+            SessionKind::Local { shell: ShellType::Wsl(distro), .. } => (format!("WSL \u{b7} {distro}"), String::new()),
+            // The Files panel of the other local shells shows this PC's drives.
+            SessionKind::Local { .. } => (THIS_PC.to_string(), String::new()),
         }
     }
 
@@ -3757,6 +3765,46 @@ impl AmsTermApp {
         }
     }
 
+    /// Reads a picture of rendered Markdown, from where the document is.
+    fn load_markdown_image(&self, doc_id: u64, src: String) {
+        let Some(d) = self.editor.docs.iter().find(|d| d.id == doc_id) else { return };
+        let path = crate::viewers::markdown::resolve(&d.path, &src);
+        let local = d.session_id.is_empty();
+        let sftp = self.manager.get_session(&d.session_id).and_then(|s| s.sftp());
+        let (tx, ctx) = (self.bg_tx.clone(), self.egui_ctx.clone());
+        self.runtime.spawn(async move {
+            let read = async {
+                let path = path.ok_or("not a file next to the document")?;
+                let bytes = if local {
+                    let size = tokio::fs::metadata(&path).await.map_err(|_| "not found")?.len();
+                    if size as usize > MAX_IMAGE_BYTES {
+                        return Err("too large".to_string());
+                    }
+                    tokio::fs::read(&path).await.map_err(|e| e.to_string())?
+                } else {
+                    sftp.ok_or("the session is closed")?.read_file(&path, MAX_IMAGE_BYTES).await.map_err(|e| e.to_string())?
+                };
+                tokio::task::spawn_blocking(move || {
+                    const MAX_SIDE: u32 = 2048;
+                    let mut img = image::load_from_memory(&bytes).map_err(|_| "can't be shown".to_string())?;
+                    if img.width().max(img.height()) > MAX_SIDE {
+                        img = img.thumbnail(MAX_SIDE, MAX_SIDE);
+                    }
+                    let rgba = img.into_rgba8();
+                    let size = [rgba.width() as usize, rgba.height() as usize];
+                    Ok(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+                })
+                .await
+                .map_err(|e| e.to_string())?
+            };
+            let result = read.await;
+            let _ = tx.send(BgMessage::MarkdownImage { doc_id, src, result });
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+        });
+    }
+
     fn open_local_path(&mut self, path: &str) {
         let p = std::path::Path::new(path);
         let name = p
@@ -4833,6 +4881,28 @@ impl AmsTermApp {
                 AppAction::EditorOpenLocal(path) => {
                     self.open_local_path(&path);
                 }
+                AppAction::MarkdownLink { doc_id, target } => {
+                    let lower = target.to_ascii_lowercase();
+                    if ["http://", "https://", "mailto:"].iter().any(|p| lower.starts_with(p)) {
+                        ctx.open_url(egui::OpenUrl::new_tab(target));
+                        continue;
+                    }
+                    let Some(d) = self.editor.docs.iter().find(|d| d.id == doc_id) else { continue };
+                    let Some(path) = crate::viewers::markdown::resolve(&d.path, &target) else {
+                        self.set_error_toast(format!("Can't open {target}"));
+                        continue;
+                    };
+                    let sid = d.session_id.clone();
+                    if sid.is_empty() {
+                        self.open_local_path(&path);
+                    } else if self.manager.get_session(&sid).is_some() {
+                        let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+                        self.spawn_open_remote_file(ctx, sid, path, name, None);
+                    } else {
+                        self.set_error_toast("The session of this file is closed");
+                    }
+                }
+                AppAction::MarkdownImage { doc_id, src } => self.load_markdown_image(doc_id, src),
                 AppAction::EditorHide => {
                     self.editor.visible = false;
                 }
@@ -8976,7 +9046,7 @@ impl AmsTermApp {
                 .docs
                 .iter()
                 .map(|d| {
-                    let origin = if d.session_id.is_empty() { "This PC".to_string() } else { d.origin.clone() };
+                    let origin = if d.on_this_pc() { THIS_PC.to_string() } else { d.origin.clone() };
                     (d.id, d.name.clone(), origin)
                 })
                 .collect()

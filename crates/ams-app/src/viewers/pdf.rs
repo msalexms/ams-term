@@ -63,6 +63,9 @@ pub struct PdfView {
     current_page: usize,
     frame_tick: u64,
     pending_scroll_ratio: Option<f32>,
+    /// How far right the view is, from 0 to 1. Zooming keeps it, and it starts in the middle.
+    pan: f32,
+    last_pan_room: f32,
 }
 
 impl PdfView {
@@ -83,6 +86,8 @@ impl PdfView {
             current_page: 0,
             frame_tick: 0,
             pending_scroll_ratio: None,
+            pan: 0.5,
+            last_pan_room: 0.0,
         }
     }
 
@@ -101,8 +106,7 @@ impl PdfView {
         // Compute fit-width zoom before drawing toolbar so controls show the active percentage.
         let avail_w = body_rect.width().max(64.0);
         if self.fit_width && !self.page_sizes.is_empty() {
-            let max_page_w = self.page_sizes.iter().map(|s| s.x).fold(0.0_f32, f32::max).max(1.0);
-            self.zoom = ((avail_w - VIEW_PAD * 2.0) / max_page_w).clamp(MIN_ZOOM, MAX_ZOOM);
+            self.zoom = self.fit_zoom(avail_w);
         }
 
         let prev_zoom = self.zoom;
@@ -172,6 +176,13 @@ impl PdfView {
             let target_y = (ratio * total_h - body_rect.height() * 0.5).max(0.0);
             scroll = scroll.vertical_scroll_offset(target_y);
         }
+        let pan_room = content_w - avail_w;
+        if pan_room <= 0.5 {
+            self.pan = 0.5;
+        } else if zoom_changed || self.last_pan_room != pan_room {
+            scroll = scroll.horizontal_scroll_offset(self.pan * pan_room);
+        }
+        self.last_pan_room = pan_room;
 
         ui.scope_builder(egui::UiBuilder::new().max_rect(body_rect), |ui| {
             scroll.show_viewport(ui, |ui, viewport| {
@@ -180,6 +191,9 @@ impl PdfView {
                 let view_top = viewport.top();
                 let view_bottom = viewport.bottom();
                 let view_mid = viewport.center().y;
+                if pan_room > 0.5 {
+                    self.pan = (viewport.left() / pan_room).clamp(0.0, 1.0);
+                }
                 if total_h > 0.0 {
                     viewport_center_ratio = Some((view_mid / total_h).clamp(0.0, 1.0));
                 }
@@ -203,7 +217,7 @@ impl PdfView {
                         new_current = i;
                     }
 
-                    let x = origin.x + ((content_w - size.x) * 0.5).max(VIEW_PAD);
+                    let x = origin.x + viewport.left() + page_left(size.x, avail_w, self.pan);
                     let page_rect = Rect::from_min_size(Pos2::new(x, origin.y + y_top), size);
                     let radius = CornerRadius::same(4);
 
@@ -406,8 +420,7 @@ impl PdfView {
                     .min_size(Vec2::new(68.0, 22.0));
                 if ui.add_enabled(ready, btn_fit).clicked() {
                     self.fit_width = true;
-                    let max_page_w = self.page_sizes.iter().map(|s| s.x).fold(0.0_f32, f32::max).max(1.0);
-                    let new_zoom = ((avail_w - VIEW_PAD * 2.0) / max_page_w).clamp(MIN_ZOOM, MAX_ZOOM);
+                    let new_zoom = self.fit_zoom(avail_w);
                     if (new_zoom - self.zoom).abs() > 1e-4 {
                         self.zoom = new_zoom;
                         *zoom_changed = true;
@@ -415,6 +428,14 @@ impl PdfView {
                 }
             });
         });
+    }
+
+    /// The zoom that fits the usual page: a few wide ones don't make the rest small.
+    fn fit_zoom(&self, avail_w: f32) -> f32 {
+        let mut widths: Vec<f32> = self.page_sizes.iter().map(|s| s.x).collect();
+        widths.sort_by(f32::total_cmp);
+        let usual = widths.get(widths.len() / 2).copied().unwrap_or(1.0).max(1.0);
+        ((avail_w - VIEW_PAD * 2.0) / usual).clamp(MIN_ZOOM, MAX_ZOOM)
     }
 
     fn compute_layout(&self, avail_w: f32) -> (Vec<(f32, Vec2)>, f32, f32) {
@@ -455,6 +476,14 @@ impl PdfView {
             self.textures.remove(&page);
         }
     }
+}
+
+/// Where a page starts, from the left of the view: in the middle when it fits, and moved by
+/// `pan` when it doesn't. Pages of different sizes are placed each on its own, so a wide one
+/// doesn't push the others aside.
+fn page_left(page_w: f32, view_w: f32, pan: f32) -> f32 {
+    let over = page_w + VIEW_PAD * 2.0 - view_w;
+    if over <= 0.0 { (view_w - page_w) * 0.5 } else { VIEW_PAD - pan * over }
 }
 
 fn step_zoom_in(current: f32) -> f32 {
@@ -737,6 +766,17 @@ mod tests {
                 .as_bytes(),
         );
         buf
+    }
+
+    #[test]
+    fn pages_stay_centred_whatever_the_size_of_the_others() {
+        for pan in [0.0, 0.5, 1.0] {
+            assert_eq!(page_left(600.0, 800.0, pan), 100.0);
+        }
+        // Too wide: both edges can be reached, and the middle of the page is in the middle.
+        assert_eq!(page_left(1000.0, 800.0, 0.0), VIEW_PAD);
+        assert_eq!(page_left(1000.0, 800.0, 0.5), -100.0);
+        assert_eq!(page_left(1000.0, 800.0, 1.0) + 1000.0, 800.0 - VIEW_PAD);
     }
 
     #[test]

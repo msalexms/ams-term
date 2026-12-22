@@ -210,6 +210,11 @@ pub struct EditorDoc {
     /// Table view toggle for `.csv` / `.tsv` files.
     pub csv_table_mode: bool,
     csv_cache: Option<(u64, Vec<Vec<String>>)>,
+    /// Markdown shown rendered or as text; `None` until chosen, to follow the setting.
+    pub md_preview: Option<bool>,
+    md: Option<Box<crate::viewers::markdown::MdView>>,
+    /// Byte of the text at the top of the rendered view.
+    md_top: usize,
     /// Optional transient notice shown in the status bar (`(msg, is_error)`).
     pub status_note: Option<(String, bool)>,
     /// Editor group the tab lives in: 0 = main editor, 1 = the editor opened to the side.
@@ -222,7 +227,75 @@ pub struct EditorDoc {
     mirror_key: u64,
 }
 
+/// The origin of files on this machine, whichever terminal they were opened from.
+pub const THIS_PC: &str = "This PC";
+
 impl EditorDoc {
+    pub fn on_this_pc(&self) -> bool {
+        self.session_id.is_empty() || self.origin == THIS_PC
+    }
+
+    fn is_markdown(&self) -> bool {
+        self.viewer.is_none() && self.image.is_none() && self.tail_of.is_none() && crate::viewers::markdown::is_markdown(&self.path)
+    }
+
+    fn renders_markdown(&self, settings: &AppSettings) -> bool {
+        self.is_markdown() && self.md_preview.unwrap_or(settings.editor_markdown_preview)
+    }
+
+    /// Ticks or clears the box of a task list at byte `at`.
+    fn toggle_task(&mut self, at: usize) {
+        let new = match self.content.get(at..at + 3) {
+            Some("[ ]") => "x",
+            Some("[x]" | "[X]") => " ",
+            _ => return,
+        };
+        if self.read_only {
+            self.status_note = Some(("This view is read-only".into(), false));
+            return;
+        }
+        self.push_undo(at);
+        self.content.replace_range(at + 1..at + 2, new);
+        self.refresh_key();
+        self.commit();
+        self.dirty = self.content_key != self.saved_hash;
+        self.hl = None;
+        self.syn = None;
+        self.cur_cache = None;
+        self.lines_cache = None;
+        self.mini = None;
+    }
+
+    pub fn markdown_image(&mut self, ctx: &egui::Context, src: &str, result: Result<egui::ColorImage, String>) {
+        if let Some(md) = &mut self.md {
+            md.picture_loaded(ctx, src, result);
+        }
+    }
+
+    /// The folder of the file, written as its system does.
+    fn folder(&self) -> String {
+        let cut = self.path.rfind(['/', '\\']).unwrap_or(0);
+        let dir = &self.path[..cut];
+        match dir.strip_prefix('/') {
+            Some(win) if self.on_this_pc() => win.replace('/', "\\"),
+            _ if dir.is_empty() => "/".to_string(),
+            _ => dir.to_string(),
+        }
+    }
+
+    /// What tells the file apart in a list: its server, unless it is this PC, and its folder.
+    fn place(&self) -> String {
+        if self.path.starts_with("filter://") {
+            "Filtered view".to_string()
+        } else if self.mirror_of.is_some() {
+            "View of another tab".to_string()
+        } else if self.on_this_pc() {
+            self.folder()
+        } else {
+            format!("{}  \u{b7}  {}", self.origin, self.folder())
+        }
+    }
+
     fn newlines(&self) -> u64 {
         self.content.bytes().filter(|b| *b == b'\n').count() as u64
     }
@@ -636,6 +709,11 @@ impl EditorState {
             d.read_only = true;
             d.mirror_of = Some(src_id);
             d.group = to;
+            // Markdown: the text here and how it looks there, as it is typed.
+            d.md_preview = Some(true);
+        }
+        if let Some(d) = self.doc_mut(src_id) {
+            d.md_preview = Some(false);
         }
         self.active = self.docs.len() - 1;
         self.focus_group = to;
@@ -885,6 +963,9 @@ impl EditorState {
             image: None,
             csv_table_mode: false,
             csv_cache: None,
+            md_preview: None,
+            md: None,
+            md_top: 0,
             status_note: None,
             group: self.focus_group,
             bookmarks: Default::default(),
@@ -1010,6 +1091,9 @@ impl EditorState {
             image: None,
             csv_table_mode: false,
             csv_cache: None,
+            md_preview: None,
+            md: None,
+            md_top: 0,
             status_note: None,
             group: self.focus_group,
             bookmarks: Default::default(),
@@ -1060,6 +1144,7 @@ impl EditorState {
             off += l.len();
         }
         let off = off.min(d.content.len());
+        d.md_preview = Some(false);
         d.pending_sel = Some((off, off));
         d.scroll_to_sel = true;
         d.want_focus = true;
@@ -1661,7 +1746,7 @@ fn replace_all(content: &str, query: &str, with: &str, case: bool) -> (String, u
 
 /// Colour of a file's origin: the owning SSH session's colour, muted for local files.
 fn origin_color(theme: &AppTheme, d: &EditorDoc) -> Color32 {
-    if d.session_id.is_empty() {
+    if d.on_this_pc() {
         theme.fg_muted
     } else {
         theme.session_color(&d.session_id)
@@ -1894,6 +1979,23 @@ fn format_active_json(ctx: &egui::Context, d: &mut EditorDoc) {
     }
 }
 
+/// Switches Markdown between its text and how it looks, at the same place.
+fn set_md_preview(d: &mut EditorDoc, on: bool, settings: &AppSettings, ctx: &egui::Context) {
+    if d.renders_markdown(settings) == on {
+        return;
+    }
+    d.md_preview = Some(on);
+    d.pending_scroll_y = Some(d.last_scroll_y);
+    d.want_focus = !on;
+    if on {
+        ctx.memory_mut(|m| m.surrender_focus(key_id(d.id)));
+    }
+}
+
+fn byte_of_line(text: &str, line: usize) -> usize {
+    text.split_inclusive('\n').take(line).map(str::len).sum()
+}
+
 fn key_id(doc_id: u64) -> Id {
     Id::unique(("ams_editor_text", doc_id))
 }
@@ -2032,6 +2134,7 @@ pub fn render_editor(
     let ctx = ui.ctx().clone();
     // Images, PDFs, media and bytes: no text to edit.
     let is_image_doc = ed.docs[ed.active].image.is_some() || ed.docs[ed.active].viewer.is_some();
+    let mut md_toggle = false;
     // Ctrl + wheel / pinch zooms the editor text or the active Quick Look image.
     if ctx.rect_contains_pointer(ui.layer_id(), rect) {
         let steps = crate::terminal_widget::zoom_steps(&ctx);
@@ -2063,9 +2166,13 @@ pub fn render_editor(
     if allow_keys {
     let doc_focused = !is_image_doc
         && !ed.docs[ed.active].csv_table_mode
+        && !ed.docs[ed.active].renders_markdown(settings)
         && ctx.memory(|m| m.has_focus(te_id))
         && !ed.docs[ed.active].read_only;
     ctx.input_mut(|i| {
+        if !is_image_doc && i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::V) {
+            md_toggle = ed.docs[ed.active].is_markdown();
+        }
         if !is_image_doc && i.consume_key(Modifiers::COMMAND, Key::S) {
             do_save = true;
         }
@@ -2153,6 +2260,11 @@ pub fn render_editor(
         }
     }
 
+    // Searching works on the text.
+    if (ed.find.open || ed.find.goto_open) && ed.docs[ed.active].renders_markdown(settings) {
+        set_md_preview(&mut ed.docs[ed.active], false, settings, &ctx);
+    }
+
     // ── Layout rects ──
     let inner = rect.shrink(1.0);
     let header = Rect::from_min_size(inner.min, Vec2::new(inner.width(), HEADER_H));
@@ -2184,7 +2296,7 @@ pub fn render_editor(
                 .max_rect(header_inner)
                 .layout(egui::Layout::right_to_left(egui::Align::Center)),
             |ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.spacing_mut().item_spacing.x = 7.0;
                 if header_icon_btn(
                     ui,
                     atlas,
@@ -2265,6 +2377,16 @@ pub fn render_editor(
                         {
                             format_json_now = true;
                             ui.close();
+                        }
+                        if d.is_markdown() {
+                            if menu::check(ui, "Show Markdown rendered", d.renders_markdown(settings), theme) {
+                                md_toggle = true;
+                                ui.close();
+                            }
+                            if d.mirror_of.is_none() && ed.can_split && menu::item(ui, "Rendered view to the side", None, theme) {
+                                actions.push(AppAction::EditorMirrorToOtherGroup(d.id));
+                                ui.close();
+                            }
                         }
                         if delimited_sep(&d.name).is_some()
                             && menu::check(ui, "Table view", d.csv_table_mode, theme)
@@ -2386,6 +2508,12 @@ pub fn render_editor(
                         }
                     }
 
+                    let d = &ed.docs[ed.active];
+                    if d.is_markdown() {
+                        let label = if d.renders_markdown(settings) { "Edit" } else { "Preview" };
+                        md_toggle |= text_button(ui, label, false, true, theme);
+                    }
+
                     // Contextual primary pill ONLY when saving / dirty or actively tailing live.
                     let d = &ed.docs[ed.active];
                     if (d.dirty && !d.read_only) || d.saving {
@@ -2417,38 +2545,16 @@ pub fn render_editor(
 
                 // Open-files switcher dropdown when multiple files are open.
                 if ed.docs.len() > 1 {
-                    let count_lbl = format!("{} ⌄", ed.docs.len());
-                    let galley = ui.painter().layout_no_wrap(
-                        count_lbl,
-                        FontId::proportional(11.5),
-                        theme.fg_primary,
-                    );
-                    let (p_rect, p_resp) = ui.allocate_exact_size(
-                        Vec2::new((galley.size().x + 14.0).max(34.0), 26.0),
-                        Sense::click(),
-                    );
-                    let open = egui::Popup::is_id_open(ui.ctx(), p_resp.id);
-                    ui.painter().rect_filled(
-                        p_rect,
-                        CornerRadius::same(7),
-                        if open || p_resp.hovered() {
-                            alpha(theme.fg_primary, 0.11)
-                        } else {
-                            alpha(theme.fg_primary, 0.05)
-                        },
-                    );
-                    ui.painter().galley_with_override_text_color(
-                        Pos2::new(
-                            p_rect.center().x - galley.size().x * 0.5,
-                            p_rect.center().y - galley.size().y * 0.5,
-                        ),
-                        galley,
-                        if open || p_resp.hovered() {
-                            theme.fg_primary
-                        } else {
-                            theme.fg_muted
-                        },
-                    );
+                    let galley = ui.painter().layout_no_wrap(ed.docs.len().to_string(), FontId::proportional(12.0), theme.fg_primary);
+                    let (p_rect, p_resp) = ui.allocate_exact_size(Vec2::new(galley.size().x + 34.0, 26.0), Sense::click());
+                    let lit = p_resp.hovered() || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&p_resp));
+                    let ink = if lit { theme.fg_primary } else { theme.fg_muted };
+                    let p = ui.painter();
+                    p.rect_filled(p_rect, CornerRadius::same(7), alpha(theme.fg_primary, if lit { 0.10 } else { 0.045 }));
+                    p.galley_with_override_text_color(Pos2::new(p_rect.left() + 11.0, p_rect.center().y - galley.size().y * 0.5), galley, ink);
+                    let c = Pos2::new(p_rect.right() - 13.0, p_rect.center().y + 0.5);
+                    p.line_segment([c + Vec2::new(-3.5, -1.75), c + Vec2::new(0.0, 1.75)], Stroke::new(1.4, ink));
+                    p.line_segment([c + Vec2::new(0.0, 1.75), c + Vec2::new(3.5, -1.75)], Stroke::new(1.4, ink));
                     p_resp.clone().on_hover_cursor(CursorIcon::PointingHand).on_hover_text("All open files");
                     let mut picker_close: Option<(u64, bool)> = None;
                     egui::Popup::menu(&p_resp)
@@ -2468,6 +2574,10 @@ pub fn render_editor(
         )
         .response
         .rect;
+    if md_toggle {
+        let on = !ed.docs[ed.active].renders_markdown(settings);
+        set_md_preview(&mut ed.docs[ed.active], on, settings, &ctx);
+    }
     if let Some(i) = picker_switch_to {
         ed.active = i;
         ed.docs[i].want_focus = true;
@@ -3132,6 +3242,34 @@ pub fn render_editor(
         }
         focused_edit = (1, 1, 0);
         dirty_now = false;
+    } else if ed.docs[ed.active].renders_markdown(settings) {
+        let doc = &mut ed.docs[ed.active];
+        let id = doc.id;
+        let md = doc.md.get_or_insert_with(|| Box::new(crate::viewers::markdown::MdView::new(id)));
+        // The place in the text and in the rendered view follow each other.
+        if let Some(y) = doc.pending_scroll_y.take() {
+            md.show_src(byte_of_line(&doc.content, (y / row_h).round() as usize));
+        }
+        let mut events = Vec::new();
+        ui.scope_builder(egui::UiBuilder::new().max_rect(body.shrink2(Vec2::new(4.0, 0.0))), |ui| {
+            ui.set_clip_rect(body.intersect(ui.clip_rect()));
+            events = md.show(ui, &doc.content, doc.content_key, font_size + 1.0, theme);
+        });
+        let top = md.top_src().min(doc.content.len());
+        if doc.md_top != top {
+            doc.md_top = top;
+            doc.last_scroll_y = doc.content.as_bytes()[..top].iter().filter(|b| **b == b'\n').count() as f32 * row_h;
+        }
+        for e in events {
+            use crate::viewers::markdown::MdEvent;
+            match e {
+                MdEvent::Link(target) => actions.push(AppAction::MarkdownLink { doc_id: id, target }),
+                MdEvent::LoadImage(src) => actions.push(AppAction::MarkdownImage { doc_id: id, src }),
+                MdEvent::ToggleTask(at) => doc.toggle_task(at),
+            }
+        }
+        focused_edit = (1, 1, 0);
+        dirty_now = doc.dirty;
     } else if ed.docs[ed.active].csv_table_mode && delimited_sep(&file_name).is_some() {
         let doc = &mut ed.docs[ed.active];
         let sep = delimited_sep(&file_name).unwrap_or(',');
@@ -3758,6 +3896,8 @@ pub fn render_editor(
                 ui.label(RichText::new(v.kind()).size(10.5).color(theme.accent));
             } else if d.image.is_some() {
                 ui.label(RichText::new("Quick Look").size(10.5).color(theme.accent));
+            } else if d.renders_markdown(settings) {
+                ui.label(RichText::new("Markdown").size(10.5).color(theme.accent));
             } else {
                 let (ln, col, sel) = focused_edit;
                 let (off, exact) = (d.line_base.max(1) as usize - 1, d.line_exact);
@@ -3850,7 +3990,7 @@ pub fn render_editor(
             }
             {
                 let col = origin_color(theme, d);
-                let remote = !d.session_id.is_empty();
+                let remote = !d.on_this_pc();
                 let text = if d.path.starts_with("filter://") {
                     "●  Filtered view — read-only".to_string()
                 } else if remote {
@@ -4338,6 +4478,35 @@ mod origin_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn markdown_opens_rendered_and_its_boxes_change_the_text() {
+        let mut ed = EditorState::default();
+        ed.open_remote("s".into(), ("root".into(), String::new()), "/srv/a.md".into(), "a.md".into(), b"# T\n\n- [ ] one\n- [x] two\n".to_vec(), None);
+        let id = ed.docs[0].id;
+        assert!(ed.docs[0].renders_markdown(&AppSettings::default()));
+        frame_with(&mut ed, 800.0, None);
+        ed.docs[0].toggle_task(7);
+        assert!(ed.docs[0].dirty && ed.docs[0].content.contains("- [x] one"));
+        assert!(ed.docs[0].undo(0) && !ed.docs[0].dirty);
+        // A search result is shown in the text.
+        ed.goto_line(id, 3);
+        assert!(!ed.docs[0].renders_markdown(&AppSettings::default()));
+        // To the side: the text here, and rendered there.
+        assert!(ed.mirror_to_other_group(id));
+        assert_eq!((ed.docs[0].md_preview, ed.docs[1].md_preview), (Some(false), Some(true)));
+        assert!(ed.docs[1].is_markdown());
+    }
+
+    #[test]
+    fn files_say_where_they_are_whichever_way_they_were_opened() {
+        let mut ed = EditorState::default();
+        for (sid, origin, path) in [("", THIS_PC, "C:\\docs\\a.txt"), ("loc-1", THIS_PC, "/C:/docs/b.txt"), ("ssh-1", "Web", "/srv/c.txt")] {
+            ed.open_remote(sid.into(), (origin.into(), String::new()), path.into(), "f".into(), b"x".to_vec(), None);
+        }
+        let places: Vec<String> = ed.docs.iter().map(|d| d.place()).collect();
+        assert_eq!(places, ["C:\\docs", "C:\\docs", "Web  \u{b7}  /srv"]);
+    }
+
     #[test]
     fn mirror_view_follows_its_source_and_closes_with_it() {
         let mut ed = EditorState::default();
@@ -4934,23 +5103,18 @@ fn open_files_list(
         .iter()
         .map(|d| {
             let a = ui.painter().layout_no_wrap(d.name.clone(), FontId::proportional(12.5), theme.fg_primary).size().x;
-            let b = ui.painter().layout_no_wrap(d.origin.clone(), FontId::proportional(10.5), theme.fg_muted).size().x;
+            let b = ui.painter().layout_no_wrap(d.place(), FontId::proportional(11.0), theme.fg_muted).size().x;
             a.max(b)
         })
         .fold(0.0f32, f32::max)
-        .clamp(220.0, 460.0)
+        .clamp(240.0, 460.0)
         + 80.0;
-    ui.spacing_mut().item_spacing.y = 1.0;
-    ui.label(
-        RichText::new(format!("{} open files", ed.docs.len()))
-            .size(10.5)
-            .color(theme.fg_muted),
-    );
-    ui.add_space(2.0);
+    ui.spacing_mut().item_spacing.y = 2.0;
+    crate::menu::section(ui, &format!("{} open files", ed.docs.len()), theme);
     egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
         for (idx, doc) in ed.docs.iter().enumerate() {
             let is_cur = idx == ed.active;
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 31.0), Sense::click());
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 42.0), Sense::click());
             let close_rect = Rect::from_center_size(Pos2::new(rect.right() - 16.0, rect.center().y), Vec2::splat(20.0));
             let over_close = ui.rect_contains_pointer(close_rect);
             let p = ui.painter();
@@ -4963,32 +5127,25 @@ fn open_files_list(
             }
             if is_cur {
                 p.rect_filled(
-                    Rect::from_min_size(Pos2::new(rect.left() + 2.0, rect.top() + 7.0), Vec2::new(3.0, 17.0)),
+                    Rect::from_min_size(Pos2::new(rect.left() + 2.0, rect.top() + 12.0), Vec2::new(3.0, 18.0)),
                     CornerRadius::same(2),
                     theme.accent,
                 );
             }
             let icon = PixelIconAtlas::file_icon_for_name(&doc.name, false);
-            atlas.paint(p, icon, Rect::from_min_size(Pos2::new(rect.left() + 12.0, rect.center().y - 7.0), Vec2::splat(14.0)), Color32::WHITE);
-            let text_x = rect.left() + 32.0;
+            atlas.paint(p, icon, Rect::from_min_size(Pos2::new(rect.left() + 14.0, rect.center().y - 7.0), Vec2::splat(14.0)), Color32::WHITE);
+            let text_x = rect.left() + 38.0;
             let text_w = (close_rect.left() - 8.0 - text_x).max(20.0);
             let name_col = if is_cur { theme.fg_primary } else { alpha(theme.fg_primary, 0.86) };
-            let name = elide_end(ui, &doc.name, FontId::proportional(12.0), text_w);
-            p.text(Pos2::new(text_x, rect.top() + 3.0), egui::Align2::LEFT_TOP, name, FontId::proportional(12.0), name_col);
-            let place = if doc.path.starts_with("filter://") {
-                "Filtered view".to_string()
-            } else if doc.origin.is_empty() {
-                doc.path.clone()
-            } else {
-                doc.origin.clone()
-            };
-            let place = elide_end(ui, &place, FontId::proportional(10.0), text_w);
+            let name = elide_end(ui, &doc.name, FontId::proportional(12.5), text_w);
+            p.text(Pos2::new(text_x, rect.top() + 13.5), egui::Align2::LEFT_CENTER, name, FontId::proportional(12.5), name_col);
+            let place = elide_start(ui, &doc.place(), FontId::proportional(11.0), text_w);
             p.text(
-                Pos2::new(text_x, rect.top() + 17.5),
-                egui::Align2::LEFT_TOP,
+                Pos2::new(text_x, rect.top() + 29.0),
+                egui::Align2::LEFT_CENTER,
                 place,
-                FontId::proportional(10.0),
-                if doc.session_id.is_empty() { theme.fg_muted } else { alpha(origin_color(theme, doc), 0.85) },
+                FontId::proportional(11.0),
+                if doc.on_this_pc() { theme.fg_muted } else { alpha(origin_color(theme, doc), 0.85) },
             );
             // Unsaved: a dot that turns into the close button on hover.
             if doc.dirty && !over_close {
@@ -5081,4 +5238,17 @@ fn elide_end(ui: &Ui, text: &str, font: FontId, max_w: f32) -> String {
         if fits(&t) { lo = mid } else { hi = mid - 1 }
     }
     chars[..lo].iter().collect::<String>() + "…"
+}
+
+/// The same for a place: the end of the path tells more than its start, and the server before
+/// it stays.
+fn elide_start(ui: &Ui, text: &str, font: FontId, max_w: f32) -> String {
+    let width = |t: &str| ui.painter().layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE).size().x;
+    if width(text) <= max_w {
+        return text.to_string();
+    }
+    let (server, path) = text.rsplit_once("\u{b7}  ").map_or((String::new(), text), |(s, p)| (format!("{s}\u{b7}  "), p));
+    let room = (max_w - width(&server)).max(20.0);
+    let back: String = path.chars().rev().collect();
+    server + &elide_end(ui, &back, font.clone(), room).chars().rev().collect::<String>()
 }
