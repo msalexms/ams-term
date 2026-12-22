@@ -71,6 +71,7 @@ const SETTINGS_INDEX: &[(&str, &str, SettingsTab)] = &[
     ("Frost tint", "Backdrop & frosted glass", SettingsTab::Appearance),
     ("Cursor shape", "Cursor", SettingsTab::Terminal),
     ("Smooth cursor", "Cursor", SettingsTab::Terminal),
+    ("Space around commands", "Text & scrollback", SettingsTab::Terminal),
     ("Font size", "Text & scrollback", SettingsTab::Terminal),
     ("Scrollback", "Text & scrollback", SettingsTab::Terminal),
     ("Highlight terminal output", "Text & scrollback", SettingsTab::Terminal),
@@ -253,6 +254,11 @@ fn style_modal_scrollbars(ui: &mut Ui, theme: &AppTheme) {
     vis.widgets.inactive.bg_fill = theme.fg_muted.gamma_multiply(0.55);
     vis.widgets.hovered.bg_fill = theme.fg_muted;
     vis.widgets.active.bg_fill = theme.accent;
+}
+
+/// How much a dialog of this height has to give up to fit in the window.
+fn missing_height(ctx: &egui::Context, height: f32) -> f32 {
+    (height + 24.0 - ctx.content_rect().height()).max(0.0)
 }
 
 pub(crate) fn editor_modal_frame(theme: &AppTheme) -> egui::Frame {
@@ -495,18 +501,14 @@ fn editor_button(ui: &mut Ui, label: &str, primary: bool, theme: &AppTheme) -> b
             theme.on_accent(),
         );
     } else {
-        let fill = if hovered { theme.bg_hover } else { theme.bg_panel };
+        let (fill, outline) = theme.button_colors(hovered);
         painter.rect_filled(rect, radius, fill);
         painter.rect_stroke(
             rect,
             radius,
             Stroke::new(
                 1.0,
-                if hovered {
-                    theme.accent.gamma_multiply(0.5)
-                } else {
-                    theme.border
-                },
+                outline,
             ),
             StrokeKind::Inside,
         );
@@ -616,6 +618,7 @@ pub fn render_session_editor_modal(
     } else {
         "Edit local session"
     };
+    let short = missing_height(ctx, 700.0);
     let mut close_clicked = false;
 
     egui::Window::new(if ed.is_new {
@@ -627,7 +630,7 @@ pub fn render_session_editor_modal(
     .collapsible(false)
     .resizable(false)
     .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-    .fixed_size(Vec2::new(540.0, 700.0))
+    .fixed_size(Vec2::new(540.0, 700.0 - short))
     .frame(editor_modal_frame(theme))
     .show(ctx, |ui| {
         // Header
@@ -721,7 +724,7 @@ pub fn render_session_editor_modal(
 
                 egui::ScrollArea::vertical()
                     .id_salt("ams_session_editor_scroll")
-                    .max_height(430.0)
+                    .max_height(430.0 - short)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 5.0;
@@ -1117,6 +1120,7 @@ pub fn render_snippet_editor_modal(
     } else {
         "Edit snippet"
     };
+    let short = missing_height(ctx, 560.0);
     let mut close_clicked = false;
 
     egui::Window::new("Snippet Editor")
@@ -1124,7 +1128,7 @@ pub fn render_snippet_editor_modal(
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-        .fixed_size(Vec2::new(500.0, 560.0))
+        .fixed_size(Vec2::new(500.0, 560.0 - short))
         .frame(editor_modal_frame(theme))
         .show(ctx, |ui| {
             egui::Frame::new()
@@ -1173,7 +1177,7 @@ pub fn render_snippet_editor_modal(
                     style_modal_scrollbars(ui, theme);
                     egui::ScrollArea::vertical()
                         .id_salt("ams_snippet_editor_scroll")
-                        .max_height(360.0)
+                        .max_height(360.0 - short)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 5.0;
@@ -1308,10 +1312,9 @@ pub fn render_snippet_prompt_modal(
                         ui.add_space(4.0);
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 0.0;
-                            ui.label(
-                                RichText::new(format!("Run snippet — {}", prompt.title))
-                                    .size(16.0)
-                                    .color(theme.fg_primary),
+                            ui.set_max_width((ui.available_width() - 32.0).max(80.0));
+                            ui.add(
+                                egui::Label::new(RichText::new(format!("Run snippet — {}", prompt.title)).size(16.0).color(theme.fg_primary)).truncate(),
                             );
                             ui.label(
                                 RichText::new("Fill in the parameters before sending to the terminal")
@@ -1480,10 +1483,9 @@ pub fn render_host_key_modal(
                                 .size(17.0)
                                 .color(if is_mismatch { theme.status_err } else { theme.fg_primary }),
                             );
-                            ui.label(
-                                RichText::new(format!("{}  ·  {}", prompt.key_id, prompt.algorithm))
-                                    .size(11.0)
-                                    .color(theme.fg_muted),
+                            ui.set_max_width((ui.available_width() - 32.0).max(80.0));
+                            ui.add(
+                                egui::Label::new(RichText::new(format!("{}  ·  {}", prompt.key_id, prompt.algorithm)).size(11.0).color(theme.fg_muted)).truncate(),
                             );
                         });
                         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
@@ -3000,6 +3002,19 @@ fn settings_section_body(
                 );
                 if d != 0 {
                     actions.push(AppAction::AdjustFontSize(d as f32));
+                }
+                card_divider(ui, theme);
+                use ams_core::CommandSpacing::{AroundCommands, BetweenCommands, Off};
+                let spacings = [Off, BetweenCommands, AroundCommands];
+                if let Some(i) = settings_choice_row(
+                    ui,
+                    "Space around commands",
+                    Some("Prompts leaves a blank line before each prompt; Full, also between a command and its output. It is only drawn: copied text doesn't have it."),
+                    &["Off", "Prompts", "Full"],
+                    spacings.iter().position(|s| *s == settings.command_spacing).unwrap_or(0),
+                    theme,
+                ) {
+                    manager.update_settings(|s| s.command_spacing = spacings[i]);
                 }
                 card_divider(ui, theme);
                 let idx = SCROLLBACK_STEPS
@@ -4891,18 +4906,10 @@ fn icon_pack_card(
 fn mini_button(ui: &mut Ui, label: &str, width: f32, active: bool, theme: &AppTheme) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click());
     let hovered = response.hovered();
-    let fill = if active {
-        theme.bg_surface
-    } else if hovered {
-        theme.bg_hover
-    } else {
-        theme.bg_panel
-    };
-    let stroke_color = if active || hovered {
-        theme.accent
-    } else {
-        theme.border
-    };
+    let (mut fill, mut stroke_color) = theme.button_colors(hovered);
+    if active {
+        (fill, stroke_color) = (theme.bg_surface, theme.accent);
+    }
     let text_color = if active {
         theme.accent
     } else {

@@ -14,6 +14,7 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
+pub mod elevated;
 mod exec;
 mod windows_files;
 mod wsl_files;
@@ -643,11 +644,15 @@ fn normalize_pty_output(
     (out, Vec::new())
 }
 
-/// Spawns a local shell or command in a ConPTY and wires it to `session`.
-pub async fn spawn_local_pty(
-    req: &OpenLocalRequest,
-    session: Arc<SessionHandle>,
-) -> anyhow::Result<Arc<dyn SessionTransport>> {
+/// A shell just started in its ConPTY.
+struct Pty {
+    child: Box<dyn Child + Send + Sync>,
+    reader: Box<dyn Read + Send>,
+    writer: Box<dyn Write + Send>,
+    master: Box<dyn MasterPty + Send>,
+}
+
+fn open_pty(req: &OpenLocalRequest) -> anyhow::Result<Pty> {
     let (program, args) = resolve_command(req);
 
     let mut command = CommandBuilder::new(&program);
@@ -666,23 +671,83 @@ pub async fn spawn_local_pty(
     command.env("TERM", "xterm-256color");
     command.env("COLORTERM", "truecolor");
 
-
-    let cols = req.cols.unwrap_or(120);
-    let rows = req.rows.unwrap_or(36);
-    let pty_system = native_pty_system();
-    let pair = pty_system.openpty(PtySize {
-        rows,
-        cols,
+    let pair = native_pty_system().openpty(PtySize {
+        rows: req.rows.unwrap_or(36),
+        cols: req.cols.unwrap_or(120),
         pixel_width: 0,
         pixel_height: 0,
     })?;
-
     let child = pair.slave.spawn_command(command)?;
     drop(pair.slave);
-
     let reader = pair.master.try_clone_reader()?;
-    let raw_writer = pair.master.take_writer()?;
-    let master = pair.master;
+    let writer = pair.master.take_writer()?;
+    Ok(Pty { child, reader, writer, master: pair.master })
+}
+
+/// Passes a ConPTY's output to the terminal, keeping sequences cut between reads together.
+struct OutputFeed {
+    session: Arc<SessionHandle>,
+    pending: Vec<u8>,
+}
+
+impl OutputFeed {
+    fn new(session: Arc<SessionHandle>) -> Self {
+        Self { session, pending: Vec::new() }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        let mut combined = std::mem::take(&mut self.pending);
+        combined.extend_from_slice(chunk);
+        let terminal = &self.session.terminal;
+        if terminal.is_alt_screen() {
+            self.session.feed_output(&combined);
+            return;
+        }
+        let (row, col) = terminal.cursor_position();
+        let (cols, rows) = terminal.dimensions();
+        let (normalized, carry) = normalize_pty_output(&combined, row, col, cols as usize, rows as usize);
+        self.pending = carry;
+        if !normalized.is_empty() {
+            self.session.feed_output(&normalized);
+        }
+    }
+
+    fn finish(&mut self) {
+        if !self.pending.is_empty() {
+            self.session.feed_output(&std::mem::take(&mut self.pending));
+        }
+    }
+}
+
+/// What the Files panel shows for a local shell.
+async fn local_files(req: &OpenLocalRequest, session: &SessionHandle) -> Option<Arc<dyn ams_core::SftpClient>> {
+    match &session.shell_type {
+        ShellType::Wsl(distro) => {
+            let distro = distro.clone();
+            tokio::task::spawn_blocking(move || wsl_files::WslFiles::new(&distro))
+                .await
+                .ok()
+                .flatten()
+                .map(|f| Arc::new(f) as Arc<dyn ams_core::SftpClient>)
+        }
+        // `ssh.exe` reaches another machine: its files aren't these.
+        ShellType::PosixSsh => None,
+        _ => {
+            let cwd = req.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty()).map(PathBuf::from);
+            Some(Arc::new(windows_files::WindowsFiles::new(cwd.as_deref())) as Arc<dyn ams_core::SftpClient>)
+        }
+    }
+}
+
+/// Spawns a local shell or command in a ConPTY and wires it to `session`.
+pub async fn spawn_local_pty(
+    req: &OpenLocalRequest,
+    session: Arc<SessionHandle>,
+) -> anyhow::Result<Arc<dyn SessionTransport>> {
+    if req.elevated && !elevated::is_elevated() {
+        return elevated::spawn(req, session).await;
+    }
+    let Pty { child, reader, writer: raw_writer, master } = open_pty(req)?;
 
     let writer = Arc::new(Mutex::new(Some(raw_writer)));
     let child = Arc::new(Mutex::new(child));
@@ -731,51 +796,16 @@ pub async fn spawn_local_pty(
         .spawn(move || {
             let mut reader = reader;
             let mut buffer = [0u8; 16 * 1024];
-            let mut pending: Vec<u8> = Vec::new();
+            let mut feed = OutputFeed::new(session_for_reader.clone());
             loop {
                 match reader.read(&mut buffer) {
                     Ok(0) => break,
-                    Ok(n) => {
-                        let chunk = &buffer[..n];
-                        if session_for_reader.terminal.is_alt_screen() {
-                            if pending.is_empty() {
-                                session_for_reader.feed_output(chunk);
-                            } else {
-                                let mut combined = std::mem::take(&mut pending);
-                                combined.extend_from_slice(chunk);
-                                session_for_reader.feed_output(&combined);
-                            }
-                            continue;
-                        }
-                        let combined = if pending.is_empty() {
-                            chunk.to_vec()
-                        } else {
-                            let mut combined = std::mem::take(&mut pending);
-                            combined.extend_from_slice(chunk);
-                            combined
-                        };
-                        let (cursor_row, cursor_col) =
-                            session_for_reader.terminal.cursor_position();
-                        let (cols, rows) = session_for_reader.terminal.dimensions();
-                        let (normalized, carry) = normalize_pty_output(
-                            &combined,
-                            cursor_row,
-                            cursor_col,
-                            cols as usize,
-                            rows as usize,
-                        );
-                        pending = carry;
-                        if !normalized.is_empty() {
-                            session_for_reader.feed_output(&normalized);
-                        }
-                    }
+                    Ok(n) => feed.push(&buffer[..n]),
                     Err(ref err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
-            if !pending.is_empty() {
-                session_for_reader.feed_output(&pending);
-            }
+            feed.finish();
 
             let exit_code = {
                 let mut child = child_for_reader.lock();
@@ -805,22 +835,7 @@ pub async fn spawn_local_pty(
             anyhow::anyhow!("failed to spawn PTY reader thread: {err}")
         })?;
 
-    let files = match &session.shell_type {
-        ShellType::Wsl(distro) => {
-            let distro = distro.clone();
-            tokio::task::spawn_blocking(move || wsl_files::WslFiles::new(&distro))
-                .await
-                .ok()
-                .flatten()
-                .map(|f| Arc::new(f) as Arc<dyn ams_core::SftpClient>)
-        }
-        // `ssh.exe` reaches another machine: its files aren't these.
-        ShellType::PosixSsh => None,
-        _ => {
-            let cwd = req.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty()).map(PathBuf::from);
-            Some(Arc::new(windows_files::WindowsFiles::new(cwd.as_deref())) as Arc<dyn ams_core::SftpClient>)
-        }
-    };
+    let files = local_files(req, &session).await;
 
     Ok(Arc::new(PtyTransport {
         writer,

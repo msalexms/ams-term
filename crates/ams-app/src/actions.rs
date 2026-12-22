@@ -331,6 +331,11 @@ pub enum WindowMove {
 
 #[derive(Debug, Clone)]
 pub enum AppAction {
+    /// The same, as administrator: Windows asks first.
+    OpenLocalShellAsAdmin {
+        shell: String,
+        title: String,
+    },
     OpenLocalShell {
         shell: String,
         title: Option<String>,

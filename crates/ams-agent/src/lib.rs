@@ -473,10 +473,10 @@ fn ensure_tool(manager: &SessionManager, name: &str) -> Result<(), ApiError> {
     check_tool(manager, tool).map_err(|err| ApiError::new(StatusCode::FORBIDDEN, err))
 }
 
-/// The sessions agents can use: not the views of their own commands.
+/// The sessions agents can use: not the views of their own commands, nor administrator terminals.
 fn agent_sessions(manager: &SessionManager) -> Vec<SessionSummary> {
     let mut list = manager.list_sessions();
-    list.retain(|s| s.agent_view_of.is_none());
+    list.retain(|s| s.agent_view_of.is_none() && !s.elevated);
     list
 }
 
@@ -486,7 +486,7 @@ fn get_session_or_404(
 ) -> Result<Arc<SessionHandle>, ApiError> {
     manager
         .get_session(id)
-        .filter(|s| s.agent_view().is_none())
+        .filter(|s| s.open_to_agents())
         .ok_or_else(|| ApiError::not_found(format!("Session '{id}' not found")))
 }
 
@@ -533,6 +533,7 @@ async fn open_local_handler(
         cols: body.cols,
         rows: body.rows,
         title: body.title,
+        elevated: false,
     };
     let session = state
         .manager
@@ -599,6 +600,9 @@ async fn delete_session_handler(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, ApiError> {
     ensure_tool(&state.manager, "close_session")?;
+    if state.manager.get_session(&id).is_some_and(|s| s.elevated()) {
+        return Err(ApiError::not_found(format!("Session '{id}' not found")));
+    }
     let closed = state
         .manager
         .close_session(&id)
@@ -1187,7 +1191,7 @@ async fn handle_resources_read(
             let session = state
                 .manager
                 .get_session(&sid)
-                .filter(|s| s.agent_view().is_none())
+                .filter(|s| s.open_to_agents())
                 .ok_or_else(|| RpcError::new(-32002, format!("Resource not found: {other}")))?;
             let snapshot = session.read_screen(0);
             let text = screen_text(&snapshot);
@@ -1901,7 +1905,7 @@ fn get_session_and_id(
     let session_id = req_str(args, "session_id")?;
     let session = manager
         .get_session(&session_id)
-        .filter(|s| s.agent_view().is_none())
+        .filter(|s| s.open_to_agents())
         .ok_or_else(|| format!("Session '{session_id}' not found"))?;
     Ok((session_id, session))
 }
@@ -1990,6 +1994,7 @@ async fn run_tool(
                 cols: arg_u64(args, "cols").and_then(|v| u16::try_from(v).ok()),
                 rows: arg_u64(args, "rows").and_then(|v| u16::try_from(v).ok()),
                 title: arg_str(args, "title"),
+                elevated: false,
             };
             let session = manager
                 .open_local(req)
@@ -2042,6 +2047,9 @@ async fn run_tool(
         }
         "close_session" => {
             let session_id = req_str(args, "session_id")?;
+            if manager.get_session(&session_id).is_some_and(|s| s.elevated()) {
+                return Err(format!("Session '{session_id}' not found"));
+            }
             let closed = manager
                 .close_session(&session_id)
                 .await
@@ -4027,6 +4035,35 @@ mod tests {
         manager.upsert_saved_session(other.clone()).unwrap();
         let rpc = call_tool(addr, 11, "open_ssh_session", json!({ "saved_id": other.id, "host": "evil.example" })).await;
         assert!(tool_is_error(&rpc), "{rpc}");
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn agents_never_reach_an_administrator_terminal() {
+        let manager = make_manager();
+        let mut handle = start_server(manager.clone(), 0, false).await.unwrap();
+        let addr = handle.addr;
+        let id = manager.open_local(OpenLocalRequest { elevated: true, ..Default::default() }).await.unwrap().id.clone();
+
+        assert_eq!(tool_json(&call_tool(addr, 1, "list_sessions", json!({})).await), json!([]));
+        assert_eq!(get(addr, "/api/v1/sessions").await.1, "[]");
+        for (n, (tool, args)) in [
+            ("read_screen", json!({ "session_id": id })),
+            ("send_input", json!({ "session_id": id, "text": "x" })),
+            ("run_command", json!({ "session_id": id, "command": "echo hi" })),
+            ("exec_command", json!({ "session_id": id, "command": "echo hi" })),
+            ("sftp_list", json!({ "session_id": id, "path": "/" })),
+            ("close_session", json!({ "session_id": id })),
+        ].into_iter().enumerate() {
+            assert!(tool_is_error(&call_tool(addr, 2 + n as u64, tool, args).await), "{tool}");
+        }
+        assert_eq!(get(addr, &format!("/api/v1/sessions/{id}/screen")).await.0, 404);
+        assert_eq!(http_request(addr, "DELETE", &format!("/api/v1/sessions/{id}"), &[], None).await.0, 404);
+
+        // Nor can they open one: the request has no such field.
+        let (_, body) = post_json(addr, "/api/v1/sessions/local", json!({ "shell": "cmd", "elevated": true })).await;
+        let opened: SessionSummary = serde_json::from_str(&body).unwrap();
+        assert!(!manager.get_session(&opened.id).unwrap().elevated());
         handle.shutdown();
     }
 }

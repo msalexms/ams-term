@@ -173,6 +173,21 @@ pub fn render_sftp_island(
     render_sftp_tab(ui, atlas, state, manager, active_session_id, theme, actions);
 }
 
+/// Right-click menu of a local shell.
+pub(crate) fn local_shell_menu(row: &egui::Response, sh: &DetectedShell, theme: &AppTheme, actions: &mut Vec<AppAction>) {
+    row.context_menu(|ui| {
+        ui.set_min_width(190.0);
+        if crate::menu::item(ui, "Open", None, theme) {
+            actions.push(AppAction::OpenLocalShell { shell: sh.id.clone(), title: Some(sh.label.clone()) });
+            ui.close();
+        }
+        if crate::menu::item(ui, "Open as administrator", None, theme) {
+            actions.push(AppAction::OpenLocalShellAsAdmin { shell: sh.id.clone(), title: sh.label.clone() });
+            ui.close();
+        }
+    });
+}
+
 /// A two-line menu entry: what it does, then what to expect.
 fn menu_row(ui: &mut Ui, title: &str, desc: &str, theme: &AppTheme) -> bool {
     ui.spacing_mut().item_spacing.y = 0.0;
@@ -863,7 +878,8 @@ fn render_sessions_tab(
                     );
                     let response = response
                         .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text(sh.id.as_str());
+                        .on_hover_text("Right click: open as administrator");
+                    local_shell_menu(&response, sh, theme, actions);
                     let hovered = response.hovered();
                     if hovered {
                         ui.painter()
@@ -1574,6 +1590,49 @@ fn tool_button(
     if enabled { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp }
 }
 
+enum PlaceHit {
+    Open(String),
+    /// Add it to the bookmarks, or take it out.
+    Star(String),
+}
+
+/// A folder of the bookmarks menu: its name, where it is, and a star that keeps or drops it.
+fn place_row(ui: &mut Ui, atlas: &PixelIconAtlas, path: &str, starred: bool, current: bool, width: f32, theme: &AppTheme) -> Option<PlaceHit> {
+    let (rect, row) = ui.allocate_exact_size(Vec2::new(width, 38.0), Sense::click());
+    let star = Rect::from_center_size(Pos2::new(rect.right() - 19.0, rect.center().y), Vec2::splat(26.0));
+    let star_resp = ui.interact(star, row.id.with("star"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(if starred { "Remove from bookmarks" } else { "Add to bookmarks" });
+    let row = row.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(format!("{path}\nCtrl+click: the terminal goes there too"));
+    if row.contains_pointer() {
+        ui.painter().rect_filled(rect, CornerRadius::same(8), theme.bg_hover);
+    } else if current {
+        ui.painter().rect_filled(rect, CornerRadius::same(8), alpha_c(theme.fg_primary, 12));
+    }
+    if star_resp.hovered() {
+        ui.painter().rect_filled(star, CornerRadius::same(7), alpha_c(theme.fg_primary, 24));
+    }
+    let (icon, tint) = file_style("", true, theme);
+    atlas.paint_tinted(ui.painter(), icon, Rect::from_center_size(Pos2::new(rect.left() + 19.0, rect.center().y), Vec2::splat(16.0)), tint);
+    let trimmed = path.trim_end_matches('/');
+    let (parent, name) = trimmed.rsplit_once('/').unwrap_or(("", trimmed));
+    let (x, w) = (rect.left() + 36.0, star.left() - rect.left() - 42.0);
+    let name = if name.is_empty() { "/" } else { name };
+    paint_text_left(ui.painter(), x, rect.top() + 12.5, w, name, FontId::proportional(12.5), theme.fg_primary);
+    let place = match (current, parent) {
+        (true, _) => "You are here".to_string(),
+        (_, "") => "/".to_string(),
+        (_, p) => p.to_string(),
+    };
+    paint_text_left(ui.painter(), x, rect.top() + 27.0, w, &place, FontId::proportional(10.5), theme.fg_muted);
+    let ink = if starred { theme.status_warn } else if star_resp.hovered() { theme.fg_primary } else { theme.fg_muted };
+    let glyph = if starred { PixelIcon::StarFilled } else { PixelIcon::StarOutline };
+    atlas.paint_tinted(ui.painter(), glyph, Rect::from_center_size(star.center(), Vec2::splat(14.0)), ink);
+    if star_resp.clicked() {
+        Some(PlaceHit::Star(path.to_string()))
+    } else {
+        row.clicked().then(|| PlaceHit::Open(path.to_string()))
+    }
+}
+
 /// A row of icon buttons that share one frame (back / forward / up). Returns the clicked one.
 fn nav_segments(ui: &mut Ui, atlas: &PixelIconAtlas, segs: &[(Glyph, bool, &str)], theme: &AppTheme) -> Option<usize> {
     const SEG_W: f32 = 25.0;
@@ -1646,12 +1705,12 @@ fn bar(ui: &mut Ui, tint: Color32, add: impl FnOnce(&mut Ui)) {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Part {
+pub(crate) enum Part {
     Body,
     Footer,
 }
 
-fn dlg_button(ui: &mut Ui, label: &str, primary: bool, theme: &AppTheme) -> egui::Response {
+pub(crate) fn dlg_button(ui: &mut Ui, label: &str, primary: bool, theme: &AppTheme) -> egui::Response {
     let font = FontId::proportional(12.0);
     let g = ui.painter().layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new((g.size().x + 26.0).max(76.0), 30.0), Sense::click());
@@ -1659,7 +1718,8 @@ fn dlg_button(ui: &mut Ui, label: &str, primary: bool, theme: &AppTheme) -> egui
     let (fill, stroke, ink) = if primary {
         (if h { mix(neutral(theme), theme.bg_panel, 0.12) } else { neutral(theme) }, neutral(theme), on_neutral(theme))
     } else {
-        (if h { theme.bg_hover } else { theme.bg_surface }, theme.border, theme.fg_primary)
+        let (fill, outline) = theme.button_colors(h);
+        (fill, outline, theme.fg_primary)
     };
     ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
     ui.painter().rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, stroke), StrokeKind::Inside);
@@ -1667,10 +1727,20 @@ fn dlg_button(ui: &mut Ui, label: &str, primary: bool, theme: &AppTheme) -> egui
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
+/// The button that confirms something that can't be undone.
+pub(crate) fn dlg_danger(ui: &mut Ui, label: &str, theme: &AppTheme) -> egui::Response {
+    let g = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(12.0), Color32::WHITE);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new((g.size().x + 26.0).max(76.0), 30.0), Sense::click());
+    let fill = if resp.hovered() { mix(theme.status_err, Color32::BLACK, 0.30) } else { mix(theme.status_err, Color32::BLACK, 0.18) };
+    ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+    ui.painter().galley(rect.center() - g.size() * 0.5, g, Color32::WHITE);
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
 /// A centred dialog over a dimmed window: title + subtitle, body, buttons on the right. `content`
 /// is called once for the body and once for the footer. Returns true when the user dismissed it
 /// (Esc, the X, or a click outside).
-fn dialog_shell(
+pub(crate) fn dialog_shell(
     ctx: &egui::Context,
     id: &str,
     title: &str,
@@ -2016,49 +2086,46 @@ fn render_files_contents(
             "Bookmarks and recent folders",
             theme,
         );
-        egui::Popup::menu(&places).show(|ui| {
-            ui.set_min_width(240.0);
-            let cur = state.sftp.current_path.clone();
-            if menu_row(
-                ui,
-                if bookmarked { "Remove this folder from bookmarks" } else { "Bookmark this folder" },
-                &cur,
-                theme,
-            ) {
-                actions.push(AppAction::SftpToggleBookmark { host: host_key.clone(), path: cur });
-                ui.close();
-            }
+        egui::Popup::menu(&places).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            const W: f32 = 290.0;
+            ui.set_width(W);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let here = state.sftp.current_path.clone();
             let marks = manager.settings().sftp_bookmarks.get(&host_key).cloned().unwrap_or_default();
-            if !marks.is_empty() {
+            let recent: Vec<String> = state.sftp.history.recent(8).into_iter().filter(|r| !marks.contains(r) && *r != here).collect();
+            let mut hit = None;
+            if !bookmarked {
+                crate::menu::section(ui, "This folder", theme);
+                hit = hit.or(place_row(ui, atlas, &here, false, true, W, theme));
                 crate::menu::divider(ui, theme);
-                crate::menu::section(ui, "Bookmarks", theme);
-                for m in marks {
-                    let row = crate::menu::row(ui, &m, crate::menu::Opts { icon: Some((atlas, PixelIcon::StarFilled)), ..Default::default() }, theme)
-                        .on_hover_text("Ctrl+click: the terminal goes there too");
-                    if row.clicked() {
-                        if ui.input(|i| i.modifiers.command) {
-                            actions.push(AppAction::SftpCdTerminal { session_id: sid.to_string(), path: m.clone() });
-                        }
-                        actions.push(AppAction::SftpNavigate { session_id: sid.to_string(), path: m });
-                        ui.close();
-                    }
-                }
             }
-            let recent = state.sftp.history.recent(8);
+            crate::menu::section(ui, "Bookmarks", theme);
+            if marks.is_empty() {
+                let (r, _) = ui.allocate_exact_size(Vec2::new(W, 26.0), Sense::hover());
+                paint_text_left(ui.painter(), r.left() + 10.0, r.center().y, W - 20.0, "Press a star to keep a folder here", FontId::proportional(11.5), theme.fg_muted);
+            }
+            egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                for m in &marks {
+                    hit = hit.take().or(place_row(ui, atlas, m, true, *m == here, W, theme));
+                }
+            });
             if !recent.is_empty() {
                 crate::menu::divider(ui, theme);
                 crate::menu::section(ui, "Recent", theme);
-                for r in recent {
-                    let row = crate::menu::row(ui, &r, crate::menu::Opts { indent: true, ..Default::default() }, theme)
-                        .on_hover_text("Ctrl+click: the terminal goes there too");
-                    if row.clicked() {
-                        if ui.input(|i| i.modifiers.command) {
-                            actions.push(AppAction::SftpCdTerminal { session_id: sid.to_string(), path: r.clone() });
-                        }
-                        actions.push(AppAction::SftpNavigate { session_id: sid.to_string(), path: r });
-                        ui.close();
-                    }
+                for r in &recent {
+                    hit = hit.take().or(place_row(ui, atlas, r, false, false, W, theme));
                 }
+            }
+            match hit {
+                Some(PlaceHit::Star(path)) => actions.push(AppAction::SftpToggleBookmark { host: host_key.clone(), path }),
+                Some(PlaceHit::Open(path)) => {
+                    if ui.input(|i| i.modifiers.command) {
+                        actions.push(AppAction::SftpCdTerminal { session_id: sid.to_string(), path: path.clone() });
+                    }
+                    actions.push(AppAction::SftpNavigate { session_id: sid.to_string(), path });
+                    ui.close();
+                }
+                None => {}
             }
         });
         // New: folder, file, or upload (subtle bordered button).
@@ -3826,98 +3893,89 @@ fn render_snippets_tab(
                 .default_open(true)
                 .show(ui, |ui| {
                     for sn in items {
-                        egui::Frame::new()
-                            .fill(theme.bg_surface)
-                            .stroke(Stroke::new(1.0, theme.border))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(egui::Margin::symmetric(10, 7))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(&sn.name)
-                                            .size(12.5)
-                                            .strong()
-                                            .color(theme.fg_primary),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if icon_button(
-                                                ui,
-                                                atlas,
-                                                PixelIcon::Trash,
-                                                15.0,
-                                                "Delete snippet",
-                                            )
-                                            .clicked()
-                                            {
-                                                actions
-                                                    .push(AppAction::DeleteSnippet(sn.id.clone()));
-                                            }
-                                            if icon_button(
-                                                ui,
-                                                atlas,
-                                                PixelIcon::Edit,
-                                                15.0,
-                                                "Edit snippet",
-                                            )
-                                            .clicked()
-                                            {
-                                                actions.push(AppAction::OpenSnippetEditor(Some(
-                                                    sn.clone(),
-                                                )));
-                                            }
-                                            if icon_button(
-                                                ui,
-                                                atlas,
-                                                PixelIcon::MultiExec,
-                                                15.0,
-                                                "Run in ALL visible panes",
-                                            )
-                                            .clicked()
-                                            {
-                                                actions.push(AppAction::RunSnippet {
-                                                    command: sn.command.clone(),
-                                                    send_enter: sn.send_enter,
-                                                    broadcast: true,
-                                                });
-                                            }
-                                            if icon_button(
-                                                ui,
-                                                atlas,
-                                                PixelIcon::Play,
-                                                16.0,
-                                                "Run in active terminal",
-                                            )
-                                            .clicked()
-                                            {
-                                                actions.push(AppAction::RunSnippet {
-                                                    command: sn.command.clone(),
-                                                    send_enter: sn.send_enter,
-                                                    broadcast: false,
-                                                });
-                                            }
-                                        },
-                                    );
-                                });
-                                let cmd_preview = if sn.command.chars().count() > 64 {
-                                    let t: String = sn.command.chars().take(63).collect();
-                                    format!("{t}…")
-                                } else {
-                                    sn.command.clone()
-                                };
-                                ui.label(
-                                    RichText::new(cmd_preview)
-                                        .size(10.5)
-                                        .monospace()
-                                        .color(theme.fg_muted),
-                                );
-                            });
+                        snippet_card(ui, atlas, &sn, theme, actions);
                         ui.add_space(3.0);
                     }
                 });
             }
         });
+}
+
+/// A snippet: its name with a Run button, and the rest in a menu (also with a right click).
+/// Resting the pointer on it shows its description and the whole command.
+fn snippet_card(ui: &mut Ui, atlas: &PixelIconAtlas, sn: &SavedSnippet, theme: &AppTheme, actions: &mut Vec<AppAction>) {
+    let run = |broadcast: bool| AppAction::RunSnippet { command: sn.command.clone(), send_enter: sn.send_enter, broadcast };
+    let menu = |ui: &mut Ui, actions: &mut Vec<AppAction>| {
+        use crate::menu::{self, Opts};
+        ui.set_min_width(210.0);
+        let item = |ui: &mut Ui, label: &str, icon: PixelIcon, danger: bool| menu::row(ui, label, Opts { icon: Some((atlas, icon)), danger, ..Default::default() }, theme).clicked();
+        let mut chosen = None;
+        if item(ui, "Run in all visible panes", PixelIcon::MultiExec, false) {
+            chosen = Some(run(true));
+        }
+        if item(ui, "Edit\u{2026}", PixelIcon::Edit, false) {
+            chosen = Some(AppAction::OpenSnippetEditor(Some(sn.clone())));
+        }
+        if item(ui, "Copy command", PixelIcon::Copy, false) {
+            chosen = Some(AppAction::CopyText { text: sn.command.clone(), toast: "Copied the command".to_string() });
+        }
+        menu::divider(ui, theme);
+        if item(ui, "Delete", PixelIcon::Trash, true) {
+            chosen = Some(AppAction::DeleteSnippet(sn.id.clone()));
+        }
+        if let Some(action) = chosen {
+            actions.push(action);
+            ui.close();
+        }
+    };
+    let card = ui.scope_builder(egui::UiBuilder::new().id_salt(("ams_snippet", &sn.id)).sense(Sense::click()), |ui| {
+        ui.style_mut().interaction.selectable_labels = false;
+        egui::Frame::new()
+            .fill(theme.bg_surface)
+            .stroke(Stroke::new(1.0, theme.border))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(egui::Margin { left: 10, right: 6, top: 5, bottom: 7 })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    let name_w = (ui.available_width() - 54.0).max(40.0);
+                    let (name, _) = ui.allocate_exact_size(Vec2::new(name_w, 24.0), Sense::hover());
+                    paint_text_left(ui.painter(), name.left(), name.center().y, name_w, &sn.name, FontId::proportional(12.5), theme.fg_primary);
+                    if icon_button(ui, atlas, PixelIcon::Play, 16.0, "Run in active terminal").clicked() {
+                        actions.push(run(false));
+                    }
+                    let more = more_button(ui, theme);
+                    egui::Popup::menu(&more).show(|ui| menu(ui, actions));
+                });
+                let short: String = sn.command.chars().take(64).collect();
+                let cut = if short.len() < sn.command.len() { "\u{2026}" } else { "" };
+                ui.label(RichText::new(format!("{short}{cut}")).size(10.5).monospace().color(theme.fg_muted));
+            });
+    });
+    let card = card.response.on_hover_ui(|ui| {
+        ui.set_max_width(360.0);
+        let about = sn.description.trim();
+        if !about.is_empty() {
+            ui.label(RichText::new(about).size(12.0).color(theme.fg_primary));
+            ui.add_space(2.0);
+        }
+        ui.label(RichText::new(&sn.command).size(11.0).monospace().color(theme.fg_muted));
+    });
+    card.context_menu(|ui| menu(ui, actions));
+}
+
+/// Three dots that open a menu.
+fn more_button(ui: &mut Ui, theme: &AppTheme) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, CornerRadius::same(8), theme.bg_hover);
+    }
+    let ink = if resp.hovered() { theme.fg_primary } else { theme.fg_muted };
+    for dx in [-4.5, 0.0, 4.5] {
+        ui.painter().circle_filled(rect.center() + Vec2::new(dx, 0.0), 1.4, ink);
+    }
+    resp.on_hover_text("More").on_hover_cursor(CursorIcon::PointingHand)
 }
 
 fn render_tunnels_tab(
@@ -4056,15 +4114,11 @@ fn render_tunnels_tab(
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 atlas.image(ui, PixelIcon::Tunnel, 15.0);
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{}:{} → {}:{}",
-                                        t.local_bind, t.local_port, t.remote_host, t.remote_port
-                                    ))
-                                    .size(11.5)
-                                    .monospace()
-                                    .color(theme.fg_primary),
-                                );
+                                let route = format!("{}:{} → {}:{}", t.local_bind, t.local_port, t.remote_host, t.remote_port);
+                                let w = (ui.available_width() - 34.0).max(40.0);
+                                let (line, tip) = ui.allocate_exact_size(Vec2::new(w, 20.0), Sense::hover());
+                                paint_text_left(ui.painter(), line.left(), line.center().y, w, &route, FontId::monospace(11.5), theme.fg_primary);
+                                tip.on_hover_text(route);
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {

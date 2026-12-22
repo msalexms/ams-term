@@ -1286,7 +1286,7 @@ impl AmsTermApp {
     /// What to reopen for a live session, if it can be reopened at all.
     fn workspace_entry_for(&self, sid: &SessionId) -> Option<ams_core::WorkspaceEntry> {
         use ams_core::WorkspaceEntry;
-        let sess = self.manager.get_session(sid).filter(|s| s.agent_view().is_none())?;
+        let sess = self.manager.get_session(sid).filter(|s| s.open_to_agents())?;
         let cwd = self.term_cwds.get(sid).cloned();
         Some(match &sess.kind {
             ams_core::SessionKind::Local { shell, .. } => WorkspaceEntry::Local { shell: shell.hint(), cwd },
@@ -1794,6 +1794,20 @@ impl AmsTermApp {
         focus: bool,
     ) {
         self.spawn_local_inner(shell, title, target_pane, focus, None, None);
+    }
+
+    fn spawn_local_as_admin(&self, shell: &str, title: String, target_pane: Option<(u64, PaneId)>, cwd: Option<String>) {
+        let (manager, tx, ctx) = (self.manager.clone(), self.bg_tx.clone(), self.egui_ctx.clone());
+        let req = OpenLocalRequest { shell: Some(shell.to_string()), title: Some(title), cwd, elevated: true, ..Default::default() };
+        self.runtime.spawn(async move {
+            let _ = tx.send(match manager.open_local(req).await {
+                Ok(session) => BgMessage::SessionOpened { session, target_pane, focus: true },
+                Err(e) => BgMessage::ErrorToast(e.to_string()),
+            });
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+        });
     }
 
     /// `cwd`: the folder to start in (a Windows path, or a Linux one for WSL).
@@ -4155,6 +4169,10 @@ impl AmsTermApp {
     fn process_actions(&mut self, actions: Vec<AppAction>, ctx: &egui::Context) {
         for act in actions {
             match act {
+                AppAction::OpenLocalShellAsAdmin { shell, title } => {
+                    self.set_toast("Windows will ask for permission\u{2026}".to_string());
+                    self.spawn_local_as_admin(&shell, title, None, None);
+                }
                 AppAction::OpenLocalShell { shell, title } => {
                     self.spawn_local_into(&shell, title, None, true);
                 }
@@ -5297,6 +5315,11 @@ impl AmsTermApp {
                                 self.reconnecting.insert(old_sid.clone());
                                 let hint = shell.hint();
                                 let cwd = self.term_cwds.get(&old_sid).cloned();
+                                if let Some(old) = self.manager.get_session(&old_sid).filter(|s| s.elevated()) {
+                                    self.reconnecting.remove(&old_sid);
+                                    self.spawn_local_as_admin(&hint, old.base_title(), target, cwd);
+                                    continue;
+                                }
                                 self.spawn_local_inner(&hint, None, target, true, Some(old_sid), cwd);
                             }
                         }
@@ -7416,6 +7439,14 @@ impl AmsTermApp {
                                 ui.close();
                             }
                         }
+                        crate::menu::submenu(ui, "Open as administrator", &theme, |ui| {
+                            for sh in &self.shells {
+                                if menu_item(ui, &self.atlas, icon_for_shell_type(&sh.shell_type), &sh.label, None, &theme) {
+                                    actions.push(AppAction::OpenLocalShellAsAdmin { shell: sh.id.clone(), title: sh.label.clone() });
+                                    ui.close();
+                                }
+                            }
+                        });
                         ui.separator();
                         if menu_item(
                             ui,
@@ -8338,6 +8369,7 @@ impl AmsTermApp {
                                 allow_keyboard_capture: allow_term_kbd && !self.sidebar.sftp.has_focus,
                                 cursor_style: settings.cursor_style,
                                 cursor_smooth: settings.cursor_smooth,
+                                command_spacing: settings.command_spacing,
                                 recording: self.recordings.contains_key(&sid),
                                 reconnecting: self.reconnecting.contains(&sid),
                                 auto_reconnect_in_secs,
@@ -8978,55 +9010,28 @@ impl AmsTermApp {
         );
 
         if let Some((id, name)) = self.pending_delete_session.clone() {
+            use crate::sidebar::{Part, dialog_shell, dlg_button, dlg_danger};
             let mut decision: Option<bool> = None;
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                decision = Some(false);
-            }
-            egui::Window::new("Delete session")
-                .title_bar(false)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .fixed_size(Vec2::new(380.0, 0.0))
-                .frame(
-                    egui::Frame::new()
-                        .fill(solid_theme.bg_surface)
-                        .stroke(Stroke::new(1.0, solid_theme.border))
-                        .corner_radius(CornerRadius::same(14))
-                        .inner_margin(egui::Margin::same(20)),
-                )
-                .show(&ctx, |ui| {
+            let closed = dialog_shell(&ctx, "ams_delete_session", "Delete this session?", &name, 400.0, &solid_theme, |ui, part| match part {
+                Part::Body => {
                     ui.label(
-                        egui::RichText::new(format!("Delete \"{name}\"?"))
-                            .size(16.0)
+                        egui::RichText::new("The saved connection and its stored password will be removed. This can't be undone.")
+                            .size(12.5)
                             .color(solid_theme.fg_primary),
                     );
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new(
-                            "The saved connection and its stored password will be removed. This can't be undone.",
-                        )
-                        .size(12.0)
-                        .color(solid_theme.fg_muted),
-                    );
-                    ui.add_space(16.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let del = egui::Button::new(
-                            egui::RichText::new("Delete").color(Color32::WHITE),
-                        )
-                        .fill(solid_theme.status_err)
-                        .min_size(Vec2::new(84.0, 30.0));
-                        if ui.add(del).clicked() {
-                            decision = Some(true);
-                        }
-                        if ui
-                            .add(egui::Button::new("Cancel").min_size(Vec2::new(84.0, 30.0)))
-                            .clicked()
-                        {
-                            decision = Some(false);
-                        }
-                    });
-                });
+                }
+                Part::Footer => {
+                    if dlg_danger(ui, "Delete", &solid_theme).clicked() {
+                        decision = Some(true);
+                    }
+                    if dlg_button(ui, "Cancel", false, &solid_theme).clicked() {
+                        decision = Some(false);
+                    }
+                }
+            });
+            if closed && decision.is_none() {
+                decision = Some(false);
+            }
             match decision {
                 Some(true) => {
                     actions.push(AppAction::DeleteSavedSession(id));
@@ -9045,9 +9050,6 @@ impl AmsTermApp {
                 Cancel,
             }
             let mut choice: Option<Choice> = None;
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                choice = Some(Choice::Cancel);
-            }
             let n = drop.files.len();
             let what = if n == 1 {
                 std::path::Path::new(&drop.files[0])
@@ -9057,60 +9059,30 @@ impl AmsTermApp {
             } else {
                 format!("{n} files")
             };
-            egui::Window::new("Dropped files")
-                .title_bar(false)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .fixed_size(Vec2::new(400.0, 0.0))
-                .frame(
-                    egui::Frame::new()
-                        .fill(solid_theme.bg_surface)
-                        .stroke(Stroke::new(1.0, solid_theme.border))
-                        .corner_radius(CornerRadius::same(14))
-                        .inner_margin(egui::Margin::same(20)),
-                )
-                .show(&ctx, |ui| {
-                    ui.label(
-                        egui::RichText::new(what).size(16.0).color(solid_theme.fg_primary),
-                    );
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "Upload to {}:{} or open in the editor?",
-                            drop.host, drop.remote_dir
-                        ))
-                        .size(12.0)
-                        .color(solid_theme.fg_muted),
-                    );
-                    ui.add_space(16.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new("Upload").color(solid_theme.on_accent()),
-                                )
-                                .fill(solid_theme.accent)
-                                .min_size(Vec2::new(84.0, 30.0)),
-                            )
-                            .clicked()
-                        {
-                            choice = Some(Choice::Upload);
-                        }
-                        if ui
-                            .add(egui::Button::new("Open").min_size(Vec2::new(84.0, 30.0)))
-                            .clicked()
-                        {
-                            choice = Some(Choice::Open);
-                        }
-                        if ui
-                            .add(egui::Button::new("Cancel").min_size(Vec2::new(84.0, 30.0)))
-                            .clicked()
-                        {
-                            choice = Some(Choice::Cancel);
-                        }
-                    });
-                });
+            use crate::sidebar::{Part, dialog_shell, dlg_button};
+            // The title of a terminal is often `user@host: folder`.
+            let host = drop.host.split(": ").next().unwrap_or_default();
+            let closed = dialog_shell(&ctx, "ams_dropped_files", "Upload or open?", &what, 440.0, &solid_theme, |ui, part| match part {
+                Part::Body => {
+                    ui.label(egui::RichText::new("Upload to").size(11.0).color(solid_theme.fg_muted));
+                    ui.label(egui::RichText::new(format!("{host}  \u{b7}  {}", drop.remote_dir)).size(12.5).color(solid_theme.fg_primary));
+                    ui.label(egui::RichText::new("Or open it here, in the editor.").size(12.0).color(solid_theme.fg_muted));
+                }
+                Part::Footer => {
+                    if dlg_button(ui, "Upload", true, &solid_theme).clicked() {
+                        choice = Some(Choice::Upload);
+                    }
+                    if dlg_button(ui, "Open", false, &solid_theme).clicked() {
+                        choice = Some(Choice::Open);
+                    }
+                    if dlg_button(ui, "Cancel", false, &solid_theme).clicked() {
+                        choice = Some(Choice::Cancel);
+                    }
+                }
+            });
+            if closed && choice.is_none() {
+                choice = Some(Choice::Cancel);
+            }
             if let Some(choice) = choice
                 && let Some(drop) = self.pending_drop.take()
             {

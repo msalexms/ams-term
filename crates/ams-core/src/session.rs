@@ -135,6 +135,9 @@ pub struct SessionSummary {
     /// The session whose agent commands this one shows. Not a session agents can use.
     #[serde(skip)]
     pub agent_view_of: Option<SessionId>,
+    /// Runs as administrator.
+    #[serde(skip)]
+    pub elevated: bool,
     pub created_at: DateTime<Utc>,
 }
 
@@ -147,6 +150,10 @@ pub struct OpenLocalRequest {
     pub cols: Option<u16>,
     pub rows: Option<u16>,
     pub title: Option<String>,
+    /// Run as administrator, after Windows asks the user. Only the app's own menus set it:
+    /// it is not read from requests.
+    #[serde(skip)]
+    pub elevated: bool,
 }
 
 impl Default for OpenLocalRequest {
@@ -159,6 +166,7 @@ impl Default for OpenLocalRequest {
             cols: Some(120),
             rows: Some(36),
             title: None,
+            elevated: false,
         }
     }
 }
@@ -334,6 +342,7 @@ pub struct SessionHandle {
     agent_view: OnceLock<Arc<AgentView>>,
     /// Opened by an agent and not taken over: what the user types isn't sent.
     agent_only: AtomicBool,
+    elevated: AtomicBool,
 }
 
 impl SessionHandle {
@@ -364,12 +373,23 @@ impl SessionHandle {
             created_at: Utc::now(),
             agent_view: OnceLock::new(),
             agent_only: AtomicBool::new(false),
+            elevated: AtomicBool::new(false),
         })
     }
 
     /// Set when this terminal only shows what agents run on another session.
     pub fn agent_view(&self) -> Option<&Arc<AgentView>> {
         self.agent_view.get().filter(|v| !v.is_released())
+    }
+
+    /// Runs as administrator. Agents never get these terminals.
+    pub fn elevated(&self) -> bool {
+        self.elevated.load(Ordering::Relaxed)
+    }
+
+    /// Whether agents may see and use this terminal.
+    pub fn open_to_agents(&self) -> bool {
+        self.agent_view().is_none() && !self.elevated()
     }
 
     pub fn agent_only(&self) -> bool {
@@ -414,6 +434,9 @@ impl SessionHandle {
     }
 
     pub fn display_title(&self) -> String {
+        if self.elevated() {
+            return format!("Admin \u{b7} {}", self.base_title());
+        }
         let term_title = self.terminal.title();
         if !term_title.trim().is_empty() {
             return term_title;
@@ -531,6 +554,7 @@ impl SessionHandle {
             has_sftp: self.agent_sftp().is_some(),
             ai_active_recently: self.is_ai_active_recently(),
             agent_view_of: self.agent_view().map(|v| v.of.clone()),
+            elevated: self.elevated(),
             created_at: self.created_at,
         }
     }
@@ -1489,6 +1513,7 @@ impl SessionManager {
             scrollback,
             self.ui_wakeup.read().clone(),
         );
+        handle.elevated.store(req.elevated, Ordering::Relaxed);
 
         self.sessions.write().push(handle.clone());
         if self.active_session_id.read().is_none() {

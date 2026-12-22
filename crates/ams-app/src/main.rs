@@ -150,6 +150,13 @@ fn parse_icons_arg() -> Option<IconPack> {
 }
 
 fn main() -> eframe::Result<()> {
+    // Started by another ams-term, as administrator, to run one shell for it.
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some(ams_pty::elevated::HELPER_ARG) {
+        let served = ams_pty::elevated::run_helper(&args.next().unwrap_or_default());
+        std::process::exit(i32::from(served.is_err()));
+    }
+
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

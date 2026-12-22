@@ -481,6 +481,17 @@ impl AppTheme {
         }
     }
 
+    /// Fill and outline of a secondary button. Taken from the text colour, so that it stands
+    /// out from every surface of every theme.
+    pub fn button_colors(&self, hovered: bool) -> (Color32, Color32) {
+        let mix = |t: f32| {
+            let l = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+            let (a, b) = (self.bg_surface, self.fg_primary);
+            Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
+        };
+        if hovered { (mix(0.18), mix(0.45)) } else { (mix(0.10), mix(0.28)) }
+    }
+
     pub fn apply_egui_visuals(&self, ctx: &egui::Context) {
         let mut visuals = if self.is_dark_ui {
             egui::Visuals::dark()
@@ -520,13 +531,14 @@ impl AppTheme {
         visuals.widgets.noninteractive.corner_radius = cr;
 
         visuals.widgets.inactive.bg_fill = self.bg_surface;
-        visuals.widgets.inactive.weak_bg_fill = self.bg_surface;
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, self.border);
+        let (fill, outline) = self.button_colors(false);
+        visuals.widgets.inactive.weak_bg_fill = fill;
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, outline);
         visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, self.fg_primary);
         visuals.widgets.inactive.corner_radius = cr;
 
         visuals.widgets.hovered.bg_fill = self.bg_hover;
-        visuals.widgets.hovered.weak_bg_fill = self.bg_hover;
+        visuals.widgets.hovered.weak_bg_fill = self.button_colors(true).0;
         visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, self.border.gamma_multiply(1.6));
         visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, self.fg_primary);
         visuals.widgets.hovered.corner_radius = cr;
@@ -543,8 +555,11 @@ impl AppTheme {
         visuals.widgets.open.fg_stroke = Stroke::new(1.0, self.fg_primary);
         visuals.widgets.open.corner_radius = cr;
 
-        ctx.set_visuals(visuals);
+        // egui keeps a light and a dark style and by default follows Windows: with only one
+        // set, menus and dialogs turned white when Windows used the other.
+        ctx.set_theme(if self.is_dark_ui { egui::Theme::Dark } else { egui::Theme::Light });
         ctx.all_styles_mut(|style| {
+            style.visuals = visuals.clone();
             style.spacing.item_spacing = egui::Vec2::new(8.0, 6.0);
             style.spacing.button_padding = egui::Vec2::new(10.0, 5.5);
             style.spacing.interact_size.y = 26.0;
@@ -1254,6 +1269,31 @@ pub fn generate_backdrop_image(style: ams_core::BackdropStyle, is_dark_ui: bool)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_light_mode_does_not_change_the_app_theme() {
+        let ctx = egui::Context::default();
+        let theme = AppTheme::mono_ice();
+        theme.apply_egui_visuals(&ctx);
+        for system in [egui::Theme::Light, egui::Theme::Dark] {
+            let input = egui::RawInput { system_theme: Some(system), ..Default::default() };
+            let mut seen = None;
+            ctx.run_ui(input, |ui| seen = Some((ui.visuals().window_fill, ui.visuals().dark_mode))).textures_delta.clear();
+            assert_eq!(seen, Some((theme.bg_surface, true)), "{system:?}");
+        }
+    }
+
+    #[test]
+    fn secondary_buttons_stand_out_in_every_theme() {
+        let (light, dark) = themes_by_brightness();
+        for name in light.into_iter().chain(dark) {
+            let t = AppTheme::from_name(name);
+            let lum = |c: Color32| 0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32;
+            let (fill, outline) = t.button_colors(false);
+            assert!((lum(outline) - lum(t.bg_surface)).abs() > 30.0, "{name:?} outline");
+            assert!((lum(fill) - lum(t.fg_primary)).abs() > 90.0, "{name:?} label");
+        }
+    }
 
     #[test]
     fn all_themes_construct_and_cycle_cleanly() {

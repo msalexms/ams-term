@@ -291,6 +291,7 @@ pub fn render_home_dashboard(
                             };
                             let resp =
                                 list_row(ui, atlas, icon, &sh.label, meta, false, false, theme);
+                            crate::sidebar::local_shell_menu(&resp, sh, theme, actions);
                             if resp.clicked() {
                                 actions.push(AppAction::OpenLocalShell {
                                     shell: sh.id.clone(),

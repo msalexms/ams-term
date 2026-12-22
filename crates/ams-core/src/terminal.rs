@@ -616,7 +616,19 @@ fn extract_cwd_from_title(raw_title: &str) -> Option<String> {
 
 fn extract_cwd_from_prompt(term: &Term<TermEventProxy>) -> Option<String> {
     let grid = term.grid();
-    let line = extract_line_trimmed(grid, grid.cursor.point.line, grid.columns());
+    cwd_from_prompt(&extract_line_trimmed(grid, grid.cursor.point.line, grid.columns()))
+}
+
+/// Whether a line starts with a shell prompt of the usual kinds: `user@host:~$`,
+/// `[user@host ~]#`, `PS C:\>`, `C:\>`, or the arrow of starship and similar.
+pub fn is_prompt_line(line: &str) -> bool {
+    let line = line.trim_start();
+    // Before the prompt, a Python or conda environment: `(venv) `.
+    let line = line.strip_prefix('(').and_then(|l| l.split_once(") ")).map_or(line, |(_, rest)| rest);
+    ["\u{276f} ", "\u{279c} ", "\u{3bb} "].iter().any(|p| line.starts_with(p)) || matches!(line, "\u{276f}" | "\u{279c}") || cwd_from_prompt(line).is_some()
+}
+
+fn cwd_from_prompt(line: &str) -> Option<String> {
     let trimmed = line.trim_start();
     if trimmed.is_empty() {
         return None;
@@ -705,6 +717,7 @@ mod tests {
         println!("TERM_BENCH scrollback lines kept: {}", snap.scrollback_tail.as_ref().map(|v| v.len()).unwrap_or(0));
     }
 
+    use super::is_prompt_line;
     use super::TerminalState;
 
     #[test]
@@ -784,6 +797,16 @@ mod tests {
             let state = TerminalState::new(80, 24, 1000);
             state.feed_bytes(format!("\x1b]0;{title}\x07").as_bytes());
             assert_eq!(state.detected_cwd().as_deref(), expected, "title={title}");
+        }
+    }
+
+    #[test]
+    fn prompts_are_told_from_output() {
+        for p in ["root@srv:~# ls", "me@host:/var/log$", "[me@host ~]$ df -h", "(venv) me@host:~$ python", "PS C:\\Users\\me> dir", "C:\\>", "\u{276f} git status", "\u{276f}"] {
+            assert!(is_prompt_line(p), "{p}");
+        }
+        for p in ["", "total 12", "drwxr-xr-x 2 me me 4096 .", "C:\\Users\\me\\a.txt", "error: a > b", "user@host.com: hello", "(1) first"] {
+            assert!(!is_prompt_line(p), "{p}");
         }
     }
 

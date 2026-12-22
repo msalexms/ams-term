@@ -8,7 +8,7 @@ use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
-use ams_core::{SearchMatch, SessionHandle, SessionStatus, ThemeName};
+use ams_core::{CommandSpacing, SearchMatch, SessionHandle, SessionStatus, ThemeName};
 use egui::text::LayoutJob;
 use egui::{
     Color32, CornerRadius, FontId, Galley, Key, Modifiers, Pos2, Rect, Sense, Stroke, TextFormat,
@@ -83,6 +83,62 @@ pub struct TerminalViewState {
     last_cursor_anim: Option<Instant>,
     /// Keyboard selection in progress (Shift/Ctrl+Shift+arrows): fixed end and moving end.
     kb_sel: Option<(Point, Point)>,
+    /// Where each row is drawn, and what that was worked out for.
+    row_slots: Vec<i32>,
+    row_slots_for: Option<(u64, usize, usize, usize, CommandSpacing)>,
+}
+
+/// What a row holds, to know where to leave space.
+#[derive(Clone, Copy, Default)]
+struct RowInfo {
+    prompt: bool,
+    blank: bool,
+    /// The line goes on in the next row.
+    wraps: bool,
+    /// More of a command typed in several lines (`>` or `>>`).
+    continuation: bool,
+}
+
+/// The line of the pane where each row is drawn, with blank ones left around commands. `last`
+/// is the last row in use, which always stays in view: when all don't fit, the first ones go
+/// off the top. At most `room` of them, the lines that can still be scrolled back; past that,
+/// the oldest commands give up their space.
+fn row_slots(rows: &[RowInfo], last: usize, room: usize, spacing: CommandSpacing) -> Vec<i32> {
+    let mut gap = vec![false; rows.len()];
+    let mut in_command = false;
+    for r in 0..rows.len().min(last + 1) {
+        if r > 0 && !rows[r].blank && !rows[r - 1].blank {
+            let after_command = in_command && !rows[r - 1].wraps && !rows[r].continuation;
+            gap[r] = rows[r].prompt || (after_command && spacing == CommandSpacing::AroundCommands);
+        }
+        in_command = rows[r].prompt || (in_command && r > 0 && (rows[r - 1].wraps || rows[r].continuation));
+    }
+    let total = gap.iter().filter(|g| **g).count();
+    let over = (last + 1 + total).saturating_sub(rows.len());
+    let mut dropped = over.saturating_sub(room);
+    let mut slot = -(over.min(room) as i32);
+    gap.into_iter()
+        .map(|g| {
+            if g && dropped > 0 {
+                dropped -= 1;
+            } else if g {
+                slot += 1;
+            }
+            slot += 1;
+            slot - 1
+        })
+        .collect()
+}
+
+fn row_info(row: &alacritty_terminal::grid::Row<alacritty_terminal::term::cell::Cell>, cols: usize) -> RowInfo {
+    let text: String = (0..cols).map(|c| row[Column(c)].c).collect();
+    let text = text.trim();
+    RowInfo {
+        prompt: ams_core::terminal::is_prompt_line(text),
+        blank: text.is_empty(),
+        wraps: row[Column(cols - 1)].flags.contains(Flags::WRAPLINE),
+        continuation: text == ">" || text == ">>" || text.starts_with("> ") || text.starts_with(">> "),
+    }
 }
 
 pub struct TerminalPaneOpts<'a> {
@@ -100,6 +156,7 @@ pub struct TerminalPaneOpts<'a> {
     pub allow_keyboard_capture: bool,
     pub cursor_style: ams_core::CursorStyle,
     pub cursor_smooth: bool,
+    pub command_spacing: CommandSpacing,
     /// The session's output is being recorded to a file.
     pub recording: bool,
     /// Reconnect / restart request is currently running in the background.
@@ -629,11 +686,29 @@ pub fn render_terminal_pane(
         let pointer_pos = ui.input(|i| i.pointer.interact_pos());
         let mods = ui.input(|i| i.modifiers);
 
+        // Programs that draw the whole screen keep their rows where they put them.
+        let spacing = if mode.intersects(TermMode::ALT_SCREEN | TermMode::MOUSE_MODE) { CommandSpacing::Off } else { opts.command_spacing };
+        let slots_for = Some((generation, display_offset, cols, rows, spacing));
+        if view_state.row_slots_for != slots_for {
+            view_state.row_slots_for = slots_for;
+            view_state.row_slots = if spacing == CommandSpacing::Off {
+                (0..rows as i32).collect()
+            } else {
+                let info: Vec<RowInfo> = (0..rows).map(|r| row_info(&grid[Line(r as i32 - display_offset as i32)], cols)).collect();
+                let cursor = (grid.cursor.point.line.0 + display_offset as i32).clamp(0, rows as i32 - 1) as usize;
+                let last = info.iter().rposition(|r| !r.blank).unwrap_or(0).max(cursor);
+                row_slots(&info, last, history_size - display_offset, spacing)
+            };
+        }
+        let row_slots = &view_state.row_slots;
+
         let pos_to_cell = |pos: Pos2| -> (usize, usize, Side) {
             let rel_x = (pos.x - inner.min.x).max(0.0);
             let rel_y = (pos.y - inner.min.y).max(0.0);
             let col = ((rel_x / cell_w).floor() as usize).min(cols.saturating_sub(1));
-            let row = ((rel_y / cell_h).floor() as usize).min(rows.saturating_sub(1));
+            let slot = (rel_y / cell_h).floor() as i32;
+            // A blank line belongs to the row above it.
+            let row = row_slots.partition_point(|s| *s <= slot).saturating_sub(1).min(rows.saturating_sub(1));
             let side = if (rel_x - col as f32 * cell_w) > cell_w * 0.5 {
                 Side::Right
             } else {
@@ -967,7 +1042,11 @@ pub fn render_terminal_pane(
             }
         }
 
-        let y = inner.min.y + vis_row as f32 * cell_h;
+        let slot = view_state.row_slots[vis_row];
+        if slot < 0 || slot >= rows as i32 {
+            continue;
+        }
+        let y = inner.min.y + slot as f32 * cell_h;
         let mut col_idx = 0;
         while col_idx < slice.len() {
             if let Some(bg_c) = slice[col_idx].bg {
@@ -1065,7 +1144,7 @@ pub fn render_terminal_pane(
     if show_cursor && cur_row >= 0 && (cur_row as usize) < rows {
         let cur_col = cursor_point.column.0.min(cols.saturating_sub(1));
         let cx = inner.min.x + cur_col as f32 * cell_w;
-        let cy = inner.min.y + cur_row as f32 * cell_h;
+        let cy = inner.min.y + view_state.row_slots[cur_row as usize] as f32 * cell_h;
         let now = Instant::now();
         let target = Pos2::new(cx, cy);
         let typing = view_state.typed_at.is_some_and(|t| now.duration_since(t) < Duration::from_millis(500));
@@ -1198,7 +1277,7 @@ pub fn render_terminal_pane(
         let x1 = inner.min.x + *col_start as f32 * cell_w;
         let x2 = (inner.min.x + *col_end as f32 * cell_w).min(inner.max.x);
         if x2 > x1 {
-            let y = (inner.min.y + (*vis_row as f32 + 1.0) * cell_h - 1.5)
+            let y = (inner.min.y + (view_state.row_slots[*vis_row] as f32 + 1.0) * cell_h - 1.5)
                 .min(inner.max.y - 1.0)
                 .max(inner.min.y);
             painter.line_segment(
@@ -2809,6 +2888,7 @@ mod tests {
                         allow_keyboard_capture: allow_kbd,
                         cursor_style: ams_core::CursorStyle::Bar,
                         cursor_smooth: false,
+                        command_spacing: CommandSpacing::Off,
                         recording: false,
                         reconnecting: false,
                         auto_reconnect_in_secs: None,
@@ -2829,6 +2909,24 @@ mod tests {
 
     /// Dev benchmark: cost of one terminal frame in the cases that matter.
     /// `cargo test --release -p ams-app frame_cost -- --ignored --nocapture`
+    #[test]
+    fn blank_lines_go_around_commands_without_hiding_any_row() {
+        use CommandSpacing::{AroundCommands, BetweenCommands};
+        let rows = |text: &str| -> Vec<RowInfo> {
+            text.chars().map(|c| RowInfo { prompt: "pw".contains(c), blank: c == '.', wraps: c == 'w', continuation: c == '>' }).collect()
+        };
+        // p: prompt, w: prompt that wraps, o: output, >: continuation, .: empty.
+        assert_eq!(row_slots(&rows("poop...."), 3, 0, BetweenCommands), [0, 1, 2, 4, 5, 6, 7, 8]);
+        assert_eq!(row_slots(&rows("poop...."), 3, 0, AroundCommands), [0, 2, 3, 5, 6, 7, 8, 9]);
+        assert_eq!(row_slots(&rows("wooo...."), 3, 0, AroundCommands), [0, 1, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(row_slots(&rows("p>o....."), 2, 0, AroundCommands), [0, 1, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(row_slots(&rows("po.p...."), 3, 0, BetweenCommands), [0, 1, 2, 3, 4, 5, 6, 7]);
+        // A full screen: the last row stays at the bottom, and what goes off the top can be scrolled to.
+        assert_eq!(row_slots(&rows("popo"), 3, 9, AroundCommands), [-3, -1, 1, 3]);
+        assert_eq!(row_slots(&rows("popo"), 3, 1, AroundCommands), [-1, 0, 1, 3]);
+        assert_eq!(row_slots(&rows("popo"), 3, 0, AroundCommands), [0, 1, 2, 3]);
+    }
+
     #[test]
     #[ignore]
     fn frame_cost() {

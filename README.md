@@ -66,6 +66,7 @@ they have full access, read only access or none. What they run shows in a termin
 
 ### Terminal
 - **Native Windows ConPTY** with automatic shell discovery: Windows PowerShell, PowerShell 7, Command Prompt, Git Bash and every installed **WSL** distribution.
+- **Administrator terminals:** right-click a local shell (or use **+ → Open as administrator**). Windows asks for permission and the shell opens in a normal tab, marked *Admin*. Agents can't see or use these tabs.
 - **Files for local terminals too:** PowerShell, Command Prompt and Git Bash tabs browse the Windows drives in the Files panel (`/C:/Users/me`, with `/` listing the drives), and WSL tabs browse their distro. The panel follows the folder shown in the prompt.
 - **Panels stay where you put them:** hiding Sessions, Files or the editor and showing them again puts them back in the same place and size, per tab, whatever else you toggled or moved meanwhile.
 - **Edit what you're typing with the mouse:** select part of the command line you're typing and press Backspace or Delete to erase it, or Ctrl+X to cut it. Full-screen programs such as vim get the keys as usual.
@@ -82,6 +83,7 @@ they have full access, read only access or none. What they run shows in a termin
   - move a pane to its own tab;
   - join tabs and tear them out;
   - layouts are kept between restarts.
+- **Space around commands**, so that each one is easy to find: a blank line before each prompt and between a command and its output. It is only drawn, never sent or copied; change it in **Settings → Terminal**.
 - **Scrollback search** (`Ctrl+F`), clickable paths (Ctrl+click), session recording to a file, and a notice when a long command finishes in the background.
 - **Settings → Terminal → Highlight terminal output** is on by default. Commands such as `cat main.py`, `head config.yaml`, `tail -f server.log` and `Get-Content script.ps1` use the editor's language detection and syntax preferences. The terminal also recognizes structured text and logs without a filename. Existing ANSI colors, copied text, full-screen programs and recordings are unaffected.
 

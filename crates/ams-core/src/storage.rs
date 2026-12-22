@@ -707,6 +707,19 @@ pub enum CursorStyle {
     Underline,
 }
 
+/// Blank space the terminal shows around commands. It is only drawn: nothing is sent to the
+/// shell, and copied text doesn't have it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandSpacing {
+    Off,
+    /// A line before each prompt.
+    BetweenCommands,
+    /// Also a line between a command and its output.
+    #[default]
+    AroundCommands,
+}
+
 /// One terminal tab remembered between runs. `cwd` is the folder it was in, as the terminal
 /// reported it; versions up to 0.6.4 ignore it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -811,6 +824,7 @@ pub struct AppSettings {
     pub cursor_style: CursorStyle,
     /// Gliding cursor with a smooth blink (VS Code style).
     pub cursor_smooth: bool,
+    pub command_spacing: CommandSpacing,
     pub sidebar_side: IslandSide,
     /// Legacy uniform opacity (kept for backward compatibility with older configs).
     pub ui_opacity: f32,
@@ -992,6 +1006,7 @@ impl Default for AppSettings {
             restore_tabs: true,
             cursor_style: CursorStyle::Bar,
             cursor_smooth: true,
+            command_spacing: CommandSpacing::default(),
             sidebar_side: IslandSide::Left,
             ui_opacity: 1.0,
             backdrop_style: BackdropStyle::default(),
@@ -1649,6 +1664,7 @@ font_size = 13.0
         assert!(parsed.highlight_output);
         assert!(parsed.collapsed_session_folders.is_empty());
         assert!(parsed.agent_disabled_tools.is_empty());
+        assert_eq!(parsed.command_spacing, CommandSpacing::AroundCommands);
 
         let mut custom = AppSettings::default();
         custom.explorer_density = ExplorerDensity::Comfortable;
