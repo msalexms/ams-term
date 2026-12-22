@@ -15,9 +15,14 @@
   <img alt="License" src="https://img.shields.io/badge/license-MIT-0b0c0e">
 </p>
 
+https://github.com/user-attachments/assets/2bbd0020-fef4-47ff-901b-a244363944fd
+
 <p align="center">
-  <img src="docs/screenshots/workspace.png" alt="ams-term workspace: four SSH terminals tiled in rows and columns, one following a live log, next to a rendered Markdown file" width="960">
+  <a href="https://github.com/msalexms/ams-term/releases/latest"><b>Download for Windows</b></a>
+  · Video in 1080p60: <a href="https://github.com/msalexms/ams-term/releases/download/v0.7.1/ams-term-promo-en-1080p60.mp4">English</a>, <a href="https://github.com/msalexms/ams-term/releases/download/v0.7.1/ams-term-promo-es-1080p60.mp4">Español</a>
 </p>
+
+<img src="docs/screenshots/workspace.png" alt="ams-term workspace: four SSH terminals tiled in rows and columns, one following a live log, next to a rendered Markdown file" width="960">
 
 ams-term is a lightweight alternative to MobaXterm. It is GPU-rendered with `egui`/`wgpu`, starts instantly and uses no CPU while idle. It includes a built-in **MCP (Model Context Protocol)** server, so agents such as **Claude Code**, **OpenCode** and **Cursor** can open sessions, run commands, read the screen and move files, while you watch and set what they are allowed to do.
 
@@ -25,10 +30,14 @@ ams-term is a lightweight alternative to MobaXterm. It is GPU-rendered with `egu
 
 ## A tour
 
+The still pictures are screenshots. The moving ones come from the video above, which redraws the app to animate it.
+
 ### Tiling workspace
 Put terminals and editors side by side, in rows and columns, as many as you need. Drag a tab
 onto another to join them, drag a pane's header to move it, maximize one tile, or type into
 every terminal at once with **broadcast**. Layouts are kept between restarts.
+
+<img src="docs/media/panes.webp" alt="Panes being split, swapped, maximized and joined by the editor and the Files panel, with the shortcut for each step" width="900">
 
 ### It remembers your commands
 Start typing a command you have used before and the rest shows in grey: **Tab** or **→** writes
@@ -54,6 +63,8 @@ Files open in the same tabs whatever they are, local or on a server. Markdown is
 you open it, and stays fast with documents of several megabytes; PDFs, images, video and audio
 have their own viewers, and anything else opens as a hex view.
 
+<img src="docs/media/files.webp" alt="Opening a Markdown file, a PDF, a picture, a video, an audio file and a binary one after another" width="900">
+
 <img src="docs/screenshots/markdown.png" alt="A README from the server rendered with a table, a note, a task list and highlighted code" width="900">
 
 <img src="docs/screenshots/pdf.png" alt="A PDF from the server open next to the terminal, with zoom and fit to width" width="900">
@@ -74,7 +85,23 @@ every call as it happens, with its request and its answer, and the jobs still ru
 they have full access, read only access or none. What they run shows in a terminal, and
 **Take control** lets you type in it too.
 
+<img src="docs/media/agents.webp" alt="With the permission guard on Read only, an agent's rm -rf command is blocked" width="900">
+
 <img src="docs/screenshots/ai-hub.png" alt="AI Hub listing recent agent calls (run_command, exec_command, sync_directory, follow_log) and a running job, beside the terminals" width="900">
+
+### Light on your PC
+With four local terminals open, ams-term takes about 90 MB: 0.55% of 16 GB of memory.
+
+<img src="docs/media/ram.webp" alt="90 MB drawn to scale on a 16 GB bar: a thin green line at the left end" width="900">
+
+| | ams-term 0.7.1 on Windows 11 |
+|---|---|
+| Memory, four local terminals open | about 90 MB |
+| CPU while idle | about 0% |
+| Time to open the window | 0.3 s or less |
+| Size of `ams-term.exe` | 28 MB |
+
+Memory is the private working set of `ams-term.exe`; the shells you open use their own.
 
 ### Light or dark
 21 themes, 6 of them light all the way: the terminal, the editor and the panels, with colours
@@ -214,6 +241,9 @@ All of them can be rebound in **Settings → Shortcuts**.
 | `Ctrl+Shift+M` | Maximize / restore the focused tile |
 | `Ctrl+Shift+N` | Move the terminal to a new tab |
 | `Ctrl+Shift+I` | Broadcast typing to all panes |
+| `F6` / `F7` | Switch between editor and terminal / show them side by side |
+| `F8` | Files panel |
+| `F9` | Open the file to the side, or back in the main editor |
 | `Ctrl+Shift+R` | Reconnect SSH session |
 | `Ctrl+B` | Show / hide the sidebar |
 | `Ctrl+Shift+B` / `S` / `U` / `A` | Sessions / Snippets / Tunnels / AI Hub panel |
