@@ -3031,7 +3031,7 @@ fn render_files_contents(
                                     let (icon, tint) = file_style(&entry.name, entry.is_dir, theme);
                                     let icon_left = if in_select_mode { 28.0 } else { 8.0 };
                                     let icon_rect = Rect::from_min_size(Pos2::new(rect.left() + icon_left, rect.center().y - 7.5), Vec2::splat(15.0));
-                                    atlas.paint_tinted(ui.painter(), icon, icon_rect, tint);
+                                    atlas.paint_file(ui.painter(), icon, &entry.name, icon_rect, tint);
                                     // Selection check box: shown only when selection mode is explicitly active.
                                     let cb_clicked = if in_select_mode && entry.name != ".." {
                                         let cb_rect = Rect::from_center_size(Pos2::new(rect.left() + 15.0, rect.center().y), Vec2::splat(16.0));

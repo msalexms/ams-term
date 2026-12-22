@@ -2683,9 +2683,10 @@ pub fn render_editor(
                                             } else if resp.hovered() {
                                                 p.rect_filled(r, CornerRadius::same(8), alpha(theme.fg_primary, 0.05));
                                             }
-                                            atlas.paint_colored(
+                                            atlas.paint_file(
                                                 p,
-                                                PixelIcon::FileCode,
+                                                PixelIconAtlas::file_icon_for_name(&d.name, false),
+                                                &d.name,
                                                 Rect::from_center_size(Pos2::new(r.left() + 16.0, r.center().y), Vec2::splat(14.0)),
                                                 if d.session_id.is_empty() {
                                                     if is_active { theme.fg_primary } else { theme.fg_muted }
@@ -5133,7 +5134,7 @@ fn open_files_list(
                 );
             }
             let icon = PixelIconAtlas::file_icon_for_name(&doc.name, false);
-            atlas.paint(p, icon, Rect::from_min_size(Pos2::new(rect.left() + 14.0, rect.center().y - 7.0), Vec2::splat(14.0)), Color32::WHITE);
+            atlas.paint_file(p, icon, &doc.name, Rect::from_min_size(Pos2::new(rect.left() + 14.0, rect.center().y - 7.0), Vec2::splat(14.0)), Color32::WHITE);
             let text_x = rect.left() + 38.0;
             let text_w = (close_rect.left() - 8.0 - text_x).max(20.0);
             let name_col = if is_cur { theme.fg_primary } else { alpha(theme.fg_primary, 0.86) };

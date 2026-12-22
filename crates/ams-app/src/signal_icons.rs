@@ -7,7 +7,7 @@
 
 use egui::{Color32, CornerRadius, Painter, Pos2, Rect, Shape, Stroke, StrokeKind};
 
-use crate::pixel_icons::PixelIcon;
+use crate::pixel_icons::{PixelIcon, PixelIconAtlas};
 
 struct Pen<'a> {
     painter: &'a Painter,
@@ -465,6 +465,267 @@ pub fn draw_signal_icon(painter: &Painter, icon: PixelIcon, rect: Rect, tint: Co
         PixelIcon::Close => {
             pen.line(&[(6.0, 6.0), (18.0, 18.0)]);
             pen.line(&[(18.0, 6.0), (6.0, 18.0)]);
+        }
+    }
+}
+
+/// What a file is, as far as its icon goes. Each kind has its own silhouette: they are drawn at
+/// about 15 px, where marks inside a common sheet of paper all look the same.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FileGlyph {
+    Text,
+    Markdown,
+    Log,
+    Code,
+    Shell,
+    Data,
+    Config,
+    Database,
+    Table,
+    Document,
+    Image,
+    Video,
+    Audio,
+    Archive,
+    Binary,
+    Key,
+    Git,
+    Docker,
+}
+
+impl FileGlyph {
+    #[cfg(test)]
+    pub const ALL: [FileGlyph; 18] = [
+        Self::Text, Self::Markdown, Self::Log, Self::Code, Self::Shell, Self::Data, Self::Config, Self::Database, Self::Table,
+        Self::Document, Self::Image, Self::Video, Self::Audio, Self::Archive, Self::Binary, Self::Key, Self::Git, Self::Docker,
+    ];
+
+    pub fn of(name: &str) -> Self {
+        let lower = name.trim().to_ascii_lowercase();
+        let base = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+        match base {
+            "dockerfile" | "containerfile" | ".dockerignore" => return Self::Docker,
+            "makefile" | "justfile" | "rakefile" | "gemfile" | "vagrantfile" | "procfile" | "cmakelists.txt" => return Self::Code,
+            "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa" | "authorized_keys" | "known_hosts" => return Self::Key,
+            "cargo.lock" | ".editorconfig" => return Self::Config,
+            _ => {}
+        }
+        if base.starts_with(".git") {
+            return Self::Git;
+        }
+        if base.starts_with("dockerfile.") || (base.starts_with("docker-compose") || base.starts_with("compose.")) && base.contains(".y") {
+            return Self::Docker;
+        }
+        // `.env`, `.env.local`…
+        if base == ".env" || base.starts_with(".env.") {
+            return Self::Config;
+        }
+        // `.bashrc` and the like have no extension: the name says what they are.
+        if base.starts_with('.') && base.ends_with("rc") || base == ".profile" || base == ".bash_profile" {
+            return Self::Shell;
+        }
+        let ext = base.rsplit_once('.').filter(|(stem, _)| !stem.is_empty()).map_or("", |(_, e)| e);
+        match ext {
+            "md" | "markdown" | "mdx" => Self::Markdown,
+            "log" | "out" | "err" | "trace" | "history" => Self::Log,
+            "sh" | "bash" | "zsh" | "fish" | "ps1" | "psm1" | "psd1" | "bat" | "cmd" => Self::Shell,
+            "json" | "jsonc" | "json5" | "jsonl" | "xml" => Self::Data,
+            "yaml" | "yml" | "toml" | "ini" | "cfg" | "conf" | "env" | "properties" | "service" => Self::Config,
+            "sql" | "db" | "sqlite" | "sqlite3" | "mdb" => Self::Database,
+            "csv" | "tsv" | "xls" | "xlsx" | "ods" => Self::Table,
+            "pdf" | "doc" | "docx" | "odt" | "rtf" | "ppt" | "pptx" | "epub" => Self::Document,
+            "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "bmp" | "ico" | "tif" | "tiff" => Self::Image,
+            "mp4" | "m4v" | "mkv" | "avi" | "mov" | "webm" | "wmv" | "mpg" | "mpeg" => Self::Video,
+            "mp3" | "wav" | "flac" | "ogg" | "opus" | "m4a" | "aac" | "wma" => Self::Audio,
+            "pem" | "key" | "crt" | "cer" | "pub" | "pfx" | "p12" | "ppk" | "gpg" | "asc" => Self::Key,
+            _ => match PixelIconAtlas::file_icon_for_name(base, false) {
+                PixelIcon::FileCode => Self::Code,
+                PixelIcon::FileArchive => Self::Archive,
+                PixelIcon::FileBinary => Self::Binary,
+                // Rotated logs (`app.log.1`) and shell histories.
+                _ if base.contains(".log") || base.contains("history") => Self::Log,
+                _ => Self::Text,
+            },
+        }
+    }
+}
+
+/// Draws the icon of a file kind, for the vector icon packs.
+pub fn draw_file_glyph(painter: &Painter, kind: FileGlyph, rect: Rect, tint: Color32) {
+    let s = rect.width().min(rect.height()).max(4.0);
+    let pen = Pen {
+        painter,
+        ox: rect.center().x - s * 0.5,
+        oy: rect.center().y - s * 0.5,
+        k: s / 24.0,
+        stroke: Stroke::new((s * 0.092).clamp(1.25, 2.3), tint),
+        col: tint,
+    };
+    // A soft body behind the outline, so that solid things read as such at a glance.
+    let body = |x0: f32, y0: f32, x1: f32, y1: f32| {
+        let r = CornerRadius::same((2.5 * pen.k).round() as u8);
+        painter.rect_filled(Rect::from_min_max(pen.p(x0, y0), pen.p(x1, y1)), r, tint.gamma_multiply(0.22));
+    };
+    let block = |x0: f32, y0: f32, x1: f32, y1: f32| {
+        painter.rect_filled(Rect::from_min_max(pen.p(x0, y0), pen.p(x1, y1)), CornerRadius::ZERO, tint);
+    };
+    let solid = |pts: &[(f32, f32)]| {
+        painter.add(Shape::convex_polygon(pts.iter().map(|&(x, y)| pen.p(x, y)).collect(), tint, Stroke::NONE));
+    };
+    // Horizontal strokes on whole pixels: small text-like icons blur otherwise.
+    let bar = |x0: f32, x1: f32, y: f32| {
+        let ppp = painter.pixels_per_point();
+        let snap = |v: f32| (v * ppp).round() / ppp;
+        let h = (pen.stroke.width * ppp).round().max(1.0) / ppp;
+        let (a, b) = (pen.p(x0, y), pen.p(x1, y));
+        let top = snap(a.y - h * 0.5);
+        painter.rect_filled(Rect::from_min_max(Pos2::new(snap(a.x), top), Pos2::new(snap(b.x), top + h)), CornerRadius::ZERO, tint);
+    };
+    match kind {
+        FileGlyph::Text => {
+            for (y, x) in [(5.0, 20.0), (9.7, 16.0), (14.3, 20.0), (19.0, 12.0)] {
+                bar(3.5, x, y);
+            }
+        }
+        FileGlyph::Markdown => {
+            pen.line(&[(2.5, 18.0), (2.5, 6.5), (7.5, 12.5), (12.5, 6.5), (12.5, 18.0)]);
+            pen.line(&[(18.7, 6.5), (18.7, 17.5)]);
+            pen.arrow_head((18.7, 18.0), 0.0, 1.0);
+        }
+        FileGlyph::Log => {
+            for (y, x) in [(5.5, 20.5), (12.0, 17.0), (18.5, 20.5)] {
+                pen.node(4.5, y, 1.9);
+                bar(9.5, x, y);
+            }
+        }
+        FileGlyph::Code => {
+            pen.line(&[(7.5, 6.0), (2.5, 12.0), (7.5, 18.0)]);
+            pen.line(&[(16.5, 6.0), (21.5, 12.0), (16.5, 18.0)]);
+            pen.line(&[(13.7, 4.5), (10.3, 19.5)]);
+        }
+        FileGlyph::Shell => {
+            body(2.5, 4.0, 21.5, 20.0);
+            pen.rrect(2.5, 4.0, 21.5, 20.0, 2.5);
+            pen.line(&[(7.0, 8.5), (10.8, 12.0), (7.0, 15.5)]);
+            pen.line(&[(13.5, 15.5), (17.0, 15.5)]);
+        }
+        FileGlyph::Data => {
+            pen.line(&[(9.0, 3.5), (6.5, 4.5), (6.2, 9.5), (3.0, 12.0), (6.2, 14.5), (6.5, 19.5), (9.0, 20.5)]);
+            pen.line(&[(15.0, 3.5), (17.5, 4.5), (17.8, 9.5), (21.0, 12.0), (17.8, 14.5), (17.5, 19.5), (15.0, 20.5)]);
+            pen.node(12.0, 12.0, 1.7);
+        }
+        FileGlyph::Config => {
+            for (y, x) in [(5.5, 8.5), (12.0, 15.5), (18.5, 9.5)] {
+                bar(3.0, 21.0, y);
+                pen.node(x, y, 2.8);
+            }
+        }
+        FileGlyph::Database => {
+            body(4.0, 5.0, 20.0, 19.0);
+            let lid: Vec<Pos2> = (0..24).map(|i| (i as f32 * 15.0).to_radians()).map(|a| pen.p(12.0 + 8.0 * a.cos(), 6.0 + 2.8 * a.sin())).collect();
+            painter.add(Shape::closed_line(lid, pen.stroke));
+            let rim = |y: f32| -> Vec<(f32, f32)> {
+                (0..=12).map(|i| (180.0 - i as f32 * 15.0_f32).to_radians()).map(|a| (12.0 + 8.0 * a.cos(), y + 2.8 * a.sin())).collect()
+            };
+            pen.line(&rim(12.0));
+            pen.line(&rim(18.0));
+            pen.line(&[(4.0, 6.0), (4.0, 18.0)]);
+            pen.line(&[(20.0, 6.0), (20.0, 18.0)]);
+        }
+        FileGlyph::Table => {
+            body(3.0, 4.0, 21.0, 9.5);
+            pen.rrect(3.0, 4.0, 21.0, 20.0, 2.0);
+            pen.line(&[(3.0, 9.5), (21.0, 9.5)]);
+            pen.line(&[(3.0, 14.8), (21.0, 14.8)]);
+            pen.line(&[(10.0, 9.5), (10.0, 20.0)]);
+        }
+        FileGlyph::Document => {
+            pen.line(&[(13.5, 2.5), (4.5, 2.5), (4.5, 21.5), (19.5, 21.5), (19.5, 8.5), (13.5, 2.5)]);
+            solid(&[(13.5, 2.5), (19.5, 8.5), (13.5, 8.5)]);
+            pen.line(&[(8.5, 13.0), (15.5, 13.0)]);
+            pen.line(&[(8.5, 17.2), (13.0, 17.2)]);
+        }
+        FileGlyph::Image => {
+            pen.rrect(2.5, 4.0, 21.5, 20.0, 2.5);
+            pen.node(8.0, 9.2, 1.9);
+            solid(&[(4.5, 18.5), (9.5, 13.0), (12.5, 18.5)]);
+            solid(&[(8.5, 18.5), (15.0, 9.5), (20.0, 18.5)]);
+        }
+        FileGlyph::Video => {
+            body(2.5, 4.0, 21.5, 20.0);
+            pen.rrect(2.5, 4.0, 21.5, 20.0, 2.5);
+            solid(&[(9.3, 7.8), (16.5, 12.0), (9.3, 16.2)]);
+        }
+        FileGlyph::Audio => {
+            pen.line(&[(8.5, 17.5), (8.5, 5.5), (19.0, 3.5), (19.0, 15.5)]);
+            pen.node(6.0, 17.8, 3.1);
+            pen.node(16.5, 15.8, 3.1);
+        }
+        FileGlyph::Archive => {
+            body(4.0, 9.0, 20.0, 20.5);
+            pen.rrect(2.5, 3.5, 21.5, 9.0, 1.2);
+            pen.line(&[(4.2, 9.0), (4.2, 20.5), (19.8, 20.5), (19.8, 9.0)]);
+            pen.line(&[(9.5, 13.5), (14.5, 13.5)]);
+        }
+        FileGlyph::Binary => {
+            body(6.0, 6.0, 18.0, 18.0);
+            pen.rrect(6.0, 6.0, 18.0, 18.0, 1.5);
+            for v in [9.5, 14.5] {
+                pen.line(&[(v, 2.5), (v, 6.0)]);
+                pen.line(&[(v, 18.0), (v, 21.5)]);
+                pen.line(&[(2.5, v), (6.0, v)]);
+                pen.line(&[(18.0, v), (21.5, v)]);
+            }
+        }
+        FileGlyph::Key => {
+            pen.ring(7.5, 16.0, 4.2);
+            pen.line(&[(10.6, 12.9), (20.0, 3.5)]);
+            pen.line(&[(16.5, 7.0), (20.0, 10.5)]);
+        }
+        FileGlyph::Git => {
+            pen.line(&[(6.5, 7.0), (6.5, 17.0)]);
+            pen.line(&[(17.5, 9.0), (17.0, 12.0), (14.5, 13.5), (6.5, 14.0)]);
+            pen.node(6.5, 4.8, 2.7);
+            pen.node(6.5, 19.2, 2.7);
+            pen.node(17.5, 6.8, 2.7);
+        }
+        FileGlyph::Docker => {
+            // Containers stacked on a ship.
+            for (x, y) in [(4.0, 8.0), (10.0, 8.0), (16.0, 8.0), (10.0, 2.6), (16.0, 2.6)] {
+                block(x, y, x + 4.0, y + 3.6);
+            }
+            pen.line(&[(2.5, 14.5), (21.5, 14.5), (18.0, 20.0), (6.5, 20.0), (2.5, 14.5)]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_kind_of_file_has_its_own_glyph() {
+        use FileGlyph::*;
+        for (name, kind) in [
+            ("main.rs", Code), ("deploy.sh", Shell), (".bashrc", Shell), ("data.json", Data), ("app.toml", Config), (".env.example", Config),
+            ("docker-compose.yml", Docker), ("Dockerfile", Docker), ("nginx.conf", Config), ("README.md", Markdown), ("LICENSE", Text), ("notes.txt", Text),
+            ("app.log", Log), ("app.log.1", Log), (".bash_history", Log), ("app.log.gz", Archive), ("a.pdf", Document), ("a.csv", Table), ("a.sql", Database),
+            ("a.PNG", Image), ("a.mkv", Video), ("a.flac", Audio), ("a.dll", Binary), ("id_ed25519", Key), ("id_rsa.pub", Key), (".gitignore", Git),
+            ("/srv/x/main.py", Code),
+        ] {
+            assert_eq!(FileGlyph::of(name), kind, "{name}");
+        }
+    }
+
+    #[test]
+    fn every_glyph_draws_inside_its_box() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::new(20.0, 20.0), egui::Vec2::splat(15.0));
+        for kind in FileGlyph::ALL {
+            let mut out = ctx.run_ui(Default::default(), |ui| draw_file_glyph(ui.painter(), kind, rect, Color32::WHITE));
+            out.textures_delta.clear();
+            let drawn = out.shapes.iter().filter(|s| s.shape.visual_bounding_rect().is_positive()).fold(Rect::NOTHING, |r, s| r.union(s.shape.visual_bounding_rect()));
+            assert!(drawn.width() > 10.0 && rect.expand(1.0).contains_rect(drawn), "{kind:?}: {drawn:?}");
         }
     }
 }

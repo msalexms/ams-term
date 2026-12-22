@@ -14,7 +14,7 @@ use egui::{
     Shape, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
 };
 
-use crate::signal_icons::draw_signal_icon;
+use crate::signal_icons::{FileGlyph, draw_file_glyph, draw_signal_icon};
 
 const ICON_COUNT: usize = 44;
 const SIZE_32: usize = 32;
@@ -426,6 +426,19 @@ impl PixelIconAtlas {
         }
     }
 
+    /// Paints the icon of the file `name`, whose category is `icon`. Vector packs draw a glyph
+    /// for each kind of file; pixel-art packs have only the categories.
+    pub fn paint_file(&self, painter: &egui::Painter, icon: PixelIcon, name: &str, rect: Rect, tint: Color32) {
+        let folder = matches!(icon, PixelIcon::FolderClosed | PixelIcon::FileParent);
+        if folder || !is_vector_pack(self.active_pack) {
+            self.paint_tinted(painter, icon, rect, tint);
+            return;
+        }
+        let tint = if tint == Color32::WHITE { self.vector_tint } else { tint };
+        let tint = if self.active_pack == IconPack::AppleCupertino { cupertino_tint(icon, tint) } else { tint };
+        draw_file_glyph(painter, FileGlyph::of(name), rect, tint);
+    }
+
     /// Paints an icon in an explicit semantic color when the active pack supports
     /// tinting (Cupertino SF). Legacy pixel-art packs keep their original palette.
     pub fn paint_colored(&self, painter: &egui::Painter, icon: PixelIcon, rect: Rect, color: Color32) {
@@ -808,8 +821,9 @@ fn cupertino_star_points(cx: f32, cy: f32, outer: f32, inner: f32) -> Vec<(f32, 
         .collect()
 }
 
-fn draw_cupertino_icon(painter: &egui::Painter, icon: PixelIcon, rect: Rect, tint: Color32) {
-    let tint = match icon {
+/// Some Cupertino icons have a colour of their own.
+fn cupertino_tint(icon: PixelIcon, tint: Color32) -> Color32 {
+    match icon {
         PixelIcon::FolderClosed
         | PixelIcon::FolderOpen
         | PixelIcon::FileParent
@@ -819,7 +833,11 @@ fn draw_cupertino_icon(painter: &egui::Painter, icon: PixelIcon, rect: Rect, tin
         PixelIcon::FileArchive => Color32::from_rgb(0xF5, 0xA6, 0x23),
         PixelIcon::FileBinary => Color32::from_rgb(0xC7, 0x92, 0xEA),
         _ => tint,
-    };
+    }
+}
+
+fn draw_cupertino_icon(painter: &egui::Painter, icon: PixelIcon, rect: Rect, tint: Color32) {
+    let tint = cupertino_tint(icon, tint);
     let s = rect.width().min(rect.height()).max(4.0);
     let ox = rect.center().x - s * 0.5;
     let oy = rect.center().y - s * 0.5;
