@@ -30,6 +30,13 @@ Put terminals and editors side by side, in rows and columns, as many as you need
 onto another to join them, drag a pane's header to move it, maximize one tile, or type into
 every terminal at once with **broadcast**. Layouts are kept between restarts.
 
+### It remembers your commands
+Start typing a command you have used before and the rest shows in grey: **Tab** or **→** writes
+it. Commands from the same server come first. It works in local shells and over SSH with nothing
+to install on the server.
+
+<img src="docs/screenshots/suggestions.png" alt="Typing git l in an SSH terminal, with the rest of a git log command used before suggested in grey" width="900">
+
 ### SSH with a file browser that follows you
 Every SSH session comes with a remote **Files** panel that runs over the same connection and
 follows the terminal's current folder. Multi-select, drag and drop, upload and download whole
@@ -69,6 +76,18 @@ they have full access, read only access or none. What they run shows in a termin
 
 <img src="docs/screenshots/ai-hub.png" alt="AI Hub listing recent agent calls (run_command, exec_command, sync_directory, follow_log) and a running job, beside the terminals" width="900">
 
+### Light or dark
+21 themes, 6 of them light all the way: the terminal, the editor and the panels, with colours
+chosen to read well on a pale background.
+
+<img src="docs/screenshots/light.png" alt="The Signal Paper light theme: a light terminal next to a rendered Markdown file" width="900">
+
+### Find your way around
+A short tour shows what the app can do the first time you open it, and lets you try the shortcuts
+as they come up. See it again whenever you like in **Settings → About**.
+
+<img src="docs/screenshots/tour.png" alt="The guided tour explaining saved servers, with an animated example and a shortcut to try" width="900">
+
 ---
 
 ## Features
@@ -78,6 +97,10 @@ they have full access, read only access or none. What they run shows in a termin
 - **Administrator terminals:** right-click a local shell (or use **+ → Open as administrator**). Windows asks for permission and the shell opens in a normal tab, marked *Admin*. Agents can't see or use these tabs.
 - **Files for local terminals too:** PowerShell, Command Prompt and Git Bash tabs browse the Windows drives in the Files panel (`/C:/Users/me`, with `/` listing the drives), and WSL tabs browse their distro. The panel follows the folder shown in the prompt.
 - **Panels stay where you put them:** hiding Sessions, Files or the editor and showing them again puts them back in the same place and size, per tab, whatever else you toggled or moved meanwhile.
+- **Command suggestions:** what you typed before comes back in grey as you type, for that server first and then for the same kind of shell. **Tab** or **→** takes it, and when there is nothing to suggest Tab works as usual.
+  - The last 5,000 commands are kept in a file on your PC; nothing is written to or read from the servers.
+  - Passwords are never seen, because they aren't shown on the screen. Commands that look like they carry a secret, and those that start with a space, aren't kept.
+  - Turn it off, keep Tab for the shell or delete what is remembered in **Settings → Terminal**.
 - **Edit what you're typing with the mouse:** select part of the command line you're typing and press Backspace or Delete to erase it, or Ctrl+X to cut it. Full-screen programs such as vim get the keys as usual.
 - **Pick up where you left off:** closing with tabs open reopens them next time, each terminal in the folder it was in (SSH terminals go back to theirs once connected), with the files that were open in the editor and the one in front. With nothing open, the app starts on the home screen.
 - Built on `alacritty_terminal`, rendered on the GPU:
@@ -98,6 +121,7 @@ they have full access, read only access or none. What they run shows in a termin
 
 ### SSH & SFTP
 - Pure-Rust async SSH (`russh`) supporting password, keyboard-interactive, key-file and agent authentication.
+- **A short session dialog:** only what a session needs is in view. Paste `user@host:port` and the fields fill in.
 - Trust-on-first-use host key verification, passwords stored in the **Windows Credential Manager**, and a one-click `~/.ssh/config` import.
 - **MobaXterm import:** choose **Settings → Sessions → Import sessions from file** and select a `.mxtsessions` export or `MobaXterm.ini`. SSH bookmarks bring over names, folders, hosts, ports and usernames. Duplicates are skipped. Supply missing usernames, passwords and private keys separately. Commands and forwarding options are not imported from MobaXterm.
 - Failed SSH connections stay in their tab with a description of the problem. Press **R** to retry. For a saved host, choose **Edit session → Save & Connect** to correct the profile and retry in place.
@@ -148,11 +172,12 @@ they have full access, read only access or none. What they run shows in a termin
 - **Settings > AI agents** has the permission guard (`Full`, `Read only`, `Paused`), an optional Bearer token, copy-ready client configs and the list of tools.
 
 ### Look & feel
-- **21 themes** and **8 icon styles**.
+- **21 themes**, 15 dark and 6 light, and **8 icon styles**.
 - A frameless window whose tab bar is the title bar.
 - Ambient backdrops, including your own: pick the colours and where they glow, and optionally let them drift slowly.
-- A dock you can place floating, in the tab bar, on a left rail, or hide.
+- A dock you can place floating, in the tab bar, on a left rail, or hide. Its size and the top bar's go from 80% to 160%, each on its own.
 - Every shortcut can be rebound, and settings are searchable.
+- A guided tour on the first start, and in **Settings → About** afterwards.
 
 ---
 
@@ -192,6 +217,7 @@ All of them can be rebound in **Settings → Shortcuts**.
 | `Ctrl+Shift+R` | Reconnect SSH session |
 | `Ctrl+B` | Show / hide the sidebar |
 | `Ctrl+Shift+B` / `S` / `U` / `A` | Sessions / Snippets / Tunnels / AI Hub panel |
+| `Tab` or `→` | Take the suggested command (fixed) |
 | `Ctrl+F` | Find in terminal |
 | `Ctrl+O` | Open a local file in the editor |
 | `Ctrl+Shift+V` | Markdown: switch between the rendered view and the text (fixed) |

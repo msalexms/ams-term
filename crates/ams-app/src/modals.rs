@@ -61,6 +61,8 @@ const SETTINGS_INDEX: &[(&str, &str, SettingsTab)] = &[
     ("Dim panels without focus", "Layout", SettingsTab::Appearance),
     ("Dimming strength", "Layout", SettingsTab::Appearance),
     ("Dock position", "Layout", SettingsTab::Appearance),
+    ("Dock size", "Layout", SettingsTab::Appearance),
+    ("Top bar size", "Layout", SettingsTab::Appearance),
     ("Row density", "Files explorer", SettingsTab::Appearance),
     ("Explorer font size", "Files explorer", SettingsTab::Appearance),
     ("Monospace filenames", "Files explorer", SettingsTab::Appearance),
@@ -70,6 +72,9 @@ const SETTINGS_INDEX: &[(&str, &str, SettingsTab)] = &[
     ("Frost tint", "Backdrop & frosted glass", SettingsTab::Appearance),
     ("Cursor shape", "Cursor", SettingsTab::Terminal),
     ("Smooth cursor", "Cursor", SettingsTab::Terminal),
+    ("Suggest commands as you type", "Suggestions", SettingsTab::Terminal),
+    ("Tab takes the suggestion", "Suggestions", SettingsTab::Terminal),
+    ("Remembered commands", "Suggestions", SettingsTab::Terminal),
     ("Space around commands", "Text & scrollback", SettingsTab::Terminal),
     ("Font size", "Text & scrollback", SettingsTab::Terminal),
     ("Scrollback", "Text & scrollback", SettingsTab::Terminal),
@@ -97,7 +102,7 @@ const SETTINGS_INDEX: &[(&str, &str, SettingsTab)] = &[
     ("Import sessions from file", "Backup & import", SettingsTab::Sessions),
     ("Import from ~/.ssh/config", "Backup & import", SettingsTab::Sessions),
     ("Check for updates on startup", "AMS Term", SettingsTab::About),
-    ("Welcome guide", "Help & local data", SettingsTab::About),
+    ("Guided tour", "Help & local data", SettingsTab::About),
     ("What's new", "Help & local data", SettingsTab::About),
     ("Backups folder", "Help & local data", SettingsTab::About),
     ("Settings folder", "Help & local data", SettingsTab::About),
@@ -109,6 +114,7 @@ const SETTINGS_INDEX: &[(&str, &str, SettingsTab)] = &[
     ("Files explorer", "Files explorer", SettingsTab::Appearance),
     ("Backdrop & frosted glass", "Backdrop & frosted glass", SettingsTab::Appearance),
     ("Cursor", "Cursor", SettingsTab::Terminal),
+    ("Suggestions", "Suggestions", SettingsTab::Terminal),
     ("Text & scrollback", "Text & scrollback", SettingsTab::Terminal),
     ("Mouse & clipboard", "Mouse & clipboard", SettingsTab::Terminal),
     ("Startup & background", "Startup & background", SettingsTab::Terminal),
@@ -135,6 +141,9 @@ const SETTINGS_ALIASES: &[(&str, &str)] = &[
     ("gap", "Space between islands"),
     ("dock", "Dock position"),
     ("toolbar", "Dock position"),
+    ("rail", "Dock size"),
+    ("icons", "Dock size"),
+    ("tab bar", "Top bar size"),
     ("background", "Ambient backdrop"),
     ("wallpaper", "Ambient backdrop"),
     ("blur", "Frosted glass"),
@@ -151,6 +160,8 @@ const SETTINGS_ALIASES: &[(&str, &str)] = &[
     ("paste", "Right-click pastes clipboard"),
     ("copy", "Copy on selection"),
     ("history", "Scrollback"),
+    ("autocomplete", "Suggest commands as you type"),
+    ("history of commands", "Remembered commands"),
     ("syntax", "Highlight terminal output"),
     ("json", "Highlight terminal output"),
     ("logs", "Highlight terminal output"),
@@ -309,6 +320,7 @@ pub(crate) fn styled_input_sized(
                     .text_color(theme.fg_primary)
                     .hint_text(hint)
                     .password(password)
+                    .align(egui::Align2::LEFT_CENTER)
                     .desired_width(inner_w),
             )
         })
@@ -2219,6 +2231,30 @@ fn settings_section_body(
                     let m = MODES[i];
                     manager.update_settings(|s| s.dock_mode = m);
                 }
+                card_divider(ui, theme);
+                let percent = |v: f32| format!("{:.0} %", v * 100.0);
+                let step = |v: f32, d: i32| (((v * 10.0).round() + d as f32) / 10.0).clamp(0.8, 1.6);
+                let d = settings_stepper_row(
+                    ui,
+                    "Dock size",
+                    Some("How big the panel buttons are, on the left rail, in the tab bar or floating (80–160 %)."),
+                    &percent(settings.dock_scale),
+                    theme,
+                );
+                if d != 0 {
+                    manager.update_settings(|s| s.dock_scale = step(s.dock_scale, d));
+                }
+                card_divider(ui, theme);
+                let d = settings_stepper_row(
+                    ui,
+                    "Top bar size",
+                    Some("Tabs, search box and window buttons (80–160 %)."),
+                    &percent(settings.top_bar_scale),
+                    theme,
+                );
+                if d != 0 {
+                    manager.update_settings(|s| s.top_bar_scale = step(s.top_bar_scale, d));
+                }
             });
 
             settings_card(ui, Some("Theme"), theme, |ui| {
@@ -2455,6 +2491,38 @@ fn settings_section_body(
                     theme,
                 ) {
                     manager.update_settings(|s| s.highlight_output = v);
+                }
+            });
+
+            settings_card(ui, Some("Suggestions"), theme, |ui| {
+                if let Some(v) = settings_toggle_row(
+                    ui,
+                    "Suggest commands as you type",
+                    Some("The rest of a command you typed before shows in grey. Press → to take it."),
+                    settings.suggest_commands,
+                    theme,
+                ) {
+                    manager.update_settings(|s| s.suggest_commands = v);
+                }
+                card_divider(ui, theme);
+                if let Some(v) = settings_toggle_row(
+                    ui,
+                    "Tab takes the suggestion",
+                    Some("Without a suggestion in view, Tab is the shell's as always. Turn it off to always leave it to the shell."),
+                    settings.suggest_with_tab,
+                    theme,
+                ) {
+                    manager.update_settings(|s| s.suggest_with_tab = v);
+                }
+                card_divider(ui, theme);
+                if settings_action_row(
+                    ui,
+                    "Remembered commands",
+                    Some("Kept in a file on this PC, without those that may hold a password or a key, or that start with a space."),
+                    "Delete all",
+                    theme,
+                ) {
+                    actions.push(AppAction::ClearCommandHistory);
                 }
             });
 
@@ -2910,12 +2978,12 @@ fn settings_section_body(
             settings_card(ui, Some("Help & local data"), theme, |ui| {
                 if settings_action_row(
                     ui,
-                    "Welcome guide",
-                    Some("Revisit the interactive feature tour anytime."),
-                    "Show guide",
+                    "Guided tour",
+                    Some("A minute through what the app can do, with shortcuts to try."),
+                    "Start tour",
                     theme,
                 ) {
-                    actions.push(AppAction::OpenGuide(crate::welcome::GuideKind::Welcome));
+                    actions.push(AppAction::OpenGuide(crate::welcome::GuideKind::Tour));
                 }
                 card_divider(ui, theme);
                 if settings_action_row(
@@ -4907,6 +4975,7 @@ fn workspace_preview(ui: &mut Ui, settings: &ams_core::AppSettings, theme: &AppT
     let r = |v: f32| CornerRadius::same((v * s * 1.4).round().clamp(2.0, 255.0) as u8);
 
     // Backdrop
+    let custom = crate::backdrop::for_theme(&settings.custom_backdrop, theme);
     let (top, bottom) = match settings.backdrop_style {
         BackdropStyle::Solid => (theme.bg_rail, theme.bg_rail),
         BackdropStyle::Midnight => (Color32::from_rgb(18, 24, 44), Color32::from_rgb(8, 10, 20)),
@@ -4914,9 +4983,15 @@ fn workspace_preview(ui: &mut Ui, settings: &ams_core::AppSettings, theme: &AppT
         BackdropStyle::Aurora => (Color32::from_rgb(20, 72, 78), Color32::from_rgb(14, 26, 48)),
         BackdropStyle::Ember => (Color32::from_rgb(92, 40, 26), Color32::from_rgb(30, 14, 18)),
         BackdropStyle::Custom => {
-            let [r, g, b] = settings.custom_backdrop.base;
+            let [r, g, b] = custom.base;
             (Color32::from_rgb(r, g, b), Color32::from_rgb(r, g, b))
         }
+    };
+    // Light themes keep only a breath of the built-in colours.
+    let (top, bottom) = if theme.is_dark_ui || settings.backdrop_style == BackdropStyle::Custom {
+        (top, bottom)
+    } else {
+        (theme.bg_rail.lerp_to_gamma(top, 0.12), theme.bg_rail.lerp_to_gamma(bottom, 0.12))
     };
     let tint = if settings.frosted_glass { settings.backdrop_opacity.clamp(0.2, 1.0) } else { 1.0 };
     let desk = Color32::from_rgb(70, 80, 96);
@@ -4958,7 +5033,7 @@ fn workspace_preview(ui: &mut Ui, settings: &ams_core::AppSettings, theme: &AppT
         p.add(egui::Shape::mesh(mesh));
         if settings.backdrop_style == BackdropStyle::Custom {
             let t = ui.input(|i| i.time);
-            crate::backdrop::paint_glows(&p.with_clip_rect(outer.shrink(3.0)), outer, &settings.custom_backdrop, t, tint);
+            crate::backdrop::paint_glows(&p.with_clip_rect(outer.shrink(3.0)), outer, &custom, t, tint);
             if settings.custom_backdrop.motion > 0.001 {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
             }
@@ -4967,7 +5042,7 @@ fn workspace_preview(ui: &mut Ui, settings: &ams_core::AppSettings, theme: &AppT
 
     // Tab strip
     let dock = settings.dock_mode;
-    let strip_h = if dock == DockMode::Floating { 46.0 } else { 36.0 } * s * 1.25;
+    let strip_h = if dock == DockMode::Floating { 46.0 } else { 36.0 } * settings.top_bar_scale.clamp(0.8, 1.6) * s * 1.25;
     let tab = Rect::from_min_size(outer.min + Vec2::new(34.0 * s * 1.25, strip_h * 0.2), Vec2::new(110.0 * s * 1.6, strip_h * 0.6));
     p.rect_filled(tab, r(10.0), theme.bg_surface);
     p.rect_filled(
@@ -4978,14 +5053,15 @@ fn workspace_preview(ui: &mut Ui, settings: &ams_core::AppSettings, theme: &AppT
     p.circle_filled(Pos2::new(outer.left() + 14.0 * s * 1.25, outer.top() + strip_h * 0.5), 4.0, theme.fg_muted);
 
     // Dock + status bar
+    let dock_scale = settings.dock_scale.clamp(0.8, 1.6);
     let status_h = match dock {
-        DockMode::Floating => 58.0 * s * 1.25,
+        DockMode::Floating => 58.0 * dock_scale * s * 1.25,
         DockMode::Top | DockMode::Rail => 30.0 * s * 1.25,
         DockMode::Hidden => 30.0 * s * 1.25,
     };
     let status_h = if dock == DockMode::Top || dock == DockMode::Rail { 0.0 } else { status_h };
-    let rail_w = if dock == DockMode::Rail { 46.0 * s * 1.25 } else { 0.0 };
-    let dot = |pos: Pos2| p.circle_filled(pos, 2.2, theme.fg_muted.gamma_multiply(0.9));
+    let rail_w = if dock == DockMode::Rail { 46.0 * dock_scale * s * 1.25 } else { 0.0 };
+    let dot = |pos: Pos2| p.circle_filled(pos, 2.2 * dock_scale, theme.fg_muted.gamma_multiply(0.9));
     match dock {
         DockMode::Floating => {
             let pill = Rect::from_center_size(

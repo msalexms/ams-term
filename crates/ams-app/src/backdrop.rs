@@ -40,6 +40,23 @@ pub fn frame_time(cb: &CustomBackdrop) -> std::time::Duration {
     std::time::Duration::from_secs_f32((0.0015 / window_per_sec).clamp(0.066, 0.125))
 }
 
+/// The backdrop as this theme can use it. One made for the other brightness would hide the text
+/// and icons drawn straight on it, so it takes the theme's own background and only a breath of
+/// its colours; what the user saved doesn't change.
+pub fn for_theme<'a>(cb: &'a CustomBackdrop, theme: &crate::theme::AppTheme) -> std::borrow::Cow<'a, CustomBackdrop> {
+    let [r, g, b] = cb.base.map(f32::from);
+    if (0.299 * r + 0.587 * g + 0.114 * b < 128.0) == theme.is_dark_ui {
+        return std::borrow::Cow::Borrowed(cb);
+    }
+    let mut out = cb.clone();
+    let base = [theme.bg_rail.r(), theme.bg_rail.g(), theme.bg_rail.b()];
+    out.base = base;
+    for blob in &mut out.blobs {
+        blob.color = std::array::from_fn(|i| (f32::from(blob.color[i]) * 0.22 + f32::from(base[i]) * 0.78) as u8);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// Paints the backdrop in `rect` at time `t`, `alpha` scaling everything (window tint).
 pub fn paint(painter: &Painter, rect: Rect, cb: &CustomBackdrop, t: f64, alpha: f32) {
     let [r, g, b] = cb.base;
@@ -164,6 +181,25 @@ mod tests {
         assert!(a.distance(b) > 1.0, "it should move");
         let home = Pos2::new(cb.blobs[1].x * 1000.0, cb.blobs[1].y * 500.0);
         assert!(b.distance(home) < 300.0, "but not wander off");
+    }
+
+    #[test]
+    fn a_backdrop_never_has_the_brightness_of_the_other_kind_of_theme() {
+        let lum = |c: [u8; 3]| c.iter().map(|&v| u32::from(v)).sum::<u32>() / 3;
+        let mut all: Vec<_> = CustomBackdrop::presets().into_iter().map(|(_, cb)| cb).collect();
+        all.push(CustomBackdrop { base: [240, 238, 230], ..CustomBackdrop::default() });
+        for name in ams_core::ThemeName::ALL {
+            let theme = crate::theme::AppTheme::from_name(name);
+            for cb in &all {
+                let shown = for_theme(cb, &theme);
+                assert_eq!(lum(shown.base) < 128, theme.is_dark_ui, "{name:?}");
+                if (lum(cb.base) < 128) == theme.is_dark_ui {
+                    assert_eq!(*shown, *cb, "its own kind stays as it was made");
+                } else {
+                    assert!(shown.blobs.iter().all(|b| (lum(b.color) < 128) == theme.is_dark_ui), "{name:?}");
+                }
+            }
+        }
     }
 
     #[test]

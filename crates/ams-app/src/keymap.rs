@@ -122,6 +122,11 @@ impl Combo {
         (m.ctrl || m.command) == self.ctrl && m.alt == self.alt && m.shift == self.shift
     }
 
+    /// True when it was pressed this frame; nothing else gets it then.
+    pub fn consume(&self, ctx: &egui::Context) -> bool {
+        ctx.input_mut(|i| self.modifiers_match(&i.modifiers) && i.consume_key(self.pattern(), self.key))
+    }
+
     fn pattern(&self) -> Modifiers {
         Modifiers {
             ctrl: self.ctrl,

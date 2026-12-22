@@ -960,7 +960,9 @@ pub struct AmsTermApp {
     telemetry: TelemetryState,
     command_palette: CommandPaletteState,
     settings_modal: SettingsModalState,
-    guide: Option<crate::welcome::GuideState>,
+    tour: Option<crate::tour::TourState>,
+    command_history: ams_core::CommandHistory,
+    whats_new: bool,
     search_overlay: SearchOverlayState,
     toast: Option<(String, Instant)>,
     toast_error: bool,
@@ -1123,7 +1125,9 @@ impl AmsTermApp {
             telemetry: TelemetryState::default(),
             command_palette: CommandPaletteState::default(),
             settings_modal: SettingsModalState::default(),
-            guide: None,
+            tour: None,
+            command_history: ams_core::CommandHistory::load_default(),
+            whats_new: false,
             search_overlay: SearchOverlayState::default(),
             toast: None,
             toast_error: false,
@@ -1193,13 +1197,10 @@ impl AmsTermApp {
             });
         }
         let version = env!("CARGO_PKG_VERSION");
-        let fresh = !settings.onboarded && self.manager.saved_sessions().is_empty();
-        if fresh {
-            self.guide = Some(crate::welcome::GuideState::new(crate::welcome::GuideKind::Welcome));
+        if settings.tour_seen < crate::tour::TOUR_VERSION {
+            self.tour = Some(crate::tour::TourState::new(true));
         } else if settings.last_seen_version != version {
-            self.guide = Some(crate::welcome::GuideState::new(crate::welcome::GuideKind::WhatsNew));
-        } else if !settings.onboarded {
-            self.manager.update_settings(|s| s.onboarded = true);
+            self.whats_new = true;
         }
         if settings.check_updates {
             self.check_for_updates(false);
@@ -5721,9 +5722,26 @@ impl AmsTermApp {
                         s.last_seen_version = v.clone();
                     });
                 }
+                AppAction::ClearCommandHistory => match self.command_history.clear() {
+                    Ok(()) => self.set_toast("Remembered commands deleted".to_string()),
+                    Err(e) => self.set_toast(format!("Could not delete the remembered commands: {e}")),
+                },
+                AppAction::TourDone => {
+                    // The tour leads to "What's new", so that one doesn't come up as well.
+                    let v = env!("CARGO_PKG_VERSION").to_string();
+                    self.manager.update_settings(|s| {
+                        s.onboarded = true;
+                        s.last_seen_version = v.clone();
+                        s.tour_seen = crate::tour::TOUR_VERSION;
+                    });
+                }
                 AppAction::OpenGuide(kind) => {
                     self.settings_modal.open = false;
-                    self.guide = Some(crate::welcome::GuideState::new(kind));
+                    self.sidebar.sftp.has_focus = false;
+                    match kind {
+                        crate::welcome::GuideKind::Tour => self.tour = Some(crate::tour::TourState::new(false)),
+                        crate::welcome::GuideKind::WhatsNew => self.whats_new = true,
+                    }
                 }
                 AppAction::CheckForUpdates => self.check_for_updates(true),
                 AppAction::OpenUrl(url) => ctx.open_url(egui::OpenUrl::new_tab(url)),
@@ -5867,6 +5885,8 @@ impl AmsTermApp {
         if self.settings_modal.capturing.is_some()
             || !self.host_key_queue.is_empty()
             || self.snippet_prompt.is_some()
+            || self.tour.is_some()
+            || self.whats_new
         {
             return;
         }
@@ -6296,6 +6316,7 @@ impl AmsTermApp {
                     .unwrap_or(0)
             },
             opacity: 1.0,
+            scale: bar_scale(settings.dock_scale),
             saved_pos: settings.dock_pos,
             place,
         }
@@ -6346,6 +6367,7 @@ impl AmsTermApp {
         }
 
         self.frame_count = self.frame_count.saturating_add(1);
+        crate::fonts::atlas_generation(&ctx); // Every frame, so a reset is never missed.
         let settings = self.manager.settings();
         // Island spacing glides to a new value instead of jumping.
         crate::columns::set_gap(ctx.animate_value_with_time(
@@ -6448,7 +6470,7 @@ impl AmsTermApp {
         // ====================================================================
         let has_ambient = settings.backdrop_style != ams_core::BackdropStyle::Solid;
         if settings.backdrop_style == ams_core::BackdropStyle::Custom {
-            let cb = &settings.custom_backdrop;
+            let cb = &*crate::backdrop::for_theme(&settings.custom_backdrop, &solid_theme);
             let t = ctx.input(|i| i.time);
             crate::backdrop::paint(
                 &ctx.layer_painter(egui::LayerId::background()),
@@ -6482,12 +6504,21 @@ impl AmsTermApp {
                 self.backdrop_tex = Some((settings.backdrop_style, solid_theme.is_dark_ui, tex));
             }
             if let Some((_, _, tex)) = &self.backdrop_tex {
-                let a = (backdrop_alpha * 255.0).round() as u8;
+                let a = backdrop_alpha;
+                // The light images are cool grey: tint them with the theme's own background.
+                let tint = if solid_theme.is_dark_ui {
+                    Color32::WHITE
+                } else {
+                    let c = solid_theme.bg_rail;
+                    let top = f32::from(c.r().max(c.g()).max(c.b()));
+                    let k = |v: u8| (f32::from(v) / top * 255.0) as u8;
+                    Color32::from_rgb(k(c.r()), k(c.g()), k(c.b()))
+                };
                 ctx.layer_painter(egui::LayerId::background()).image(
                     tex.id(),
                     ctx.content_rect(),
                     Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    Color32::from_white_alpha(a),
+                    tint.gamma_multiply(a),
                 );
             }
         }
@@ -6495,7 +6526,7 @@ impl AmsTermApp {
         // backdrop under the tab bar (and just below it) as a lighter band. Dim that
         // strip by the same amount and fade it out where the shadows take over.
         if has_ambient && solid_theme.is_dark_ui && !self.show_home {
-            let top_h: f32 = if settings.dock_mode == ams_core::DockMode::Floating { 46.0 } else { 36.0 };
+            let top_h = top_bar_height(&settings);
             let screen = ctx.content_rect();
             let dim = Color32::from_black_alpha((92.0 * backdrop_alpha) as u8);
             let solid_end = screen.top() + top_h + 18.0;
@@ -6526,7 +6557,10 @@ impl AmsTermApp {
         // ====================================================================
         let dock_mode = settings.dock_mode;
         let compact_chrome = dock_mode != ams_core::DockMode::Floating;
-        let tab_strip_h: f32 = if compact_chrome { 36.0 } else { 46.0 };
+        let tab_strip_h = top_bar_height(&settings);
+        let ds = bar_scale(settings.dock_scale);
+        let ts = bar_scale(settings.top_bar_scale);
+        let rail_size = (46.0 * ds).round();
         let dock_st = self.dock_state(&settings, false);
         let cur_preset = if !self.tabs.is_empty() && !self.show_home {
             let idx = self.active_tab_idx.min(self.tabs.len() - 1);
@@ -6552,30 +6586,20 @@ impl AmsTermApp {
                 // Title-bar behaviour on the empty parts of the ribbon: drag to move the window,
                 // double-click to maximize / restore. Registered first so every widget drawn
                 // afterwards (tabs, buttons) takes precedence over it.
-                let caption = ui.interact(
-                    ui.clip_rect(),
-                    egui::Id::unique("ams_titlebar_caption"),
-                    egui::Sense::click_and_drag(),
-                );
-                if caption.double_clicked() {
-                    let maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
-                } else if caption.drag_started_by(egui::PointerButton::Primary) {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                }
+                title_bar_drag(ui, "ams_titlebar_caption");
                 // Window controls (minimize / maximize / close), flush with the window's edge.
-                let win_btn_w = 46.0;
+                let win_btn_w = (46.0 * ts).round();
                 let win_w = win_btn_w * 3.0;
-                window_controls(ui, &theme, bar_rect.right() + 10.0 - win_w, win_btn_w);
+                window_controls(ui, &theme, bar_rect.right() + 10.0 - win_w, win_btn_w, "bar");
                 let bar_rect = Rect::from_min_max(
                     bar_rect.min,
                     Pos2::new(bar_rect.right() - win_w + 4.0, bar_rect.bottom()),
                 );
                 // Right cluster: layout menu + command trigger.
                 let wide = bar_rect.width() > 760.0;
-                let cmd_w = if wide { 232.0 } else { 36.0 };
+                let cmd_w = if wide { 232.0 * ts } else { 4.0 + 32.0 * ts };
                 let dock_slot_w = if dock_mode == ams_core::DockMode::Top {
-                    dock_item_count(&dock_st) as f32 * 30.0 + 22.0
+                    dock_item_count(&dock_st) as f32 * ((28.0 * ds).round() + 2.0) + 22.0
                 } else {
                     0.0
                 };
@@ -6593,13 +6617,26 @@ impl AmsTermApp {
                 });
                 let tele_w = tele_text.as_ref().map_or(0.0, |t| {
                     ui.painter()
-                        .layout_no_wrap(t.clone(), FontId::proportional(11.0), theme.fg_muted)
+                        .layout_no_wrap(t.clone(), FontId::proportional(11.0 * ts), theme.fg_muted)
                         .size()
                         .x
                         + 22.0
                         + 8.0
                 });
-                let right_w = tele_w + dock_slot_w + 34.0 + 8.0 + cmd_w;
+                // The wide search box isn't part of the cluster: it sits over the middle of the
+                // workspace, and gives way to the right as the tabs need the room.
+                let right_w = tele_w + dock_slot_w + 2.0 + 32.0 * ts + if wide { 0.0 } else { 8.0 + cmd_w };
+                let screen = ui.ctx().content_rect();
+                let rail_w = if dock_mode == ams_core::DockMode::Rail { rail_size } else { 0.0 };
+                let island_left = screen.left() + rail_w + crate::columns::edge();
+                let tabs_end_id = egui::Id::unique("ams_tabs_end");
+                let tabs_end: f32 = ui.ctx().data(|d| d.get_temp(tabs_end_id)).unwrap_or(0.0);
+                let search_rect = wide.then(|| {
+                    let mid = (island_left + screen.right() - crate::columns::edge()) * 0.5;
+                    let h = ((if compact_chrome { 26.0 } else { 32.0 }) * ts).round();
+                    let x = (mid - cmd_w * 0.5).max(tabs_end + 18.0 + 28.0 * ts + 12.0).min(bar_rect.right() - right_w - 8.0 - cmd_w);
+                    Rect::from_min_size(Pos2::new(x.round(), (bar_rect.center().y - h * 0.5).round()), Vec2::new(cmd_w, h))
+                });
                 let right_rect = Rect::from_min_max(
                     Pos2::new(bar_rect.right() - right_w, bar_rect.top()),
                     bar_rect.right_bottom(),
@@ -6613,7 +6650,7 @@ impl AmsTermApp {
                     if let (Some(t), Some(text)) = (&tele, &tele_text) {
                         let warn = t.mem_pct >= 85 || t.disk_pct >= 90;
                         let col = if warn { theme.status_warn } else { theme.fg_muted };
-                        let (r, resp) = rui.allocate_exact_size(Vec2::new(tele_w - 8.0, 24.0), egui::Sense::hover());
+                        let (r, resp) = rui.allocate_exact_size(Vec2::new(tele_w - 8.0, 24.0 * ts), egui::Sense::hover());
                         rui.painter().rect_filled(r, CornerRadius::same(7), with_alpha(theme.fg_primary, 0.05));
                         rui.painter().circle_filled(
                             Pos2::new(r.left() + 10.0, r.center().y),
@@ -6624,7 +6661,7 @@ impl AmsTermApp {
                             Pos2::new(r.left() + 18.0, r.center().y),
                             egui::Align2::LEFT_CENTER,
                             text,
-                            FontId::proportional(11.0),
+                            FontId::proportional(11.0 * ts),
                             col,
                         );
                         resp.on_hover_text(format!(
@@ -6661,6 +6698,7 @@ impl AmsTermApp {
                         PixelIcon::SplitQuad,
                         "Layout",
                         layout_active,
+                        ts,
                         &theme,
                     );
                     egui::Popup::menu(&layout_resp).show(|ui| {
@@ -6756,9 +6794,8 @@ impl AmsTermApp {
                             ui.close();
                         }
                     });
-                    if wide {
-                        let cmd = command_bar_button(&mut rui, &self.atlas, cmd_w, &theme);
-                        if cmd.clicked() {
+                    if let Some(rect) = search_rect {
+                        if command_bar_button(ui, &self.atlas, rect, ts, &theme).clicked() {
                             actions.push(AppAction::OpenCommandPalette);
                         }
                     } else if chrome_icon_button(
@@ -6767,6 +6804,7 @@ impl AmsTermApp {
                         PixelIcon::Search,
                         "Search or run a command (Ctrl+K)",
                         false,
+                        ts,
                         &theme,
                     )
                     .clicked()
@@ -6777,25 +6815,25 @@ impl AmsTermApp {
 
                 // Tabs live in the bar itself.
                 // With the left rail, the Home pill sits exactly above the rail's column
-                // (46 px wide, flush with the window edge; the bar has a 10 px inner margin).
+                // (flush with the window edge; the bar has a 10 px inner margin).
                 let home_left = if dock_mode == ams_core::DockMode::Rail {
-                    bar_rect.left() - 10.0 + 23.0 - 18.0
+                    (bar_rect.left() - 10.0 + (rail_size - 36.0 * ts) * 0.5).max(bar_rect.left() - 8.0)
                 } else {
-                    bar_rect.left()
+                    island_left
                 };
                 let tab_strip_rect = Rect::from_min_max(
                     Pos2::new(home_left, bar_rect.top()),
-                    Pos2::new(bar_rect.right() - right_w - 12.0, bar_rect.bottom()),
+                    Pos2::new(search_rect.map_or(bar_rect.right() - right_w, |r| r.left()) - 12.0, bar_rect.bottom()),
                 );
                 {
                     let mut strip_ui = ui
                         .new_child(egui::UiBuilder::new().max_rect(tab_strip_rect));
                     let strip_painter = strip_ui.painter().with_clip_rect(tab_strip_rect);
-                    let pill_h = if compact_chrome { 26.0 } else { 30.0 };
+                    let pill_h = ((if compact_chrome { 26.0 } else { 30.0 }) * ts).round();
                     let pill_radius = CornerRadius::same(9);
 
                     // ---- Home pill ----
-                    let home_w = 36.0;
+                    let home_w = 36.0 * ts;
                     let home_rect = Rect::from_min_size(
                         Pos2::new(
                             tab_strip_rect.left().round(),
@@ -6832,10 +6870,7 @@ impl AmsTermApp {
                             theme.accent,
                         );
                     }
-                    let home_icon_rect = Rect::from_min_size(
-                        Pos2::new(home_rect.left() + 10.0, home_rect.center().y - 7.5),
-                        Vec2::splat(15.0),
-                    );
+                    let home_icon_rect = Rect::from_center_size(home_rect.center(), Vec2::splat(15.0 * ts));
                     self.atlas.paint_colored(
                         &strip_painter,
                         PixelIcon::Home,
@@ -6852,8 +6887,9 @@ impl AmsTermApp {
                         actions.push(AppAction::ToggleHomeView(!self.show_home));
                     }
 
-                    let scroll_left = home_rect.right() + 8.0;
-                    let scroll_right = (tab_strip_rect.right() - 40.0).max(scroll_left);
+                    // Over the rail, the first tab lines up with the workspace below.
+                    let scroll_left = if rail_w > 0.0 { island_left.max(home_rect.right() + 4.0) } else { home_rect.right() + 8.0 };
+                    let scroll_right = (tab_strip_rect.right() - 12.0 - 28.0 * ts).max(scroll_left);
                     let mut tabs_end_x = scroll_left;
                     let scroll_rect = Rect::from_min_max(
                         Pos2::new(scroll_left, tab_strip_rect.top()),
@@ -6921,7 +6957,7 @@ impl AmsTermApp {
                                             .as_ref()
                                             .is_some_and(|(id, _)| *id == tab.id);
 
-                                        let title_font = FontId::proportional(12.0);
+                                        let title_font = FontId::proportional(12.0 * ts);
                                         let full_title_w = ui
                                             .painter()
                                             .layout_no_wrap(
@@ -6932,9 +6968,9 @@ impl AmsTermApp {
                                             .size()
                                             .x;
                                         let title_w = if is_renaming {
-                                            132.0
+                                            132.0 * ts
                                         } else {
-                                            full_title_w.clamp(22.0, 152.0)
+                                            full_title_w.clamp(22.0 * ts, 152.0 * ts)
                                         };
                                         let badge_text = if leaf_count > 1 {
                                             Some(format!("{leaf_count}×"))
@@ -6944,7 +6980,7 @@ impl AmsTermApp {
                                         let badge_galley = badge_text.as_ref().map(|b| {
                                             ui.painter().layout_no_wrap(
                                                 b.clone(),
-                                                FontId::proportional(9.5),
+                                                FontId::proportional(9.5 * ts),
                                                 theme.fg_muted,
                                             )
                                         });
@@ -6952,12 +6988,12 @@ impl AmsTermApp {
                                             .as_ref()
                                             .map(|g| g.size().x + 8.0)
                                             .unwrap_or(0.0);
-                                        let ai_w = if ai_live { 12.0 } else { 0.0 };
-                                        let gap = 7.0;
-                                        let pad_l = 10.0;
-                                        let pad_r = 4.0;
+                                        let ai_w = if ai_live { 12.0 * ts } else { 0.0 };
+                                        let gap = 7.0 * ts;
+                                        let pad_l = 10.0 * ts;
+                                        let pad_r = 4.0 * ts;
                                         let mut tab_w =
-                                            pad_l + 15.0 + gap + title_w + 4.0 + 18.0 + pad_r;
+                                            pad_l + 15.0 * ts + gap + title_w + 4.0 + 18.0 * ts + pad_r;
                                         if badge_galley.is_some() {
                                             tab_w += 5.0 + badge_w;
                                         }
@@ -7059,9 +7095,9 @@ impl AmsTermApp {
                                         let icon_rect = Rect::from_min_size(
                                             Pos2::new(
                                                 (tab_rect.left() + pad_l).round(),
-                                                (content_cy - 7.5).round(),
+                                                (content_cy - 7.5 * ts).round(),
                                             ),
-                                            Vec2::splat(15.0),
+                                            Vec2::splat(15.0 * ts),
                                         );
                                         // SSH tabs wear their session colour; files opened from the
                                         // session carry the same colour in the editor.
@@ -7088,14 +7124,14 @@ impl AmsTermApp {
                                         if is_renaming {
                                             let edit_id = tab_rename_id(tab.id);
                                             let edit_w = (title_w + 8.0).min(
-                                                tab_rect.right() - x - 26.0,
+                                                tab_rect.right() - x - 4.0 - 22.0 * ts,
                                             );
                                             let edit_rect = Rect::from_min_size(
                                                 Pos2::new(
                                                     x.round(),
-                                                    (content_cy - 11.0).round(),
+                                                    (content_cy - 11.0 * ts).round(),
                                                 ),
-                                                Vec2::new(edit_w.max(72.0), 22.0),
+                                                Vec2::new(edit_w.max(72.0), 22.0 * ts),
                                             );
                                             let mut commit_now: Option<String> = None;
                                             let mut cancel_now = false;
@@ -7109,7 +7145,7 @@ impl AmsTermApp {
                                                     edit_rect,
                                                     egui::TextEdit::singleline(buf)
                                                         .id(edit_id)
-                                                        .font(FontId::proportional(12.0))
+                                                        .font(FontId::proportional(12.0 * ts))
                                                         .text_color(theme.fg_primary)
                                                         .frame(edit_frame)
                                                         .margin(egui::Margin::symmetric(4, 1))
@@ -7163,11 +7199,11 @@ impl AmsTermApp {
                                             let badge_pill = Rect::from_min_max(
                                                 Pos2::new(
                                                     x.round(),
-                                                    (content_cy - 7.0).round(),
+                                                    (content_cy - 7.0 * ts).round(),
                                                 ),
                                                 Pos2::new(
                                                     (x + badge_w).round(),
-                                                    (content_cy + 7.0).round(),
+                                                    (content_cy + 7.0 * ts).round(),
                                                 ),
                                             );
                                             painter.rect_filled(
@@ -7196,9 +7232,9 @@ impl AmsTermApp {
                                                 Rect::from_min_size(
                                                     Pos2::new(
                                                         x.round(),
-                                                        (content_cy - 6.0).round(),
+                                                        (content_cy - 6.0 * ts).round(),
                                                     ),
-                                                    Vec2::splat(12.0),
+                                                    Vec2::splat(12.0 * ts),
                                                 ),
                                                 theme.accent,
                                             );
@@ -7206,10 +7242,10 @@ impl AmsTermApp {
 
                                         let close_rect = Rect::from_min_size(
                                             Pos2::new(
-                                                (tab_rect.right() - pad_r - 18.0).round(),
-                                                (content_cy - 9.0).round(),
+                                                (tab_rect.right() - pad_r - 18.0 * ts).round(),
+                                                (content_cy - 9.0 * ts).round(),
                                             ),
-                                            Vec2::splat(18.0),
+                                            Vec2::splat(18.0 * ts),
                                         );
                                         let close_resp = ui
                                             .interact(
@@ -7234,7 +7270,7 @@ impl AmsTermApp {
                                             PixelIcon::Close,
                                             Rect::from_center_size(
                                                 close_rect.center(),
-                                                Vec2::splat(11.0),
+                                                Vec2::splat(11.0 * ts),
                                             ),
                                             if over_close {
                                                 theme.fg_primary
@@ -7398,15 +7434,20 @@ impl AmsTermApp {
                         {
                             paint_right_edge_fade(&strip_painter, scroll_rect, theme.bg_rail);
                         }
+                        let end = scroll_rect.left() + scroll_out.content_size.x;
+                        if (end - tabs_end).abs() > 0.5 {
+                            ui.ctx().data_mut(|d| d.insert_temp(tabs_end_id, end));
+                            ui.ctx().request_repaint();
+                        }
                         tabs_end_x = scroll_rect.left()
                             + scroll_out.content_size.x.min(scroll_rect.width());
                     }
                     let plus_rect = Rect::from_min_size(
                         Pos2::new(
                             (tabs_end_x + 6.0).round(),
-                            (tab_strip_rect.center().y - 14.0).round(),
+                            (tab_strip_rect.center().y - 14.0 * ts).round(),
                         ),
-                        Vec2::splat(28.0),
+                        Vec2::splat(28.0 * ts),
                     );
 
                     // Apply rename / reset events.
@@ -7483,7 +7524,7 @@ impl AmsTermApp {
                         theme.fg_muted
                     };
                     let plus_center = plus_rect.center();
-                    let arm = 4.5;
+                    let arm = 4.5 * ts;
                     strip_painter.line_segment(
                         [
                             Pos2::new(plus_center.x - arm, plus_center.y),
@@ -7548,7 +7589,7 @@ impl AmsTermApp {
             egui::Panel::left("ams_dock_rail")
                 .show_separator_line(false)
                 .resizable(false)
-                .exact_size(46.0)
+                .exact_size(rail_size)
                 .frame(egui::Frame::new().fill(rail_fill))
                 .show(ui, |ui| {
                     ui.vertical_centered(|ui| {
@@ -7569,7 +7610,7 @@ impl AmsTermApp {
 
         // Rail / tab-bar docks free the bottom edge entirely; hidden keeps a thin readout strip.
         let show_status_bar = matches!(dock_mode, ams_core::DockMode::Floating | ams_core::DockMode::Hidden);
-        let status_h = if dock_mode == ams_core::DockMode::Floating { 58.0 } else { 30.0 };
+        let status_h = if dock_mode == ams_core::DockMode::Floating { (58.0 * ds).round() } else { 30.0 };
         if show_status_bar {
         egui::Panel::bottom("ams_status_bar")
             .show_separator_line(false)
@@ -7911,7 +7952,9 @@ impl AmsTermApp {
             || self.snippet_prompt.is_some()
             || !self.host_key_queue.is_empty()
             || self.command_palette.open
-            || self.settings_modal.open;
+            || self.settings_modal.open
+            || self.tour.is_some()
+            || self.whats_new;
 
         let mut toast_anchor: Option<Pos2> = None;
         egui::CentralPanel::default()
@@ -8448,6 +8491,8 @@ impl AmsTermApp {
                                 cursor_style: settings.cursor_style,
                                 cursor_smooth: settings.cursor_smooth,
                                 command_spacing: settings.command_spacing,
+                                history: settings.suggest_commands.then_some(&self.command_history),
+                                suggest_with_tab: settings.suggest_with_tab,
                                 recording: self.recordings.contains_key(&sid),
                                 reconnecting: self.reconnecting.contains(&sid),
                                 auto_reconnect_in_secs,
@@ -8510,6 +8555,9 @@ impl AmsTermApp {
                                         });
                                     }
                                 }
+                            }
+                            if let Some(command) = &wres.command_entered {
+                                self.command_history.record(&ams_core::command_history::place_of(&sess.kind), command);
                             }
                             if !wres.bytes_to_send.is_empty() {
                                 let targets = if self.multi_exec {
@@ -9073,13 +9121,20 @@ impl AmsTermApp {
             &solid_theme,
             &mut actions,
         );
-        crate::welcome::render_guide(
-            &ctx,
-            &mut self.guide,
-            &self.manager.settings().keybindings,
-            &solid_theme,
-            &mut actions,
-        );
+        let win_btn = Vec2::new((46.0 * bar_scale(settings.top_bar_scale)).round(), top_bar_height(&settings));
+        crate::welcome::render_whats_new(&ctx, &mut self.whats_new, &self.atlas, &solid_theme, win_btn, &mut actions);
+        // A question about a server's key comes first.
+        if self.host_key_queue.is_empty() && self.snippet_prompt.is_none() {
+            crate::tour::render_tour(
+                &ctx,
+                &mut self.tour,
+                &self.manager.settings().keybindings,
+                &self.atlas,
+                &solid_theme,
+                win_btn,
+                &mut actions,
+            );
+        }
         self.settings_modal.agent_port = self.agent_port;
         render_settings_modal(
             &ctx,
@@ -9372,6 +9427,7 @@ struct DockState {
     /// Panes in the active tab (broadcast typing needs at least two).
     pane_count: usize,
     opacity: f32,
+    scale: f32,
     saved_pos: Option<[f32; 2]>,
     place: bool,
 }
@@ -9396,9 +9452,10 @@ fn dock_button(
     icon: PixelIcon,
     tooltip: &str,
     active: bool,
+    ds: f32,
     theme: &AppTheme,
 ) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(42.0), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat((42.0 * ds).round()), egui::Sense::click());
     let ctx = ui.ctx().clone();
     let id = response.id;
 
@@ -9407,7 +9464,7 @@ fn dock_button(
     let near = pointer
         .filter(|p| p.y > rect.top() - 26.0 && p.y < rect.bottom() + 14.0)
         .map(|p| {
-            let falloff = 1.0 - ((p.x - rect.center().x).abs() / 78.0).clamp(0.0, 1.0);
+            let falloff = 1.0 - ((p.x - rect.center().x).abs() / (78.0 * ds)).clamp(0.0, 1.0);
             falloff * falloff * (3.0 - 2.0 * falloff)
         })
         .unwrap_or(0.0);
@@ -9434,7 +9491,7 @@ fn dock_button(
         );
     }
     if hover > 0.01 {
-        for (r, a) in [(26.0, 0.05), (20.0, 0.07), (15.0, 0.09)] {
+        for (r, a) in [(26.0 * ds, 0.05), (20.0 * ds, 0.07), (15.0 * ds, 0.09)] {
             painter.circle_filled(center, r * (0.9 + 0.1 * hover), with_alpha(theme.accent, a * hover));
         }
     }
@@ -9442,7 +9499,7 @@ fn dock_button(
     atlas.paint_colored(
         painter,
         icon,
-        Rect::from_center_size(center, Vec2::splat(20.0 * scale)),
+        Rect::from_center_size(center, Vec2::splat(atlas.dock_icon_size(20.0 * ds) * scale)),
         col,
     );
     if on > 0.01 {
@@ -9520,8 +9577,9 @@ fn compact_dock_button(
     active: bool,
     theme: &AppTheme,
     rail: bool,
+    ds: f32,
 ) -> egui::Response {
-    let size = if rail { Vec2::splat(32.0) } else { Vec2::new(28.0, 26.0) };
+    let size = (if rail { Vec2::splat(36.0) } else { Vec2::new(28.0, 26.0) } * ds).round();
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     let hovered = response.hovered();
     let painter = ui.painter();
@@ -9539,7 +9597,7 @@ fn compact_dock_button(
     atlas.paint_colored(
         painter,
         icon,
-        Rect::from_center_size(rect.center(), Vec2::splat(if rail { 17.0 } else { 15.0 })),
+        Rect::from_center_size(rect.center(), Vec2::splat(atlas.dock_icon_size(if rail { 20.0 } else { 17.0 } * ds).round())),
         col,
     );
     if active {
@@ -9570,9 +9628,9 @@ fn dock_items(
         if k.is_empty() { label.to_string() } else { format!("{label} · {k}") }
     };
     let button = |ui: &mut egui::Ui, icon: PixelIcon, label: &str, active: bool| match style {
-        DockStyle::Floating => dock_button(ui, atlas, icon, label, active, theme),
-        DockStyle::Bar => compact_dock_button(ui, atlas, icon, label, active, theme, false),
-        DockStyle::Rail => compact_dock_button(ui, atlas, icon, label, active, theme, true),
+        DockStyle::Floating => dock_button(ui, atlas, icon, label, active, st.scale, theme),
+        DockStyle::Bar => compact_dock_button(ui, atlas, icon, label, active, theme, false, st.scale),
+        DockStyle::Rail => compact_dock_button(ui, atlas, icon, label, active, theme, true, st.scale),
     };
     let panel = |ui: &mut egui::Ui,
                  actions: &mut Vec<AppAction>,
@@ -9631,14 +9689,14 @@ fn dock_items(
     match style {
         DockStyle::Rail => {
             ui.add_space(2.0);
-            let (r, _) = ui.allocate_exact_size(Vec2::new(18.0, 1.0), egui::Sense::hover());
+            let (r, _) = ui.allocate_exact_size(Vec2::new(18.0 * st.scale, 1.0), egui::Sense::hover());
             ui.painter().rect_filled(r, 0.0, div_col.gamma_multiply(0.75));
             ui.add_space(2.0);
         }
-        DockStyle::Bar => v_divider(ui, 16.0, div_col),
+        DockStyle::Bar => v_divider(ui, 16.0 * st.scale, div_col),
         DockStyle::Floating => {
             ui.add_space(2.0);
-            v_divider(ui, 22.0, div_col);
+            v_divider(ui, 22.0 * st.scale, div_col);
             ui.add_space(2.0);
         }
     }
@@ -9750,10 +9808,11 @@ fn chrome_icon_button(
     icon: PixelIcon,
     tooltip: &str,
     active: bool,
+    ts: f32,
     theme: &AppTheme,
 ) -> egui::Response {
     let (rect, response) =
-        ui.allocate_exact_size(Vec2::splat(32.0), egui::Sense::click());
+        ui.allocate_exact_size(Vec2::splat((32.0 * ts).round()), egui::Sense::click());
     let hovered = response.hovered();
     let radius = CornerRadius::same(9);
     let painter = ui.painter();
@@ -9782,7 +9841,7 @@ fn chrome_icon_button(
     atlas.paint_colored(
         painter,
         icon,
-        Rect::from_center_size(rect.center(), Vec2::splat(17.0)),
+        Rect::from_center_size(rect.center(), Vec2::splat((17.0 * ts).round())),
         icon_col,
     );
     response
@@ -9793,11 +9852,11 @@ fn chrome_icon_button(
 fn command_bar_button(
     ui: &mut egui::Ui,
     atlas: &PixelIconAtlas,
-    width: f32,
+    rect: Rect,
+    ts: f32,
     theme: &AppTheme,
 ) -> egui::Response {
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(width, 32.0), egui::Sense::click());
+    let response = ui.interact(rect, egui::Id::unique("ams_command_bar"), egui::Sense::click());
     let hovered = response.hovered();
     let radius = CornerRadius::same(9);
     let painter = ui.painter();
@@ -9821,21 +9880,21 @@ fn command_bar_button(
         painter,
         PixelIcon::Search,
         Rect::from_min_size(
-            Pos2::new(rect.left() + 11.0, rect.center().y - 7.5),
-            Vec2::splat(15.0),
+            Pos2::new(rect.left() + 11.0, rect.center().y - 7.5 * ts),
+            Vec2::splat(15.0 * ts),
         ),
         icon_col,
     );
     let key_label = "Ctrl K";
     let key_galley = painter.layout_no_wrap(
         key_label.to_string(),
-        FontId::monospace(10.0),
+        FontId::monospace(10.0 * ts),
         Color32::WHITE,
     );
     let key_w = key_galley.size().x + 12.0;
     let key_rect = Rect::from_min_size(
-        Pos2::new(rect.right() - 8.0 - key_w, rect.center().y - 9.5),
-        Vec2::new(key_w, 19.0),
+        Pos2::new(rect.right() - 8.0 - key_w, rect.center().y - 9.5 * ts),
+        Vec2::new(key_w, 19.0 * ts),
     );
     painter.rect_filled(key_rect, CornerRadius::same(6), theme.bg_rail);
     painter.rect_stroke(
@@ -9853,20 +9912,20 @@ fn command_bar_button(
         theme.fg_muted,
     );
     // The long hint only where it fits whole; a narrow pill says just "Search…".
-    let avail_text = (key_rect.left() - 8.0 - (rect.left() + 34.0)).max(20.0);
+    let avail_text = (key_rect.left() - 8.0 - (rect.left() + 19.0 + 15.0 * ts)).max(20.0);
     let long = "Search or run a command…";
-    let long_w = painter.layout_no_wrap(long.to_string(), FontId::proportional(12.5), theme.fg_muted).size().x;
+    let long_w = painter.layout_no_wrap(long.to_string(), FontId::proportional(12.5 * ts), theme.fg_muted).size().x;
     let placeholder = if long_w <= avail_text { long } else { "Search…" };
     let mut job = egui::text::LayoutJob::simple_singleline(
         placeholder.to_string(),
-        FontId::proportional(12.5),
+        FontId::proportional(12.5 * ts),
         theme.fg_muted,
     );
     job.wrap = egui::text::TextWrapping::truncate_at_width(avail_text);
     let galley = painter.layout_job(job);
     painter.galley(
         Pos2::new(
-            (rect.left() + 34.0).round(),
+            (rect.left() + 19.0 + 15.0 * ts).round(),
             (rect.center().y - galley.size().y * 0.5).round(),
         ),
         galley,
@@ -10670,10 +10729,45 @@ fn handle_window_resize_edges(ctx: &egui::Context) {
     }
 }
 
+/// A saved bar size, kept to what still fits.
+fn bar_scale(saved: f32) -> f32 {
+    if saved.is_finite() { saved.clamp(0.8, 1.6) } else { 1.0 }
+}
+
+/// Height of the tab strip; with the dock in it, enough for its buttons too.
+fn top_bar_height(settings: &ams_core::AppSettings) -> f32 {
+    let base = if settings.dock_mode == ams_core::DockMode::Floating { 46.0 } else { 36.0 };
+    let h = base * bar_scale(settings.top_bar_scale);
+    let dock = if settings.dock_mode == ams_core::DockMode::Top { 26.0 * bar_scale(settings.dock_scale) + 10.0 } else { 0.0 };
+    h.max(dock).round()
+}
+
+/// The title bar's job over something that covers the whole window: drag to move it, double
+/// click to maximize, and the window's buttons. `button` is the size of one of them.
+pub(crate) fn overlay_title_bar(ui: &mut egui::Ui, theme: &AppTheme, button: Vec2) {
+    let screen = ui.ctx().content_rect();
+    let bar = Rect::from_min_size(screen.min, Vec2::new(screen.width(), button.y));
+    let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(bar));
+    ui.set_clip_rect(bar);
+    title_bar_drag(&ui, "ams_overlay_caption");
+    window_controls(&mut ui, theme, bar.right() - button.x * 3.0, button.x, "overlay");
+}
+
+/// Moves the window from the empty parts of the title bar, and maximizes it on a double click.
+fn title_bar_drag(ui: &egui::Ui, id: &str) {
+    let caption = ui.interact(ui.clip_rect(), egui::Id::unique(id), egui::Sense::click_and_drag());
+    if caption.double_clicked() {
+        let maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+    } else if caption.drag_started_by(egui::PointerButton::Primary) {
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    }
+}
+
 /// Minimize / maximize-restore / close buttons drawn into the top ribbon, which doubles as
 /// the window's title bar. `left` is where the first button starts; each is `w` wide and
 /// spans the ribbon's full height.
-fn window_controls(ui: &mut egui::Ui, theme: &AppTheme, left: f32, w: f32) {
+fn window_controls(ui: &mut egui::Ui, theme: &AppTheme, left: f32, w: f32, salt: &str) {
     let ctx = ui.ctx().clone();
     let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
     let clip = ui.clip_rect();
@@ -10685,7 +10779,7 @@ fn window_controls(ui: &mut egui::Ui, theme: &AppTheme, left: f32, w: f32) {
             Pos2::new(left + i as f32 * w, top),
             Pos2::new(left + (i + 1) as f32 * w, bottom),
         );
-        let resp = ui.interact(rect, egui::Id::unique(("ams_window_ctl", kind)), egui::Sense::click());
+        let resp = ui.interact(rect, egui::Id::unique(("ams_window_ctl", salt, kind)), egui::Sense::click());
         let hovered = resp.hovered();
         if hovered {
             let fill = if kind == "close" {
@@ -10697,7 +10791,7 @@ fn window_controls(ui: &mut egui::Ui, theme: &AppTheme, left: f32, w: f32) {
         }
         let stroke = if hovered && kind == "close" { Stroke::new(1.0, Color32::WHITE) } else { glyph };
         let c = rect.center();
-        let h = 5.0;
+        let h = (5.0 * w / 46.0).round();
         match kind {
             "min" => {
                 painter.line_segment([Pos2::new(c.x - h, c.y), Pos2::new(c.x + h, c.y)], stroke);

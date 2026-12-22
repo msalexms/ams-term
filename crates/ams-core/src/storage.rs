@@ -828,6 +828,9 @@ pub struct AppSettings {
     /// Gliding cursor with a smooth blink (VS Code style).
     pub cursor_smooth: bool,
     pub command_spacing: CommandSpacing,
+    /// Suggest commands typed before, and whether Tab takes the suggestion (→ always does).
+    pub suggest_commands: bool,
+    pub suggest_with_tab: bool,
     pub sidebar_side: IslandSide,
     /// Legacy uniform opacity (kept for backward compatibility with older configs).
     pub ui_opacity: f32,
@@ -853,6 +856,9 @@ pub struct AppSettings {
     pub dock_pos: Option<[f32; 2]>,
     /// Dock placement: floating, in the tab bar, a left rail or hidden.
     pub dock_mode: DockMode,
+    /// Size of the dock (its buttons, wherever they are) and of the top bar, 1.0 = normal.
+    pub dock_scale: f32,
+    pub top_bar_scale: f32,
     pub sftp_side: IslandSide,
     /// When both islands share a side, the files browser sits on the outer edge.
     pub files_outer: bool,
@@ -893,6 +899,9 @@ pub struct AppSettings {
     /// The first-run welcome has been shown.
     #[serde(default)]
     pub onboarded: bool,
+    /// Version of the guided tour the user has accepted (0: none).
+    #[serde(default)]
+    pub tour_seen: u32,
     /// Version whose "What's new" has been shown.
     #[serde(default)]
     pub last_seen_version: String,
@@ -1011,6 +1020,8 @@ impl Default for AppSettings {
             cursor_style: CursorStyle::Bar,
             cursor_smooth: true,
             command_spacing: CommandSpacing::default(),
+            suggest_commands: true,
+            suggest_with_tab: true,
             sidebar_side: IslandSide::Left,
             ui_opacity: 1.0,
             backdrop_style: BackdropStyle::default(),
@@ -1022,6 +1033,8 @@ impl Default for AppSettings {
             dock_opacity: 1.0,
             dock_pos: None,
             dock_mode: DockMode::Rail,
+            dock_scale: 1.0,
+            top_bar_scale: 1.0,
             sftp_side: IslandSide::Right,
             files_outer: false,
             layout: Vec::new(),
@@ -1041,6 +1054,7 @@ impl Default for AppSettings {
             notify_long_commands: true,
             auto_reconnect: true,
             onboarded: false,
+            tour_seen: 0,
             last_seen_version: String::new(),
             check_updates: true,
             explorer_density: ExplorerDensity::default(),
@@ -1651,6 +1665,23 @@ font_size = 13.0
         assert_eq!(defaults.theme, ThemeName::MonoIce);
         assert_eq!(defaults.icon_pack, IconPack::Signal);
         assert_eq!(defaults.appearance_version, 7);
+    }
+
+    #[test]
+    fn whoever_comes_from_an_older_version_still_gets_the_tour() {
+        let legacy_toml = "onboarded = true\nlast_seen_version = \"0.7.0\"\n";
+        let parsed: AppSettings = toml::from_str(legacy_toml).unwrap();
+        assert!(parsed.onboarded);
+        assert_eq!(parsed.tour_seen, 0);
+    }
+
+    #[test]
+    fn bars_keep_their_size_when_the_file_does_not_say() {
+        let legacy_toml = "dock_mode = \"rail\"\nisland_gap = 8.0\n";
+        let parsed: AppSettings = toml::from_str(legacy_toml).unwrap();
+        assert_eq!((parsed.dock_scale, parsed.top_bar_scale), (1.0, 1.0));
+        assert!(parsed.suggest_commands && parsed.suggest_with_tab);
+        assert_eq!(parsed.island_gap, 8.0);
     }
 
     #[test]

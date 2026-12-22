@@ -1,5 +1,6 @@
 pub mod ansi;
 pub mod backup;
+pub mod command_history;
 pub mod echo_filter;
 pub mod jobs;
 pub mod mobaxterm;
@@ -16,6 +17,7 @@ pub mod tunnel;
 pub mod update;
 
 pub use ansi::strip_ansi;
+pub use command_history::CommandHistory;
 pub use jobs::{ExecRequest, Job, JobKind, JobStatus, JobSummary};
 pub use output_ring::{OutputRing, OutputSlice};
 pub use runtime_info::{RuntimeInfo, runtime_file_path};

@@ -18,7 +18,7 @@ Known gaps left for later. Remove an entry in the commit that fixes it.
 
 - **The hex view is read-only and loads at most 64 MB** of a file; the rest isn't shown.
 - **Big files opened in windows (over the edit limit) can't be reopened or saved in another encoding**; the menu disables both.
-- **Remote video and audio are downloaded whole before playing**, into `%TEMP%ms-term-preview` (emptied at startup). There is no streaming.
+- **Remote video and audio are downloaded whole before playing**, into `%TEMP%\ams-term-preview` (emptied at startup). There is no streaming.
 - **Password-protected PDFs** only show an error; there is no password prompt, text selection, search or links.
 - **Formats Media Foundation lacks** (for example some mkv/webm codecs without the Windows extensions) show its error instead of playing.
 
@@ -31,3 +31,7 @@ Known gaps left for later. Remove an entry in the commit that fixes it.
 - **SSH terminals return to their folder by typing ` cd '<path>'`** once connected. Only POSIX paths are restored; Windows SSH servers start in their default folder.
 - **`ams-term --edit <file>` loses the front tab to the restored one.** When tabs are restored, the file that was in front at close (`restore_active_file`) takes the front after the `--edit` file has opened, so the file asked for ends up behind.
 - **Settings from before 0.6 (`workspace` without `workspace_tabs`) can briefly show restored files over the terminal**, because their tabs open after the files load.
+
+## Window
+
+- **Maximizing leaves a faint mark of the previous window size** in the gaps between panels, when the backdrop opacity is under 100% and frosted glass is off (it is on by default). The window is transparent there, and what Windows painted at the first size shows through. Seen on Windows 11.

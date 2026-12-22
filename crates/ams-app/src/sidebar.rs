@@ -725,7 +725,7 @@ fn render_sessions_tab(
             .inner_margin(egui::Margin::symmetric(10, 4))
             .show(ui, |ui| {
                 ui.set_min_width(field_w - 20.0);
-                ui.horizontal_centered(|ui| {
+                ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 7.0;
                     let (icon_rect, _) =
                         ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
@@ -741,6 +741,7 @@ fn render_sessions_tab(
                             .margin(egui::Margin::ZERO)
                             .font(FontId::proportional(12.5))
                             .text_color(theme.fg_primary)
+                            .align(egui::Align2::LEFT_CENTER)
                             .hint_text(if text_w >= 140.0 { "Search or user@host…" } else { "Search…" })
                             .desired_width(text_w),
                     )

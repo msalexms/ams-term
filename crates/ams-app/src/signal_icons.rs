@@ -242,14 +242,11 @@ pub fn draw_signal_icon(painter: &Painter, icon: PixelIcon, rect: Rect, tint: Co
             pen.node(19.8, 16.0, 1.9);
         }
         PixelIcon::Tunnel => {
-            // A tunnel mouth with traffic running through it.
-            pen.line(&[(4.5, 19.5), (4.5, 12.0)]);
-            pen.line(&[(19.5, 19.5), (19.5, 12.0)]);
-            pen.arc(12.0, 12.0, 7.5, 180.0, 360.0);
-            pen.line(&[(2.5, 19.5), (21.5, 19.5)]);
-            pen.node(8.0, 15.5, 1.5);
-            pen.line(&[(10.5, 15.5), (15.5, 15.5)]);
-            pen.arrow_head((16.2, 15.5), 1.0, 0.0);
+            // A port here and one on the other side, joined both ways.
+            pen.rrect(3.5, 4.0, 9.5, 10.0, 2.0);
+            pen.line(&[(6.5, 13.5), (6.5, 17.0), (11.0, 17.0)]);
+            pen.line(&[(17.5, 10.5), (17.5, 7.0), (13.0, 7.0)]);
+            pen.node(17.5, 17.0, 3.6);
         }
         PixelIcon::Snippets => {
             // A stack of saved commands: a prompt card in front of another.

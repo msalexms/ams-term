@@ -133,8 +133,9 @@ pub struct CachedChunk {
 
 struct HlCache {
     key: u64,
-    /// The laid-out result for this job at one display scale, so unchanged frames skip layout.
-    galley: Option<(u32, Arc<egui::Galley>)>,
+    /// The laid-out result for this job at one display scale and font texture (see
+    /// `fonts::atlas_generation`), so unchanged frames skip layout.
+    galley: Option<((u32, u64), Arc<egui::Galley>)>,
 }
 
 pub struct EditorDoc {
@@ -3428,11 +3429,11 @@ pub fn render_editor(
                         lang.id.hash(&mut h);
                         theme_key.hash(&mut h);
                         let key = h.finish();
-                        let ppp = ui.ctx().pixels_per_point().to_bits();
+                        let fonts_now = (ui.ctx().pixels_per_point().to_bits(), crate::fonts::atlas_generation(ui.ctx()));
                         if let Some(c) = &doc.hl
                             && c.key == key
                             && let Some((p, g)) = &c.galley
-                            && *p == ppp
+                            && *p == fonts_now
                         {
                             return g.clone();
                         }
@@ -3444,7 +3445,7 @@ pub fn render_editor(
                             syntax::highlight_doc(&mut doc.syn, s, &doc_name, lang, rule.syntax != "auto", &pal, font.clone(), ww)
                         };
                         let galley = ui.fonts_mut(|f| f.layout_job(job));
-                        doc.hl = Some(HlCache { key, galley: Some((ppp, galley.clone())) });
+                        doc.hl = Some(HlCache { key, galley: Some((fonts_now, galley.clone())) });
                         galley
                     };
                     let mut edit = |ui: &mut Ui| {

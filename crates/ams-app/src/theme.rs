@@ -157,6 +157,46 @@ impl AppTheme {
         })
     }
 
+    /// A light theme: window, panels and terminal are all light, because a black terminal in a
+    /// white window left dark text on dark headers and glare around it.
+    /// `bg`: backdrop, panels, raised surfaces, hover, terminal. `ink`: text, muted text, accent,
+    /// second accent, lines.
+    fn light(kind: ThemeName, bg: [u32; 5], ink: [u32; 5], ansi6: [u32; 6]) -> Self {
+        let c = |v: u32| Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
+        let [rail, panel, surface, hover, term] = bg.map(c);
+        let [fg, muted, accent, accent2, line] = ink.map(c);
+        let ansi6 = ansi6.map(c);
+        let lift = |col: Color32| col.lerp_to_gamma(Color32::WHITE, 0.12);
+        let [red, grn, yel, blu, mag, cyn] = ansi6;
+        Self::from_spec(ThemeSpec {
+            kind,
+            is_dark_ui: false,
+            is_dark_term: false,
+            bg_ribbon: panel,
+            bg_rail: rail,
+            bg_panel: panel,
+            bg_surface: surface,
+            bg_hover: hover,
+            bg_terminal: term,
+            tab_active_bg: surface,
+            tab_inactive_bg: panel,
+            fg_primary: fg,
+            fg_muted: muted,
+            term_fg: fg,
+            term_muted: muted,
+            accent,
+            accent_secondary: accent2,
+            border: line,
+            status_ok: grn,
+            status_warn: yel,
+            status_err: red,
+            cursor_bg: accent,
+            selection_bg: Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 56),
+            // Programs use "white" for plain text: on paper that has to be ink.
+            ansi: [fg, red, grn, yel, blu, mag, cyn, muted, muted, lift(red), lift(grn), lift(yel), lift(blu), lift(mag), lift(cyn), fg],
+        })
+    }
+
     /// Default. No brand colour: white on graphite. Colour lives in the terminal.
     pub fn mono_ice() -> Self {
         Self::signal_dark(
@@ -207,51 +247,9 @@ impl AppTheme {
         )
     }
 
-    /// Light sibling: warm paper chassis, the terminal stays a dark screen.
+    /// Warm grey paper with a signal-orange accent.
     pub fn signal_paper() -> Self {
-        Self::from_spec(ThemeSpec {
-            kind: ThemeName::SignalPaper,
-            is_dark_ui: false,
-            is_dark_term: true,
-            bg_ribbon: Color32::from_rgb(0xEE, 0xED, 0xEA),
-            bg_rail: Color32::from_rgb(0xE6, 0xE5, 0xE1),
-            bg_panel: Color32::from_rgb(0xF3, 0xF2, 0xEF),
-            bg_surface: Color32::from_rgb(0xFF, 0xFF, 0xFE),
-            bg_hover: Color32::from_rgb(0xE4, 0xE3, 0xDE),
-            bg_terminal: Color32::from_rgb(0x0D, 0x0E, 0x10),
-            tab_active_bg: Color32::from_rgb(0xFF, 0xFF, 0xFE),
-            tab_inactive_bg: Color32::from_rgb(0xEE, 0xED, 0xEA),
-            fg_primary: Color32::from_rgb(0x17, 0x18, 0x1A),
-            fg_muted: Color32::from_rgb(0x6C, 0x6D, 0x73),
-            term_fg: Color32::from_rgb(0xDD, 0xDE, 0xE2),
-            term_muted: Color32::from_rgb(0x7A, 0x7B, 0x82),
-            accent: Color32::from_rgb(0xE8, 0x55, 0x14),
-            accent_secondary: Color32::from_rgb(0x2F, 0x7F, 0x74),
-            border: Color32::from_rgb(0xD8, 0xD7, 0xD2),
-            status_ok: Color32::from_rgb(0x1F, 0x8A, 0x4C),
-            status_warn: Color32::from_rgb(0xB9, 0x72, 0x0C),
-            status_err: Color32::from_rgb(0xC9, 0x3A, 0x33),
-            cursor_bg: Color32::from_rgb(0xFF, 0x6B, 0x2C),
-            selection_bg: Color32::from_rgba_unmultiplied(0xFF, 0x6B, 0x2C, 78),
-            ansi: [
-                Color32::from_rgb(0x1A, 0x1B, 0x1E),
-                Color32::from_rgb(0xF0, 0x61, 0x5A),
-                Color32::from_rgb(0x58, 0xC7, 0x87),
-                Color32::from_rgb(0xF2, 0xB8, 0x4B),
-                Color32::from_rgb(0x6A, 0xA4, 0xF5),
-                Color32::from_rgb(0xC7, 0x92, 0xEA),
-                Color32::from_rgb(0x5C, 0xC8, 0xD6),
-                Color32::from_rgb(0xD4, 0xD5, 0xD9),
-                Color32::from_rgb(0x5A, 0x5B, 0x62),
-                Color32::from_rgb(0xFF, 0x7B, 0x72),
-                Color32::from_rgb(0x7B, 0xE0, 0xA0),
-                Color32::from_rgb(0xFF, 0xD0, 0x70),
-                Color32::from_rgb(0x8D, 0xBB, 0xFF),
-                Color32::from_rgb(0xDD, 0xA9, 0xFF),
-                Color32::from_rgb(0x84, 0xDC, 0xE8),
-                Color32::from_rgb(0xFF, 0xFF, 0xFF),
-            ],
-        })
+        Self::light(ThemeName::SignalPaper, [0xE5E2DB, 0xF6F4F0, 0xFFFFFF, 0xE9E6DF, 0xFCFBF9], [0x1E1C19, 0x656058, 0xC2410C, 0x1F766C, 0xD5D0C6], [0xB42318, 0x2F7034, 0x8A5A00, 0x1D5FA8, 0x8A3FA0, 0x0F7078])
     }
 
     /// Cupertino Dark theme: layered graphite, crisp hairlines,
@@ -332,34 +330,9 @@ impl AppTheme {
         }
     }
 
-    /// Authentic MobaXterm signature look: crisp neutral silver-gray chrome + pure dark terminal.
+    /// Cool blue-grey with a petrol accent.
     pub fn moba_classic() -> Self {
-        Self {
-            kind: ThemeName::MobaClassic,
-            is_dark_ui: false,
-            is_dark_term: true,
-            bg_ribbon: Color32::from_rgb(236, 236, 238),
-            bg_rail: Color32::from_rgb(222, 222, 225),
-            bg_panel: Color32::from_rgb(242, 242, 244),
-            bg_surface: Color32::from_rgb(255, 255, 255),
-            bg_hover: Color32::from_rgb(218, 218, 222),
-            bg_terminal: Color32::from_rgb(18, 18, 19),
-            tab_active_bg: Color32::from_rgb(18, 18, 19),
-            tab_inactive_bg: Color32::from_rgb(226, 226, 229),
-            fg_primary: Color32::from_rgb(30, 30, 32),
-            fg_muted: Color32::from_rgb(98, 98, 104),
-            term_fg: Color32::from_rgb(230, 230, 232),
-            term_muted: Color32::from_rgb(142, 142, 148),
-            accent: Color32::from_rgb(206, 118, 22),
-            accent_secondary: Color32::from_rgb(29, 142, 68),
-            border: Color32::from_rgb(196, 196, 200),
-            status_ok: Color32::from_rgb(29, 142, 68),
-            status_warn: Color32::from_rgb(206, 118, 22),
-            status_err: Color32::from_rgb(204, 48, 48),
-            cursor_bg: Color32::from_rgb(224, 145, 50),
-            selection_bg: Color32::from_rgba_unmultiplied(224, 145, 50, 68),
-            ansi: Self::dark_ansi(),
-        }
+        Self::light(ThemeName::MobaClassic, [0xD9E1EA, 0xF1F5F9, 0xFFFFFF, 0xE1E8F0, 0xFAFCFE], [0x17212B, 0x52606F, 0x0B6E8A, 0x2B7A4B, 0xC5D0DC], [0xB3261E, 0x1F7A3A, 0x8A5A00, 0x1A5FB4, 0x7D3FA6, 0x0B6E8A])
     }
 
     /// Ultra-minimalist matte black and steel chrome.
@@ -392,50 +365,9 @@ impl AppTheme {
         }
     }
 
+    /// Neutral white with an amber accent.
     pub fn paper_light() -> Self {
-        Self {
-            kind: ThemeName::PaperLight,
-            is_dark_ui: false,
-            is_dark_term: false,
-            bg_ribbon: Color32::from_rgb(236, 236, 238),
-            bg_rail: Color32::from_rgb(224, 224, 227),
-            bg_panel: Color32::from_rgb(244, 244, 246),
-            bg_surface: Color32::from_rgb(255, 255, 255),
-            bg_hover: Color32::from_rgb(222, 222, 226),
-            bg_terminal: Color32::from_rgb(252, 252, 252),
-            tab_active_bg: Color32::from_rgb(252, 252, 252),
-            tab_inactive_bg: Color32::from_rgb(228, 228, 231),
-            fg_primary: Color32::from_rgb(28, 28, 30),
-            fg_muted: Color32::from_rgb(104, 104, 110),
-            term_fg: Color32::from_rgb(28, 28, 30),
-            term_muted: Color32::from_rgb(104, 104, 110),
-            accent: Color32::from_rgb(196, 110, 18),
-            accent_secondary: Color32::from_rgb(22, 138, 66),
-            border: Color32::from_rgb(200, 200, 204),
-            status_ok: Color32::from_rgb(22, 138, 66),
-            status_warn: Color32::from_rgb(196, 110, 18),
-            status_err: Color32::from_rgb(204, 48, 48),
-            cursor_bg: Color32::from_rgb(196, 110, 18),
-            selection_bg: Color32::from_rgba_unmultiplied(196, 110, 18, 52),
-            ansi: [
-                Color32::from_rgb(36, 36, 38),
-                Color32::from_rgb(196, 40, 40),
-                Color32::from_rgb(32, 132, 58),
-                Color32::from_rgb(172, 102, 10),
-                Color32::from_rgb(36, 98, 176),
-                Color32::from_rgb(142, 62, 168),
-                Color32::from_rgb(20, 120, 130),
-                Color32::from_rgb(112, 112, 118),
-                Color32::from_rgb(82, 82, 88),
-                Color32::from_rgb(220, 58, 58),
-                Color32::from_rgb(44, 160, 76),
-                Color32::from_rgb(198, 122, 14),
-                Color32::from_rgb(54, 122, 204),
-                Color32::from_rgb(168, 82, 198),
-                Color32::from_rgb(28, 148, 158),
-                Color32::from_rgb(18, 18, 20),
-            ],
-        }
+        Self::light(ThemeName::PaperLight, [0xE4E4E8, 0xF6F6F8, 0xFFFFFF, 0xE8E8ED, 0xFFFFFF], [0x1C1C1E, 0x62626A, 0xB45309, 0x16803F, 0xD3D3DA], [0xC42828, 0x1F7D38, 0x8F5B00, 0x2462B0, 0x8E3EA8, 0x14737D])
     }
 
     fn dark_ansi() -> [Color32; 16] {
@@ -472,13 +404,8 @@ impl AppTheme {
 
     /// Readable ink for text/icons painted on top of an accent-filled surface.
     pub fn on_accent(&self) -> Color32 {
-        let a = self.accent;
-        let lum = 0.2126 * a.r() as f32 + 0.7152 * a.g() as f32 + 0.0722 * a.b() as f32;
-        if lum > 150.0 {
-            Color32::from_rgb(0x0E, 0x0E, 0x10)
-        } else {
-            Color32::WHITE
-        }
+        // White as long as it can be read: dark ink on a mid blue looks switched off.
+        if contrast(Color32::WHITE, self.accent) >= 3.0 { Color32::WHITE } else { Color32::from_rgb(0x0E, 0x0E, 0x10) }
     }
 
     /// Fill and outline of a secondary button. Taken from the text colour, so that it stands
@@ -715,50 +642,9 @@ impl AppTheme {
         })
     }
 
+    /// The greys and navy of a classic Windows desktop.
     fn win2k_steel() -> Self {
-        Self::from_spec(ThemeSpec {
-            kind: ThemeName::Win2kSteel,
-            is_dark_ui: false,
-            is_dark_term: true,
-            bg_ribbon: Color32::from_rgb(0xD4, 0xD0, 0xC8),
-            bg_rail: Color32::from_rgb(0xC5, 0xC0, 0xB6),
-            bg_panel: Color32::from_rgb(0xDF, 0xDC, 0xD4),
-            bg_surface: Color32::from_rgb(0xED, 0xEB, 0xE6),
-            bg_hover: Color32::from_rgb(0xCC, 0xC7, 0xBC),
-            bg_terminal: Color32::from_rgb(0x0D, 0x0E, 0x10),
-            tab_active_bg: Color32::from_rgb(0x0D, 0x0E, 0x10),
-            tab_inactive_bg: Color32::from_rgb(0xC8, 0xC3, 0xB9),
-            fg_primary: Color32::from_rgb(0x1B, 0x1B, 0x1B),
-            fg_muted: Color32::from_rgb(0x55, 0x52, 0x4B),
-            term_fg: Color32::from_rgb(0xE4, 0xE4, 0xE0),
-            term_muted: Color32::from_rgb(0x8E, 0x8E, 0x88),
-            accent: Color32::from_rgb(0x2B, 0x4C, 0x7E),
-            accent_secondary: Color32::from_rgb(0x3F, 0x7C, 0xAC),
-            border: Color32::from_rgb(0x9E, 0x99, 0x8E),
-            status_ok: Color32::from_rgb(0x1E, 0x7A, 0x3E),
-            status_warn: Color32::from_rgb(0xB8, 0x6B, 0x14),
-            status_err: Color32::from_rgb(0xB8, 0x29, 0x25),
-            cursor_bg: Color32::from_rgb(0xE8, 0xB9, 0x54),
-            selection_bg: Color32::from_rgba_unmultiplied(0x2B, 0x4C, 0x7E, 108),
-            ansi: [
-                Color32::from_rgb(0x1B, 0x1D, 0x21),
-                Color32::from_rgb(0xC9, 0x3B, 0x36),
-                Color32::from_rgb(0x3C, 0xA3, 0x5B),
-                Color32::from_rgb(0xD4, 0x9A, 0x2A),
-                Color32::from_rgb(0x3B, 0x6C, 0xB7),
-                Color32::from_rgb(0x9E, 0x59, 0xB5),
-                Color32::from_rgb(0x2E, 0x9A, 0x9E),
-                Color32::from_rgb(0xC8, 0xC8, 0xC2),
-                Color32::from_rgb(0x6B, 0x6E, 0x75),
-                Color32::from_rgb(0xEF, 0x53, 0x50),
-                Color32::from_rgb(0x5F, 0xD3, 0x83),
-                Color32::from_rgb(0xF2, 0xC2, 0x4B),
-                Color32::from_rgb(0x5C, 0x96, 0xE8),
-                Color32::from_rgb(0xC4, 0x7E, 0xE0),
-                Color32::from_rgb(0x4C, 0xCA, 0xD0),
-                Color32::from_rgb(0xF4, 0xF4, 0xEE),
-            ],
-        })
+        Self::light(ThemeName::Win2kSteel, [0xCBC7BD, 0xE9E6DF, 0xF8F7F3, 0xDAD6CC, 0xFFFFFF], [0x16161A, 0x57534A, 0x1F3F7A, 0x2F6E99, 0xACA698], [0xA31515, 0x1B6E2E, 0x7A5200, 0x1F3F9A, 0x7A2D8C, 0x0B6B70])
     }
 
     fn thinkpad_crimson() -> Self {
@@ -875,7 +761,7 @@ impl AppTheme {
             border: Color32::from_rgb(0x43, 0x4C, 0x5E),
             status_ok: Color32::from_rgb(0xA3, 0xBE, 0x8C),
             status_warn: Color32::from_rgb(0xD0, 0x87, 0x70),
-            status_err: Color32::from_rgb(0xBF, 0x61, 0x6A),
+            status_err: Color32::from_rgb(0xE0, 0x7A, 0x84),
             cursor_bg: Color32::from_rgb(0xEB, 0xCB, 0x8B),
             selection_bg: Color32::from_rgba_unmultiplied(0x88, 0xC0, 0xD0, 68),
             ansi: [
@@ -899,50 +785,9 @@ impl AppTheme {
         })
     }
 
+    /// Sepia, easy on the eyes for long sessions.
     fn warm_parchment() -> Self {
-        Self::from_spec(ThemeSpec {
-            kind: ThemeName::WarmParchment,
-            is_dark_ui: false,
-            is_dark_term: true,
-            bg_ribbon: Color32::from_rgb(0xEC, 0xE7, 0xDC),
-            bg_rail: Color32::from_rgb(0xDE, 0xD8, 0xCA),
-            bg_panel: Color32::from_rgb(0xF3, 0xEF, 0xE6),
-            bg_surface: Color32::from_rgb(0xFC, 0xFB, 0xF7),
-            bg_hover: Color32::from_rgb(0xDF, 0xD9, 0xCA),
-            bg_terminal: Color32::from_rgb(0x16, 0x15, 0x13),
-            tab_active_bg: Color32::from_rgb(0x16, 0x15, 0x13),
-            tab_inactive_bg: Color32::from_rgb(0xDF, 0xD9, 0xCA),
-            fg_primary: Color32::from_rgb(0x26, 0x23, 0x1F),
-            fg_muted: Color32::from_rgb(0x6B, 0x64, 0x5A),
-            term_fg: Color32::from_rgb(0xED, 0xE8, 0xDE),
-            term_muted: Color32::from_rgb(0x96, 0x8E, 0x82),
-            accent: Color32::from_rgb(0xC4, 0x6A, 0x1C),
-            accent_secondary: Color32::from_rgb(0x5F, 0x8B, 0x8B),
-            border: Color32::from_rgb(0xC5, 0xBE, 0xB0),
-            status_ok: Color32::from_rgb(0x2A, 0x82, 0x45),
-            status_warn: Color32::from_rgb(0xB8, 0x65, 0x16),
-            status_err: Color32::from_rgb(0xB8, 0x35, 0x30),
-            cursor_bg: Color32::from_rgb(0xE6, 0xB4, 0x50),
-            selection_bg: Color32::from_rgba_unmultiplied(0xC4, 0x6A, 0x1C, 90),
-            ansi: [
-                Color32::from_rgb(0x24, 0x22, 0x1E),
-                Color32::from_rgb(0xD4, 0x5B, 0x4E),
-                Color32::from_rgb(0x78, 0xB3, 0x64),
-                Color32::from_rgb(0xE6, 0xB4, 0x50),
-                Color32::from_rgb(0x6B, 0x99, 0xC4),
-                Color32::from_rgb(0xB8, 0x7E, 0xB5),
-                Color32::from_rgb(0x64, 0xB0, 0xA8),
-                Color32::from_rgb(0xDD, 0xD6, 0xC8),
-                Color32::from_rgb(0x6B, 0x65, 0x5B),
-                Color32::from_rgb(0xEE, 0x78, 0x6B),
-                Color32::from_rgb(0x93, 0xCC, 0x7F),
-                Color32::from_rgb(0xF4, 0xC9, 0x6C),
-                Color32::from_rgb(0x8A, 0xB4, 0xDE),
-                Color32::from_rgb(0xD1, 0x9A, 0xCF),
-                Color32::from_rgb(0x80, 0xC9, 0xC1),
-                Color32::from_rgb(0xF5, 0xF1, 0xE8),
-            ],
-        })
+        Self::light(ThemeName::WarmParchment, [0xE6DAC1, 0xF5ECDA, 0xFDF8EC, 0xEBDFC7, 0xFBF4E4], [0x35291B, 0x6F5F48, 0xA0440C, 0x5C6F1E, 0xD2C3A3], [0xA8301F, 0x56691A, 0x855600, 0x2B5F86, 0x86406F, 0x24695F])
     }
 
     fn obsidian_copper() -> Self {
@@ -1038,51 +883,9 @@ impl AppTheme {
         })
     }
 
+    /// Silver and white with the system blue.
     pub fn cupertino_silver() -> Self {
-        Self::from_spec(ThemeSpec {
-            kind: ThemeName::CupertinoSilver,
-            is_dark_ui: false,
-            is_dark_term: true,
-            bg_ribbon: Color32::from_rgb(0xEE, 0xF1, 0xF6),
-            bg_rail: Color32::from_rgb(0xE5, 0xE9, 0xF0),
-            bg_panel: Color32::from_rgb(0xF5, 0xF7, 0xFA),
-            bg_surface: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-            bg_hover: Color32::from_rgb(0xE3, 0xE8, 0xF1),
-            bg_terminal: Color32::from_rgb(0x10, 0x13, 0x19),
-            tab_active_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-            tab_inactive_bg: Color32::from_rgb(0xEE, 0xF1, 0xF6),
-            fg_primary: Color32::from_rgb(0x1C, 0x1F, 0x26),
-            fg_muted: Color32::from_rgb(0x69, 0x73, 0x86),
-            term_fg: Color32::from_rgb(0xF2, 0xF5, 0xFA),
-            term_muted: Color32::from_rgb(0x8A, 0x93, 0xA6),
-            accent: Color32::from_rgb(0x00, 0x7A, 0xFF),
-            accent_secondary: Color32::from_rgb(0x28, 0xCD, 0x41),
-            border: Color32::from_rgb(0xD6, 0xDD, 0xE8),
-            status_ok: Color32::from_rgb(0x28, 0xCD, 0x41),
-            status_warn: Color32::from_rgb(0xFF, 0x9F, 0x0A),
-            status_err: Color32::from_rgb(0xFF, 0x3B, 0x30),
-            cursor_bg: Color32::from_rgb(0x00, 0x7A, 0xFF),
-            selection_bg: Color32::from_rgba_unmultiplied(0x00, 0x7A, 0xFF, 96),
-            // Apple accessible system ANSI palette
-            ansi: [
-                Color32::from_rgb(0x22, 0x2D, 0x40),
-                Color32::from_rgb(0xFF, 0x45, 0x3A),
-                Color32::from_rgb(0x30, 0xD1, 0x58),
-                Color32::from_rgb(0xFF, 0x9F, 0x0A),
-                Color32::from_rgb(0x0A, 0x84, 0xFF),
-                Color32::from_rgb(0x5E, 0x5C, 0xE6),
-                Color32::from_rgb(0x5A, 0xC8, 0xFA),
-                Color32::from_rgb(0xE5, 0xEA, 0xF2),
-                Color32::from_rgb(0x63, 0x6E, 0x82),
-                Color32::from_rgb(0xFF, 0x69, 0x61),
-                Color32::from_rgb(0x5D, 0xE2, 0x7A),
-                Color32::from_rgb(0xFF, 0xD6, 0x0A),
-                Color32::from_rgb(0x40, 0x9C, 0xFF),
-                Color32::from_rgb(0x89, 0x88, 0xF3),
-                Color32::from_rgb(0x70, 0xD7, 0xFF),
-                Color32::from_rgb(0xFF, 0xFF, 0xFF),
-            ],
-        })
+        Self::light(ThemeName::CupertinoSilver, [0xE0E4EB, 0xF4F6F9, 0xFFFFFF, 0xE6EAF1, 0xFFFFFF], [0x1B1E25, 0x5B6474, 0x0066D6, 0x1E8038, 0xCFD6E1], [0xC9252D, 0x1E7D36, 0x955A00, 0x0066D6, 0x6B4BD1, 0x0E7490])
     }
 
     fn from_spec(spec: ThemeSpec) -> Self {
@@ -1296,6 +1099,39 @@ mod tests {
     }
 
     #[test]
+    fn text_can_be_read_in_every_theme() {
+        let mut bad = Vec::new();
+        for name in ThemeName::ALL {
+            let t = AppTheme::from_name(name);
+            let mut need = |what: &str, ink: Color32, on: Color32, min: f32| {
+                let r = contrast(ink, on);
+                if r < min {
+                    bad.push(format!("{name:?}: {what} {r:.2} < {min}"));
+                }
+            };
+            for (place, bg) in [("backdrop", t.bg_rail), ("panel", t.bg_panel), ("surface", t.bg_surface), ("hover", t.bg_hover)] {
+                need(&format!("text on {place}"), t.fg_primary, bg, 7.0);
+            }
+            for (place, bg) in [("backdrop", t.bg_rail), ("panel", t.bg_panel), ("surface", t.bg_surface)] {
+                need(&format!("muted text on {place}"), t.fg_muted, bg, 3.6);
+            }
+            need("terminal text", t.term_fg, t.bg_terminal, 7.0);
+            need("panel text on the terminal", t.fg_primary, t.bg_terminal, 7.0);
+            need("muted text on the terminal", t.fg_muted, t.bg_terminal, 3.6);
+            need("terminal muted", t.term_muted, t.bg_terminal, 3.6);
+            need("accent", t.accent, t.bg_surface, 3.0);
+            need("text on the accent", t.on_accent(), t.accent, 3.0);
+            for (what, c) in [("ok", t.status_ok), ("warning", t.status_warn), ("error", t.status_err)] {
+                need(what, c, t.bg_surface, 3.0);
+            }
+            for i in (1..=6).chain(9..=14) {
+                need(&format!("terminal color {i}"), t.ansi[i], t.bg_terminal, 3.0);
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    #[test]
     fn all_themes_construct_and_cycle_cleanly() {
         assert_eq!(ThemeName::ALL.len(), 21);
 
@@ -1317,7 +1153,7 @@ mod tests {
                         | ThemeName::CupertinoSilver
                 )
             );
-            assert_eq!(built.is_dark_term, expected != ThemeName::PaperLight);
+            assert_eq!(built.is_dark_term, built.is_dark_ui, "window and terminal go together");
             cur = cur.next();
         }
         assert_eq!(cur, ThemeName::MonoIce);
@@ -1358,6 +1194,19 @@ mod tests {
         assert!(bot_right.r() > top_left.r(), "purple glow: {bot_right:?}");
         assert_ne!(top_left, bot_right);
     }
+}
+
+/// WCAG contrast between two opaque colours: 1 (the same) to 21 (black on white).
+fn contrast(a: Color32, b: Color32) -> f32 {
+    let lum = |c: Color32| {
+        let f = |v: u8| {
+            let v = v as f32 / 255.0;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
+    };
+    let (a, b) = (lum(a), lum(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
 /// Themes split into (dark, light) groups, keeping their usual order.

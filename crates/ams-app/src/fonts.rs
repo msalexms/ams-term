@@ -8,6 +8,26 @@ pub fn label_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("ams_label".into()))
 }
 
+/// Changes each time egui starts its font texture again: when it fills up, and when a theme changes
+/// how glyphs are drawn. Galleys kept from an earlier generation point at glyphs that are gone.
+/// To be asked in every pass; a pass without it may count as a change.
+pub fn atlas_generation(ctx: &egui::Context) -> u64 {
+    // egui drops its own galleys at the same time, so a text that comes back as another galley
+    // gives it away. How full the texture is doesn't: a new one can look as full as the old.
+    type Seen = (u64, u64, Option<Arc<egui::Galley>>);
+    let id = egui::Id::NULL.with(("ams_font_atlas", ctx.viewport_id()));
+    let pass = ctx.cumulative_pass_nr();
+    let (seen_pass, mut generation, probe) = ctx.data(|d| d.get_temp::<Seen>(id)).unwrap_or_default();
+    if probe.is_none() || seen_pass != pass {
+        let now = ctx.fonts_mut(|f| f.layout_no_wrap("a".to_owned(), FontId::proportional(12.0), egui::Color32::WHITE));
+        if !probe.is_some_and(|p| Arc::ptr_eq(&p, &now)) {
+            generation += 1;
+        }
+        ctx.data_mut(|d| d.insert_temp(id, (pass, generation, Some(now))));
+    }
+    generation
+}
+
 /// OpenMono (Anomaly, SIL OFL 1.1) — bundled so the terminal looks identical everywhere.
 static OPEN_MONO_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/OpenMono-Regular.ttf");
 
@@ -190,4 +210,40 @@ pub fn bold(ctx: &egui::Context) -> FontFamily {
     ctx.set_fonts(fonts);
     ctx.request_repaint();
     FontFamily::Proportional
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_font_texture_starts_a_new_generation() {
+        let ctx = egui::Context::default();
+        let frame = |size: f32| {
+            let mut generation = 0;
+            let input = egui::RawInput { max_texture_side: Some(1024), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                generation = atlas_generation(ui.ctx());
+                if size > 0.0 {
+                    let _ = ui.painter().layout_no_wrap("ABCDEFGHIJKLMNOPQRSTUVWXYZ".into(), FontId::proportional(size), egui::Color32::WHITE);
+                }
+            });
+            out.textures_delta.clear();
+            generation
+        };
+        let first = frame(12.0);
+        assert_eq!(frame(12.0), first, "the same text again changes nothing");
+        assert_eq!(frame(12.0), first);
+        let last = (0..40).map(|i| frame(60.0 + i as f32)).last().unwrap();
+        assert!(last > first, "hundreds of big glyphs do not fit");
+
+        // From dark to light, with few glyphs in the texture.
+        ctx.set_visuals(egui::Visuals::dark());
+        frame(12.0);
+        let dark = frame(12.0);
+        assert_eq!(frame(12.0), dark);
+        ctx.set_visuals(egui::Visuals::light());
+        frame(12.0);
+        assert!(frame(12.0) > dark, "light themes draw their glyphs differently");
+    }
 }

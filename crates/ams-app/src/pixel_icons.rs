@@ -439,6 +439,12 @@ impl PixelIconAtlas {
         draw_file_glyph(painter, FileGlyph::of(name), rect, tint);
     }
 
+    /// Box for the dock's icons. The Signal glyphs leave a margin inside theirs, so they need a
+    /// bigger one to look the same size as the other packs.
+    pub fn dock_icon_size(&self, size: f32) -> f32 {
+        if self.active_pack == IconPack::Signal { size * 1.2 } else { size }
+    }
+
     /// Paints an icon in an explicit semantic color when the active pack supports
     /// tinting (Cupertino SF). Legacy pixel-art packs keep their original palette.
     pub fn paint_colored(&self, painter: &egui::Painter, icon: PixelIcon, rect: Rect, color: Color32) {

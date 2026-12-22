@@ -1,232 +1,123 @@
-//! First-run welcome tour and the "What's new" note shown once after an update.
+//! The "What's new" note shown once after an update. The guided tour is in `tour.rs`.
 
-use std::collections::BTreeMap;
-
-use egui::{Align, Align2, Context, CornerRadius, RichText, Stroke, Ui, Vec2};
+use egui::{Align2, Color32, Context, CornerRadius, FontId, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 
 use crate::actions::AppAction;
-use crate::keymap::shortcut_text;
+use crate::pixel_icons::{PixelIcon, PixelIconAtlas};
 use crate::theme::AppTheme;
+use crate::tour::{alpha, button_right, ease, glow, paint_stage};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GuideKind {
-    Welcome,
+    Tour,
     WhatsNew,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct GuideState {
-    pub kind: GuideKind,
-    pub page: usize,
-}
-
-impl GuideState {
-    pub fn new(kind: GuideKind) -> Self {
-        Self { kind, page: 0 }
-    }
-}
-
-/// Highlights of the current version, shown once after an update.
-pub const WHATS_NEW: &[(&str, &str)] = &[
-    ("More files open in the editor", "PDFs, video, audio, more image formats and binaries (as a hex view), local or on a server. Markdown opens rendered; Ctrl+Shift+V switches to the text. The status bar changes the text encoding."),
-    ("Terminals", "Right-click a local shell to open it as administrator. Commands have some space around them (Settings → Terminal), and selected text on the line you are typing can be erased with Backspace."),
-    ("Files on every local terminal", "PowerShell, Command Prompt and Git Bash tabs have a Files panel too, and each kind of file has its own icon. Ctrl+click a bookmark takes the terminal to that folder."),
-    ("Back where you left off", "Tabs reopen in the folder they were in, with their open files. Session folders fold, and sessions can be dragged between them."),
-    ("AI agents", "Agents can run commands apart from your terminal, follow logs and sync folders. The AI Hub shows each request and its answer, and you choose which tools they get."),
-    ("Lighter", "Less than half the memory and CPU of the previous version, and smoother with busy terminals."),
+/// Highlights of the current version, shown once after an update: icon, title and what it does.
+const WHATS_NEW: [(PixelIcon, &str, &str); 6] = [
+    (PixelIcon::Play, "A guided tour", "Ten short scenes with everything the app can do. It stays in Settings → About."),
+    (PixelIcon::Settings, "Bars at your size", "Bigger, clearer icons. Set the size of the dock and of the top bar in Settings → Appearance."),
+    (PixelIcon::StarOutline, "New light themes", "All six redone, now light in the terminal too, with colours that read well."),
+    (PixelIcon::SshServer, "Simpler session dialog", "Only what a session needs. Paste user@host:port and the fields fill in."),
+    (PixelIcon::ShellPowerShell, "It remembers your commands", "Start typing one you used before and the rest shows in grey: Tab writes it."),
+    (PixelIcon::AiRobot, "Agents under control", "The AI Hub shows each request and its answer, and you choose which tools they get."),
 ];
 
-struct Page {
-    title: &'static str,
-    lines: Vec<(String, String)>,
-}
+/// Draws the note. Talks to the app through `actions`.
+pub fn render_whats_new(ctx: &Context, open: &mut bool, atlas: &PixelIconAtlas, theme: &AppTheme, win_btn: Vec2, actions: &mut Vec<AppAction>) {
+    if !*open {
+        return;
+    }
+    let mut finish = ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Enter));
+    let mut tour = false;
 
-fn pages(keys: &BTreeMap<String, String>) -> Vec<Page> {
-    let k = |id: &str| {
-        let t = shortcut_text(keys, id);
-        if t.is_empty() { "(unassigned)".to_string() } else { t }
-    };
-    vec![
-        Page {
-            title: "Welcome to AMS Term",
-            lines: vec![
-                ("Terminals".into(), "Local shells (PowerShell, WSL…) and SSH servers, in tabs and split panes.".into()),
-                ("Files".into(), format!("Browse and edit the files of a server without leaving the window. Open the panel with {}.", k("sftp.toggle"))),
-                ("Editor".into(), "A fast built-in editor that also opens huge log files.".into()),
-                ("AI agents".into(), "Optional: let AI tools drive your terminals through a local server (Settings → AI agents).".into()),
-            ],
-        },
-        Page {
-            title: "Connect to a server",
-            lines: vec![
-                ("Add one".into(), "Press the + in the Sessions panel, fill in host, user and how you log in. 'Test connection' checks it before you save.".into()),
-                ("Already use OpenSSH?".into(), "Import your hosts from ~/.ssh/config in one click (Sessions panel menu, or Settings → Sessions).".into()),
-                ("Stay organised".into(), "Folders, favourites (star) and colour labels — right-click a session to colour it or move it to a folder. Red for production is a good habit.".into()),
-                ("Safe by default".into(), "Passwords go to the Windows credential vault, never to a file. Each server's key is remembered and a change is refused (Settings → Sessions → Trusted servers).".into()),
-            ],
-        },
-        Page {
-            title: "Files and editor",
-            lines: vec![
-                ("Select".into(), "Click, Ctrl-click, Shift-click, or drag a box over files and folders.".into()),
-                ("Right-click".into(), "Open, download, rename, cut/copy/paste, permissions, properties, delete… Drag a file onto a folder to move it.".into()),
-                ("In the terminal".into(), "Ctrl+click a file path in the output to open it in the editor.".into()),
-                ("Big logs".into(), "Ctrl+G goes to a line or a time; the ERROR / WARN buttons in the find bar jump between problems; Filter puts matching lines in a new tab.".to_string()),
-            ],
-        },
-        Page {
-            title: "Keyboard shortcuts",
-            lines: vec![
-                (k("palette"), "Command palette — find anything".into()),
-                (k("tab.new"), "New tab".into()),
-                (format!("{} / {}", k("tab.next"), k("tab.prev")), "Next / previous tab".into()),
-                (k("pane.split_h"), "Split the pane".into()),
-                (k("find.terminal"), "Find in the terminal".into()),
-                (k("settings"), "Settings (every shortcut can be changed there)".into()),
-            ],
-        },
-    ]
-}
-
-/// Draws the guide. Returns nothing; talks to the app through `actions`.
-pub fn render_guide(
-    ctx: &Context,
-    state: &mut Option<GuideState>,
-    keys: &BTreeMap<String, String>,
-    theme: &AppTheme,
-    actions: &mut Vec<AppAction>,
-) {
-    let Some(mut st) = *state else { return };
-    let whats_new = st.kind == GuideKind::WhatsNew;
-    let pages = if whats_new { Vec::new() } else { pages(keys) };
-    let last = if whats_new { 0 } else { pages.len() - 1 };
-    st.page = st.page.min(last);
-
-    let mut finish = false;
-    let mut action: Option<AppAction> = None;
-    let mut step: i32 = 0;
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        finish = true;
+    // It comes in once and then stays still, so it costs nothing while it is read.
+    let now = ctx.input(|i| i.time);
+    let since_id = Id::unique("ams_whats_new_since");
+    let since = ctx.data_mut(|d| *d.get_temp_mut_or(since_id, now));
+    let t = (now - since) as f32;
+    if t < 1.0 {
+        ctx.request_repaint();
     }
 
-    egui::Window::new("ams_guide")
-        .title_bar(false)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-        .fixed_size(Vec2::new(520.0, 0.0))
-        .frame(
-            egui::Frame::new()
-                .fill(theme.bg_surface)
-                .stroke(Stroke::new(1.0, theme.border))
-                .corner_radius(CornerRadius::same(14))
-                .inner_margin(egui::Margin::same(22)),
-        )
-        .show(ctx, |ui| {
-            ui.set_min_width(476.0);
-            let title = if whats_new { "What's new" } else { pages[st.page].title };
-            ui.label(RichText::new(title).size(19.0).strong().color(theme.fg_primary));
-            if whats_new {
-                ui.label(
-                    RichText::new(format!("AMS Term {}", env!("CARGO_PKG_VERSION")))
-                        .size(11.5)
-                        .color(theme.fg_muted),
-                );
-            } else {
-                ui.label(
-                    RichText::new(format!("Step {} of {}", st.page + 1, pages.len()))
-                        .size(11.0)
-                        .color(theme.fg_muted),
-                );
-            }
-            ui.add_space(12.0);
-            if whats_new {
-                for (head, body) in WHATS_NEW {
-                    row(ui, head, body, theme, false);
-                }
-            } else {
-                let mono = st.page == last;
-                for (head, body) in &pages[st.page].lines {
-                    row(ui, head, body, theme, mono);
-                }
-            }
-            ui.add_space(14.0);
-            ui.horizontal(|ui| {
-                if !whats_new {
-                    if ui.small_button("Skip").clicked() {
-                        finish = true;
-                    }
-                    ui.add_space(8.0);
-                    for i in 0..pages.len() {
-                        let c = if i == st.page { theme.accent } else { theme.border };
-                        let (r, _) = ui.allocate_exact_size(Vec2::splat(9.0), egui::Sense::hover());
-                        ui.painter().circle_filled(r.center(), 3.5, c);
-                    }
-                }
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if whats_new {
-                        if accent_button(ui, "Got it", theme) {
-                            finish = true;
-                        }
-                    } else if st.page == last {
-                        if accent_button(ui, "Start", theme) {
-                            finish = true;
-                        }
-                        if ui.button("Add a server").clicked() {
-                            action = Some(AppAction::OpenSessionEditor(None));
-                            finish = true;
-                        }
-                        if ui.button("Import ~/.ssh/config").clicked() {
-                            action = Some(AppAction::ImportSshConfig);
-                            finish = true;
-                        }
-                    } else {
-                        if accent_button(ui, "Next", theme) {
-                            step = 1;
-                        }
-                        if st.page > 0 && ui.button("Back").clicked() {
-                            step = -1;
-                        }
-                    }
-                });
-            });
-        });
+    let screen = ctx.content_rect();
+    egui::Area::new(Id::unique("ams_whats_new")).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
+        // Takes the clicks meant for the app behind.
+        ui.allocate_rect(screen, Sense::click_and_drag());
+        ui.painter().rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(if theme.is_dark_ui { 150 } else { 90 }));
+        crate::app::overlay_title_bar(ui, theme, win_btn);
 
-    if step != 0 {
-        st.page = (st.page as i32 + step).clamp(0, last as i32) as usize;
-    }
-    if let Some(a) = action {
-        actions.push(a);
-    }
-    if finish {
-        actions.push(AppAction::GuideDone);
-        *state = None;
-    } else {
-        *state = Some(st);
-    }
-}
+        let (pad, gap, tile) = (26.0, 10.0, 38.0);
+        let w = (screen.width() - 48.0).clamp(520.0, 780.0);
+        let cell_w = ((w - pad * 2.0 - gap) * 0.5).floor();
+        let texts: Vec<_> = WHATS_NEW
+            .iter()
+            .map(|(_, _, body)| ui.painter().layout(body.to_string(), FontId::proportional(12.0), theme.fg_muted, cell_w - tile - 40.0))
+            .collect();
+        let cell_h = texts.iter().map(|g| g.size().y).fold(0.0, f32::max) + 46.0;
+        let grid_h = cell_h * 3.0 + gap * 2.0;
+        let head_h = (screen.height() - 32.0 - grid_h - 106.0).clamp(84.0, 156.0);
+        let card = Rect::from_center_size(screen.center(), Vec2::new(w, head_h + grid_h + 106.0)).round();
+        let radius = CornerRadius::same(18);
+        let p = ui.painter().clone();
+        p.add(egui::Shadow { offset: [0, 24], blur: 60, spread: 0, color: Color32::from_black_alpha(if theme.is_dark_ui { 150 } else { 70 }) }.as_shape(card, radius));
+        p.rect_filled(card, radius, theme.bg_surface);
 
-fn row(ui: &mut Ui, head: &str, body: &str, theme: &AppTheme, mono_head: bool) {
-    ui.horizontal_top(|ui| {
-        ui.allocate_ui(Vec2::new(150.0, 0.0), |ui| {
-            let mut t = RichText::new(head).size(12.5).strong().color(theme.accent);
-            if mono_head {
-                t = t.monospace();
-            }
-            ui.label(t);
-        });
-        ui.add(egui::Label::new(RichText::new(body).size(12.5).color(theme.fg_primary)).wrap());
+        // Header
+        let head = Rect::from_min_size(card.min, Vec2::new(w, head_h));
+        paint_stage(&p, head, 0.0, theme);
+        let hp = p.with_clip_rect(head.intersect(p.clip_rect()));
+        let side = (head_h * 0.5).min(68.0);
+        let logo = Pos2::new(card.left() + pad + side * 0.5 + 6.0, head.center().y);
+        glow(&hp, logo, side * 1.5, alpha(theme.accent, 0.22));
+        for k in 0..3 {
+            hp.circle_stroke(logo, side * (0.85 + k as f32 * 0.55), Stroke::new(1.0, alpha(theme.fg_primary, 0.16 - k as f32 * 0.045)));
+        }
+        crate::signal_icons::draw_app_logo(&hp, Rect::from_center_size(logo, Vec2::splat(side)));
+        let x = logo.x + side * 0.5 + 24.0;
+        hp.text(Pos2::new(x, logo.y - 13.0), Align2::LEFT_CENTER, "What's new", FontId::proportional(25.0), theme.fg_primary);
+        let ver = hp.layout_no_wrap(format!("AMS Term {}", env!("CARGO_PKG_VERSION")), FontId::proportional(11.5), theme.accent);
+        let pill = Rect::from_min_size(Pos2::new(x, logo.y + 8.0), ver.size() + Vec2::new(18.0, 7.0));
+        hp.rect_filled(pill, CornerRadius::same(11), alpha(theme.accent, 0.13));
+        hp.rect_stroke(pill, CornerRadius::same(11), Stroke::new(1.0, alpha(theme.accent, 0.4)), StrokeKind::Inside);
+        hp.galley(pill.center() - ver.size() * 0.5, ver, theme.accent);
+        p.line_segment([head.left_bottom(), head.right_bottom()], Stroke::new(1.0, theme.border));
+        p.rect_stroke(card, radius, Stroke::new(1.0, theme.border), StrokeKind::Inside);
+
+        // One card for each novelty
+        let top = head.bottom() + 20.0;
+        for (i, ((icon, title, _), text)) in WHATS_NEW.iter().zip(texts).enumerate() {
+            let a = ease(t, 0.05 + i as f32 * 0.07, 0.4 + i as f32 * 0.07);
+            let mut cp = p.clone();
+            cp.set_opacity(a);
+            let at = Pos2::new(card.left() + pad + (i % 2) as f32 * (cell_w + gap), top + (i / 2) as f32 * (cell_h + gap) + (1.0 - a) * 14.0);
+            let r = Rect::from_min_size(at, Vec2::new(cell_w, cell_h));
+            let col = theme.ansi[[4, 5, 3, 2, 6, 1][i]];
+            cp.rect_filled(r, CornerRadius::same(12), theme.bg_panel);
+            cp.rect_stroke(r, CornerRadius::same(12), Stroke::new(1.0, theme.border), StrokeKind::Inside);
+            let tr = Rect::from_min_size(r.min + Vec2::splat(13.0), Vec2::splat(tile));
+            cp.rect_filled(tr, CornerRadius::same(10), alpha(col, 0.14));
+            cp.rect_stroke(tr, CornerRadius::same(10), Stroke::new(1.0, alpha(col, 0.45)), StrokeKind::Inside);
+            atlas.paint_colored(&cp, *icon, Rect::from_center_size(tr.center(), Vec2::splat(22.0)), col);
+            let x = tr.right() + 13.0;
+            cp.text(Pos2::new(x, r.top() + 13.0), Align2::LEFT_TOP, *title, FontId::proportional(14.0), theme.fg_primary);
+            cp.galley(Pos2::new(x, r.top() + 34.0), text, theme.fg_muted);
+        }
+
+        let foot = Pos2::new(card.right() - pad, card.bottom() - 47.0);
+        let (ok, clicked) = button_right(ui, foot, "Got it", true, theme);
+        finish |= clicked;
+        tour = button_right(ui, Pos2::new(ok.left() - 8.0, foot.y), "Take the tour", false, theme).1;
     });
-    ui.add_space(5.0);
-}
 
-fn accent_button(ui: &mut Ui, label: &str, theme: &AppTheme) -> bool {
-    ui.add(
-        egui::Button::new(RichText::new(label).size(12.5).color(theme.on_accent()))
-            .fill(theme.accent)
-            .min_size(Vec2::new(78.0, 30.0)),
-    )
-    .clicked()
+    if finish || tour {
+        ctx.data_mut(|d| d.remove::<f64>(since_id));
+        actions.push(AppAction::GuideDone);
+        if tour {
+            actions.push(AppAction::OpenGuide(GuideKind::Tour));
+        }
+        *open = false;
+    }
 }
 
 #[cfg(test)]
@@ -234,54 +125,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_page_has_content_and_shortcuts_resolve() {
-        let p = pages(&BTreeMap::new());
-        assert_eq!(p.len(), 4);
-        for page in &p {
-            assert!(!page.lines.is_empty());
-            for (h, b) in &page.lines {
-                assert!(!h.is_empty() && !b.is_empty());
-                assert!(!h.contains("unassigned"), "default shortcut missing: {h}");
-            }
-        }
-    }
-
-    #[test]
-    fn overridden_shortcuts_show_up() {
-        let mut k = BTreeMap::new();
-        k.insert("palette".to_string(), "Ctrl+P".to_string());
-        let p = pages(&k);
-        assert!(p[3].lines.iter().any(|(h, _)| h == "Ctrl+P"));
-    }
-
-    #[test]
-    fn the_guide_renders_every_page_and_finishes() {
+    fn the_note_stays_until_it_is_closed() {
         let theme = AppTheme::from_name(ams_core::ThemeName::MonoIce);
         let ctx = egui::Context::default();
+        let atlas = PixelIconAtlas::default();
         let mut actions = Vec::new();
-        for kind in [GuideKind::Welcome, GuideKind::WhatsNew] {
-            let mut st = Some(GuideState { kind, page: 99 });
-            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-                render_guide(ui.ctx(), &mut st, &BTreeMap::new(), &theme, &mut actions);
-            });
+        let mut open = true;
+        let frame = |events, open: &mut bool, actions: &mut Vec<AppAction>| {
+            let input = egui::RawInput { events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| render_whats_new(ui.ctx(), open, &atlas, &theme, Vec2::new(46.0, 36.0), actions));
             out.textures_delta.clear();
-            assert!(st.is_some(), "still open until the user finishes");
-        }
-        // Escape closes it and records that it was seen.
-        let mut st = Some(GuideState::new(GuideKind::Welcome));
-        let mut input = egui::RawInput::default();
-        input.events.push(egui::Event::Key {
-            key: egui::Key::Escape,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        });
-        let mut out = ctx.run_ui(input, |ui| {
-            render_guide(ui.ctx(), &mut st, &BTreeMap::new(), &theme, &mut actions);
-        });
-        out.textures_delta.clear();
-        assert!(st.is_none());
-        assert!(actions.iter().any(|a| matches!(a, AppAction::GuideDone)));
+        };
+        frame(Vec::new(), &mut open, &mut actions);
+        assert!(open && actions.is_empty());
+        let esc = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        frame(vec![esc], &mut open, &mut actions);
+        assert!(!open && matches!(actions[..], [AppAction::GuideDone]));
     }
 }

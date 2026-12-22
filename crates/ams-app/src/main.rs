@@ -23,6 +23,7 @@ mod split_pane;
 mod syntax;
 mod text_encoding;
 mod tiling;
+mod tour;
 mod viewers;
 mod winfx;
 mod terminal_widget;

@@ -990,6 +990,8 @@ pub struct MdView {
     widths: Vec<Vec<f32>>,
     /// Width, size of the text and theme that the slots were laid out for.
     layout_for: (u32, u32, u64),
+    /// `fonts::atlas_generation` the galleys belong to.
+    fonts_for: u64,
     live: Range<usize>,
     offset: f32,
     go_to: Option<usize>,
@@ -1010,6 +1012,7 @@ impl MdView {
             tops_dirty: true,
             widths: Vec::new(),
             layout_for: (0, 0, 0),
+            fonts_for: 0,
             live: 0..0,
             offset: 0.0,
             go_to: None,
@@ -1242,6 +1245,12 @@ impl MdView {
             }
             self.widths.iter_mut().for_each(Vec::clear);
             self.go_to = self.go_to.or((self.offset > 0.0).then_some(top));
+        }
+        let fonts_now = crate::fonts::atlas_generation(&ctx);
+        if self.fonts_for != fonts_now {
+            // Same sizes, only the glyphs moved: nothing changes its place.
+            self.fonts_for = fonts_now;
+            self.slots.iter_mut().for_each(|s| s.galleys = Vec::new());
         }
         self.update_tops(&look, width);
         if let Some(byte) = self.show_src.take() {
@@ -1782,6 +1791,24 @@ mod tests {
             }
             before = now;
         }
+    }
+
+    #[test]
+    fn a_new_font_texture_lays_the_text_out_again() {
+        let ctx = egui::Context::default();
+        let mut v = MdView::new(1);
+        let first = |v: &MdView| v.slots[0].galleys[0].clone();
+        let md = "# Title\n\nText\n";
+        ctx.set_visuals(egui::Visuals::dark());
+        frame(&ctx, &mut v, md, 0.0);
+        let seen = frame(&ctx, &mut v, md, 0.0);
+        let dark = first(&v);
+        frame(&ctx, &mut v, md, 0.0);
+        assert!(Arc::ptr_eq(&dark, &first(&v)), "kept while nothing changes");
+        ctx.set_visuals(egui::Visuals::light());
+        frame(&ctx, &mut v, md, 0.0);
+        assert_eq!(frame(&ctx, &mut v, md, 0.0), seen, "in the same place");
+        assert!(!Arc::ptr_eq(&dark, &first(&v)), "light themes draw their glyphs differently");
     }
 
     #[test]

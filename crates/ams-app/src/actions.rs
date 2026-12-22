@@ -653,6 +653,10 @@ pub enum AppAction {
     ToggleSessionLog(SessionId),
     GuideDone,
     OpenGuide(crate::welcome::GuideKind),
+    /// The guided tour was accepted.
+    TourDone,
+    /// Forget the commands remembered for suggestions.
+    ClearCommandHistory,
     CheckForUpdates,
     OpenUrl(String),
     OpenFolder(String),

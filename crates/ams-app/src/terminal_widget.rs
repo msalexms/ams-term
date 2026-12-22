@@ -22,6 +22,7 @@ use crate::split_pane::{PaneId, SplitDir};
 use crate::theme::AppTheme;
 
 mod highlight;
+mod suggest;
 
 #[derive(Clone, Copy)]
 struct ScrollbarDrag {
@@ -62,8 +63,8 @@ pub struct TerminalViewState {
     /// Reusable per-frame cell snapshot (rows × cols), so we avoid reallocating each frame.
     snapshot: Vec<CellSnap>,
     cached_font_size: f32,
-    /// Pixels per point and how full the font texture was.
-    cached_fonts: (f32, f32),
+    /// Pixels per point and `fonts::atlas_generation`.
+    cached_fonts: (f32, u64),
     cached_theme: Option<ThemeName>,
     cached_cols: usize,
     last_resize_dims: (u16, u16),
@@ -85,6 +86,7 @@ pub struct TerminalViewState {
     kb_sel: Option<(Point, Point)>,
     /// Where each row is drawn, and what that was worked out for.
     row_slots: Vec<i32>,
+    typed_line: suggest::TypedLine,
     row_slots_for: Option<(u64, usize, usize, usize, CommandSpacing)>,
 }
 
@@ -157,6 +159,9 @@ pub struct TerminalPaneOpts<'a> {
     pub cursor_style: ams_core::CursorStyle,
     pub cursor_smooth: bool,
     pub command_spacing: CommandSpacing,
+    /// Commands to suggest from, unless it is off, and whether Tab takes the suggestion.
+    pub history: Option<&'a ams_core::CommandHistory>,
+    pub suggest_with_tab: bool,
     /// The session's output is being recorded to a file.
     pub recording: bool,
     /// Reconnect / restart request is currently running in the background.
@@ -184,6 +189,8 @@ pub struct TerminalWidgetResult {
     pub paste_requested: bool,
     pub open_url: Option<String>,
     pub tile_grabbed: bool,
+    /// A command the user entered, to suggest it from now on.
+    pub command_entered: Option<String>,
 }
 
 pub fn render_terminal_pane(
@@ -997,8 +1004,8 @@ pub fn render_terminal_pane(
 
     // Row cache: invalidate on font/theme/column change, and when the glyphs' place in the font
     // texture may have moved (display scale, or egui starting a full texture again).
-    let fonts_now = (ui.ctx().pixels_per_point(), ui.fonts(|f| f.font_atlas_fill_ratio()));
-    let fonts_moved = view_state.cached_fonts.0 != fonts_now.0 || fonts_now.1 < view_state.cached_fonts.1;
+    let fonts_now = (ui.ctx().pixels_per_point(), crate::fonts::atlas_generation(ui.ctx()));
+    let fonts_moved = view_state.cached_fonts != fonts_now;
     view_state.cached_fonts = fonts_now;
     if (view_state.cached_font_size - opts.font_size).abs() > f32::EPSILON
         || view_state.cached_theme != Some(theme.kind)
@@ -1141,6 +1148,26 @@ pub fn render_terminal_pane(
 
     // Cursor.
     let cur_row = cursor_point.line.0 + display_offset as i32;
+
+    // The rest of a command typed before, in grey after the cursor.
+    let typed_line = (capture_keys && opts.history.is_some() && display_offset == 0 && !session.agent_only())
+        .then_some(())
+        .filter(|_| !term_mode.intersects(TermMode::ALT_SCREEN | TermMode::MOUSE_MODE))
+        .map(|_| suggest::read_line(&session.terminal.term.lock()));
+    let mut suggestion = None;
+    if let (Some(line), Some(history)) = (&typed_line, opts.history)
+        && let Some((typed, room)) = view_state.typed_line.lookup(line)
+        && let Some(found) = history.suggest(&ams_core::command_history::place_of(&session.kind), typed)
+    {
+        suggestion = Some(found);
+        let slot = view_state.row_slots.get(cur_row.max(0) as usize).copied().unwrap_or(-1);
+        let col = cursor_point.column.0;
+        let rest: String = found[typed.len()..].chars().take(room.min(cols.saturating_sub(col))).collect();
+        if slot >= 0 && show_cursor {
+            let at = Pos2::new(inner.min.x + col as f32 * cell_w, inner.min.y + slot as f32 * cell_h);
+            painter.with_clip_rect(inner.intersect(painter.clip_rect())).text(at, egui::Align2::LEFT_TOP, rest, font_id.clone(), theme.fg_muted.gamma_multiply(0.8));
+        }
+    }
     if show_cursor && cur_row >= 0 && (cur_row as usize) < rows {
         let cur_col = cursor_point.column.0.min(cols.saturating_sub(1));
         let cx = inner.min.x + cur_col as f32 * cell_w;
@@ -1554,13 +1581,19 @@ pub fn render_terminal_pane(
         }
 
         let mods = ui.input(|i| i.modifiers);
-        let events = ui.input(|i| i.events.clone());
+        let mut events = ui.input(|i| i.events.clone());
         keyboard_select(session, term_mode, view_state, &events);
         if dead {
             if dead_terminal_key_actions(session, &events, opts.reconnecting, rows, &mut result) {
                 actions.push(AppAction::ReconnectSession(session.id.clone()));
             }
         } else {
+            if let Some(line) = &typed_line
+                && !events.is_empty()
+            {
+                let selected = session.terminal.term.lock().selection.is_some();
+                result.command_entered = view_state.typed_line.keys(line, suggestion, opts.suggest_with_tab, selected, &mut events);
+            }
             process_terminal_events(session, term_mode, rows, mods, &events, &mut result);
         }
 
@@ -2889,6 +2922,8 @@ mod tests {
                         cursor_style: ams_core::CursorStyle::Bar,
                         cursor_smooth: false,
                         command_spacing: CommandSpacing::Off,
+                        history: None,
+                        suggest_with_tab: true,
                         recording: false,
                         reconnecting: false,
                         auto_reconnect_in_secs: None,
